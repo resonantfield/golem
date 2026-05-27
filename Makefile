@@ -1,0 +1,57 @@
+.DEFAULT_GOAL := help
+.PHONY: install install-dev lint fmt fmt-check type-check test check coverage clean help
+
+# --Dependencies ---------------------------------------------------------------
+install: ## Install production dependencies
+	uv sync
+
+install-dev: ## Install all dependencies including dev tools (pytest, mypy, ruff, pytest-cov)
+	uv sync --extra dev
+
+serve: ## Start the Golem harness
+	uv run uvicorn golem.api.app:create_app --factory --host 0.0.0.0 --port 8100 --reload
+
+# --Code quality ---------------------------------------------------------------
+lint: ## Check code with ruff (no changes)
+	uv run ruff check src/ tests/
+
+lint-fix: ## Auto-fix lintable issues with ruff
+	uv run ruff check --fix src/ tests/
+
+fmt: ## Auto-format code with ruff
+	uv run ruff format src/ tests/
+
+fmt-check: ## Check formatting without writing changes (used by 'check')
+	uv run ruff format --check src/ tests/
+
+type-check: ## Run mypy in strict mode
+	uv run mypy src/
+
+test: ## Run unit tests with pytest
+	uv run pytest
+
+check: lint fmt-check type-check test ## Run all quality checks (lint, format, type-check, tests)
+
+# --Coverage -------------------------------------------------------------------
+coverage: ## Run tests with coverage; HTML report written to htmlcov/index.html
+	uv run pytest --cov=golem --cov-report=term-missing --cov-report=html
+	@echo "HTML report written to htmlcov/index.html"
+
+# --Housekeeping ---------------------------------------------------------------
+clean: ## Remove virtualenv, caches, and build artifacts
+	rm -rf .venv .mypy_cache .ruff_cache .pytest_cache htmlcov .coverage
+	find . -type d -name __pycache__ -exec rm -rf {} +
+
+# --- Release ---------------------------------------------------------------
+version: ## Show current version
+	@git describe --tags --dirty --always
+
+release: check ## Tag a release (usage: make release v=0.2.0)
+	git tag v$(v)
+	git push origin v$(v)
+	@echo "Tagged and pushed v$(v)"
+
+# --Help -----------------------------------------------------------------------
+help: ## Display this help
+	@grep -E '^[a-zA-Z0-9_-]+:.*## ' $(MAKEFILE_LIST) \
+		| awk 'BEGIN {FS = ":.*## "}; {printf "\033[36m%-20s\033[0m %s\n", $$1, $$2}'

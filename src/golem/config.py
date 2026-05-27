@@ -1,0 +1,232 @@
+"""Configuration models and YAML loader for Golem.
+
+Loads ``golem.yaml`` at startup via a custom pydantic-settings source,
+with environment variables (``GOLEM_`` prefix) taking priority.
+"""
+
+import logging
+from pathlib import Path
+from typing import Any
+
+import yaml
+from pydantic import BaseModel
+from pydantic.fields import FieldInfo
+from pydantic_settings import (
+    BaseSettings,
+    PydanticBaseSettingsSource,
+    SettingsConfigDict,
+)
+
+from golem.exceptions import ConfigurationError
+
+logger = logging.getLogger(__name__)
+
+
+class BackendConfig(BaseModel):
+    """A single llama-server endpoint.
+
+    Args:
+        url: Base URL for the llama-server instance (e.g. ``http://host:8080/v1``).
+        model_name: Model identifier as reported by the server.
+        capabilities: Set of capability tags (e.g. ``{"text", "vision", "reasoning"}``).
+        mtp_enabled: Whether multi-token prediction is enabled on this backend.
+        max_context_tokens: Maximum context window in tokens.
+        max_predict_tokens: Maximum tokens the model will generate per request.
+        reasoning_format: Output format for reasoning traces, e.g. ``"deepseek"``.
+    """
+
+    url: str
+    model_name: str
+    capabilities: frozenset[str]
+    mtp_enabled: bool = False
+    max_context_tokens: int = 8192
+    max_predict_tokens: int = 4096
+    reasoning_format: str | None = None
+
+
+class TopologyLimits(BaseModel):
+    """Resource budget for a single request through a topology.
+
+    Args:
+        max_llm_calls: Maximum number of LLM calls allowed.
+        max_tool_calls: Maximum number of tool calls allowed.
+        max_total_tokens: Maximum total tokens (prompt + completion) allowed.
+        max_wall_clock_seconds: Maximum wall-clock time allowed in seconds.
+    """
+
+    max_llm_calls: int = 10
+    max_tool_calls: int = 20
+    max_total_tokens: int = 50000
+    max_wall_clock_seconds: int = 120
+
+
+class TopologyConfig(BaseModel):
+    """How a topology maps roles to backends.
+
+    Args:
+        display_name: Human-readable name shown in the model selector.
+        builder: Name of the graph builder function to use (e.g. ``"react"``).
+        stream_thinking: Whether to stream reasoning traces to the user.
+        role_backends: Mapping of role names to backend keys.
+        limits: Resource budget for requests through this topology.
+    """
+
+    display_name: str
+    builder: str
+    stream_thinking: bool = True
+    role_backends: dict[str, str]
+    limits: TopologyLimits = TopologyLimits()
+
+
+class ServerConfig(BaseModel):
+    """FastAPI server settings.
+
+    Args:
+        host: Host address to bind the server to.
+        port: Port number to listen on.
+    """
+
+    host: str = "0.0.0.0"
+    port: int = 8100
+
+
+class GolemConfig(BaseSettings):
+    """Root configuration. Loaded from golem.yaml at startup.
+
+    Args:
+        backends: Mapping of backend name to BackendConfig.
+        topologies: Mapping of topology name to TopologyConfig.
+        personas_dir: Directory containing persona definition files.
+        tools_manifest: Dotted import paths for tool classes to register.
+        project_context_file: Path to the golem.md project context file.
+        log_level: Logging level (e.g. ``"INFO"``, ``"DEBUG"``).
+        server: FastAPI server settings.
+    """
+
+    backends: dict[str, BackendConfig]
+    topologies: dict[str, TopologyConfig]
+    personas_dir: Path = Path("personas")
+    tools_manifest: list[str] = []
+    project_context_file: Path | None = Path("golem.md")
+    log_level: str = "INFO"
+    server: ServerConfig = ServerConfig()
+
+    model_config = SettingsConfigDict(env_prefix="GOLEM_")
+
+
+class YamlSettingsSource(PydanticBaseSettingsSource):
+    """Pydantic-settings source that reads a YAML file.
+
+    Args:
+        settings_cls: The settings class being constructed.
+        yaml_path: Path to the YAML file to read.
+    """
+
+    def __init__(
+        self,
+        settings_cls: type[BaseSettings],
+        yaml_path: Path,
+    ) -> None:
+        super().__init__(settings_cls)
+        self._yaml_path = yaml_path
+
+    def get_field_value(  # noqa: ANN401 -- pydantic-settings interface requires Any here
+        self,
+        field: FieldInfo,
+        field_name: str,
+    ) -> tuple[Any, str, bool]:
+        """Return placeholder; __call__ provides the full data dict.
+
+        The pydantic-settings framework calls __call__ to get all values at
+        once, so this method is not used for actual data retrieval.
+
+        Args:
+            field: The pydantic FieldInfo for the field.
+            field_name: The name of the field.
+
+        Returns:
+            A tuple of (None, '', False) as a no-op placeholder.
+        """
+        return None, "", False
+
+    def __call__(self) -> dict[str, Any]:  # noqa: ANN401 -- pydantic-settings interface requires Any here
+        """Read the YAML file and return its contents as a dict.
+
+        Returns:
+            Dictionary of configuration values from the YAML file,
+            or an empty dict if the file does not exist.
+        """
+        if not self._yaml_path.exists():
+            logger.debug("YAML config file not found: %s", self._yaml_path)
+            return {}
+        with self._yaml_path.open() as f:
+            data = yaml.safe_load(f)
+        if not isinstance(data, dict):
+            return {}
+        return data
+
+
+def load_config(yaml_path: Path = Path("golem.yaml")) -> GolemConfig:
+    """Load and validate Golem configuration.
+
+    Reads ``golem.yaml``, then applies any ``GOLEM_``-prefixed environment
+    variable overrides. Environment variables take priority over YAML values.
+
+    After loading, validates that every ``role_backends`` value references
+    a key present in ``backends``.
+
+    Args:
+        yaml_path: Path to the YAML configuration file.
+
+    Returns:
+        A validated GolemConfig instance.
+
+    Raises:
+        ConfigurationError: If any topology references a backend that is not
+            defined in the ``backends`` section.
+        pydantic.ValidationError: If required fields are missing or values
+            are invalid.
+    """
+    # Build a subclass that closes over yaml_path to inject the custom source.
+    yaml_path_captured = yaml_path
+
+    class _ConfigWithYaml(GolemConfig):
+        @classmethod
+        def settings_customise_sources(
+            cls,
+            settings_cls: type[BaseSettings],
+            init_settings: PydanticBaseSettingsSource,
+            env_settings: PydanticBaseSettingsSource,
+            dotenv_settings: PydanticBaseSettingsSource,
+            file_secret_settings: PydanticBaseSettingsSource,
+        ) -> tuple[PydanticBaseSettingsSource, ...]:
+            """Return settings sources with env vars taking priority over YAML.
+
+            Args:
+                settings_cls: The settings class being configured.
+                init_settings: Source for constructor keyword arguments.
+                env_settings: Source for environment variables.
+                dotenv_settings: Source for .env file values.
+                file_secret_settings: Source for file-based secrets.
+
+            Returns:
+                Tuple of settings sources in priority order (highest first).
+            """
+            return (
+                env_settings,
+                YamlSettingsSource(settings_cls, yaml_path_captured),
+            )
+
+    config = _ConfigWithYaml()
+
+    # Validate that every role_backends value is a known backend key.
+    for topology_name, topology in config.topologies.items():
+        for role, backend_name in topology.role_backends.items():
+            if backend_name not in config.backends:
+                raise ConfigurationError(
+                    f"Topology '{topology_name}' role '{role}' references unknown "
+                    f"backend '{backend_name}'. Known backends: "
+                    f"{list(config.backends.keys())}"
+                )
+
+    return config

@@ -1,0 +1,70 @@
+backends:
+  qwen-27b:
+    url: "http://localhost:8080/v1"
+    model_name: "qwen3.6-27b"
+    capabilities: [text, vision, reasoning]
+    mtp_enabled: true
+    max_context_tokens: 131072
+    max_predict_tokens: 32768
+    reasoning_format: "deepseek"
+
+  qwen-35b-a3b:
+    url: "http://localhost:8081/v1"
+    model_name: "qwen3.6-35b-a3b"
+    capabilities: [text, vision, reasoning]
+    mtp_enabled: true
+    max_context_tokens: 131072
+    max_predict_tokens: 32768
+    reasoning_format: "deepseek"
+
+topologies:
+  quick:
+    display_name: "Golem Quick"
+    builder: "react"
+    stream_thinking: false
+    role_backends:
+      default: "qwen-27b"
+    limits:
+      max_llm_calls: 10
+      max_tool_calls: 20
+      max_total_tokens: 50000
+      max_wall_clock_seconds: 120
+
+  research:
+    display_name: "Golem Research"
+    builder: "research"
+    stream_thinking: true
+    role_backends:
+      supervisor: "qwen-27b"
+      worker: "qwen-35b-a3b"
+    limits:
+      max_llm_calls: 30
+      max_tool_calls: 50
+      max_total_tokens: 100000
+      max_wall_clock_seconds: 600
+
+  collab:
+    display_name: "Golem Collab"
+    builder: "collaborative"
+    stream_thinking: true
+    role_backends:
+      organizer: "qwen-27b"
+      agents: "qwen-27b"
+    limits:
+      max_llm_calls: 40
+      max_tool_calls: 30
+      max_total_tokens: 100000
+      max_wall_clock_seconds: 600
+
+personas_dir: "personas"
+
+tools_manifest:
+  - "golem.tools.datetime_tool.DatetimeTool"
+  - "golem.tools.calculator.CalculatorTool"
+
+project_context_file: "golem.md"
+
+log_level: "INFO"
+server:
+  host: "0.0.0.0"
+  port: 8100
