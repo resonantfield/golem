@@ -1,5 +1,6 @@
 [project]
 name = "golem"
+dynamic = ["version"]
 description = "An expandable agentic harness for local LLMs"
 readme = "README.md"
 requires-python = ">=3.12"

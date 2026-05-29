@@ -1,0 +1,329 @@
+"""Async HTTP client for a single llama-server backend."""
+
+import json
+import logging
+import re
+from collections.abc import AsyncIterator
+from typing import Any
+
+import httpx
+from langchain_core.messages import (
+    AIMessage,
+    BaseMessage,
+    HumanMessage,
+    SystemMessage,
+    ToolMessage,
+)
+
+from golem.config import BackendConfig
+from golem.exceptions import LLMClientError, LLMTimeoutError
+from golem.llm.models import TokenUsage, ToolSchema
+
+logger = logging.getLogger(__name__)
+
+# Matches <think>...</think> blocks produced by deepseek reasoning format.
+_THINK_RE = re.compile(r"<think>(.*?)</think>", re.DOTALL)
+
+# OpenAI-compatible JSON payloads are open dicts. Using a type alias keeps
+# ANN401 suppressions out of every individual function signature.
+_JsonDict = dict[str, Any]
+
+
+class LLMClient:
+    """Async client for a single llama-server backend.
+
+    Accepts and returns langchain-core message types directly.
+    The conversion to/from OpenAI wire format is internal to this class.
+
+    Args:
+        name: Backend key as defined in ``golem.yaml`` (e.g. ``"qwen-27b"``).
+        config: Backend configuration.
+        timeout: HTTP request timeout in seconds. Defaults to 300 because
+            local models can be slow on long generations.
+    """
+
+    def __init__(
+        self,
+        name: str,
+        config: BackendConfig,
+        timeout: float = 300.0,
+    ) -> None:
+        self._name = name
+        self._config = config
+        self._http = httpx.AsyncClient(timeout=httpx.Timeout(timeout))
+
+    @property
+    def backend_name(self) -> str:
+        """Backend key name as configured in golem.yaml."""
+        return self._name
+
+    @property
+    def capabilities(self) -> frozenset[str]:
+        """Capability tags for this backend (e.g. ``{"text", "vision"}``)."""
+        return self._config.capabilities
+
+    # ------------------------------------------------------------------
+    # Internal helpers
+    # ------------------------------------------------------------------
+
+    def _message_to_dict(self, msg: BaseMessage) -> _JsonDict:
+        """Convert a langchain-core message to an OpenAI-format dict.
+
+        langchain-core content format is compatible with the OpenAI wire format
+        (both accept ``str`` or a list of content blocks), so it is passed through
+        unchanged for text and vision messages.
+
+        Args:
+            msg: A langchain-core BaseMessage subclass.
+
+        Returns:
+            Dict with at minimum ``role`` and ``content`` keys.
+        """
+        if isinstance(msg, SystemMessage):
+            return {"role": "system", "content": msg.content}
+
+        if isinstance(msg, HumanMessage):
+            return {"role": "user", "content": msg.content}
+
+        if isinstance(msg, ToolMessage):
+            content = (
+                msg.content if isinstance(msg.content, str) else json.dumps(msg.content)
+            )
+            return {
+                "role": "tool",
+                "content": content,
+                "tool_call_id": msg.tool_call_id,
+            }
+
+        if isinstance(msg, AIMessage):
+            d: _JsonDict = {
+                "role": "assistant",
+                "content": msg.content,
+            }
+            if msg.tool_calls:
+                d["tool_calls"] = [
+                    {
+                        "id": tc["id"],
+                        "type": "function",
+                        "function": {
+                            "name": tc["name"],
+                            "arguments": json.dumps(tc["args"]),
+                        },
+                    }
+                    for tc in msg.tool_calls
+                ]
+            return d
+
+        # Fallback for any other BaseMessage subtype.
+        return {"role": "user", "content": str(msg.content)}
+
+    def _build_payload(
+        self,
+        messages: list[BaseMessage],
+        tools: list[ToolSchema] | None,
+        temperature: float,
+        max_tokens: int | None,
+        stream: bool = False,
+    ) -> _JsonDict:
+        """Assemble the OpenAI-compatible chat completion request body.
+
+        Args:
+            messages: Conversation history.
+            tools: Optional tool schemas to bind.
+            temperature: Sampling temperature.
+            max_tokens: Optional cap on generated tokens.
+            stream: Whether to request a streaming response.
+
+        Returns:
+            Dict ready for JSON encoding.
+        """
+        payload: _JsonDict = {
+            "model": self._config.model_name,
+            "messages": [self._message_to_dict(m) for m in messages],
+            "temperature": temperature,
+            "stream": stream,
+        }
+        if max_tokens is not None:
+            payload["max_tokens"] = max_tokens
+        if tools:
+            payload["tools"] = [t.model_dump() for t in tools]
+        return payload
+
+    def _extract_reasoning(self, content: str) -> tuple[str, str | None]:
+        """Strip ``<think>...</think>`` blocks from content and return them separately.
+
+        Args:
+            content: Raw model output string.
+
+        Returns:
+            Tuple of ``(cleaned_content, reasoning_content)``. ``reasoning_content``
+            is ``None`` if no ``<think>`` block was present.
+        """
+        match = _THINK_RE.search(content)
+        if not match:
+            return content, None
+        reasoning = match.group(1).strip()
+        cleaned = _THINK_RE.sub("", content).strip()
+        return cleaned, reasoning
+
+    def _parse_response(self, data: _JsonDict) -> tuple[AIMessage, TokenUsage]:
+        """Parse a chat completion JSON response into langchain-core types.
+
+        Args:
+            data: Decoded JSON response from llama-server.
+
+        Returns:
+            Tuple of ``(AIMessage, TokenUsage)``.
+        """
+        message: _JsonDict = data["choices"][0]["message"]
+        content: str = message.get("content") or ""
+
+        additional_kwargs: _JsonDict = {}
+        if self._config.reasoning_format == "deepseek":
+            content, reasoning = self._extract_reasoning(content)
+            if reasoning is not None:
+                additional_kwargs["reasoning_content"] = reasoning
+
+        tool_calls: list[_JsonDict] = []
+        for tc in message.get("tool_calls") or []:
+            tool_calls.append(
+                {
+                    "id": tc["id"],
+                    "name": tc["function"]["name"],
+                    "args": json.loads(tc["function"]["arguments"]),
+                    "type": "tool_call",
+                }
+            )
+
+        ai_message = AIMessage(
+            content=content,
+            tool_calls=tool_calls,
+            additional_kwargs=additional_kwargs,
+        )
+
+        raw_usage: _JsonDict = data.get("usage") or {}
+        token_usage = TokenUsage(
+            prompt_tokens=raw_usage.get("prompt_tokens", 0),
+            completion_tokens=raw_usage.get("completion_tokens", 0),
+            total_tokens=raw_usage.get("total_tokens", 0),
+        )
+
+        return ai_message, token_usage
+
+    # ------------------------------------------------------------------
+    # Public API
+    # ------------------------------------------------------------------
+
+    async def chat(
+        self,
+        messages: list[BaseMessage],
+        tools: list[ToolSchema] | None = None,
+        temperature: float = 0.7,
+        max_tokens: int | None = None,
+    ) -> tuple[AIMessage, TokenUsage]:
+        """Send a chat completion request and return the full response.
+
+        Args:
+            messages: Conversation history in langchain-core format.
+            tools: Optional tools to make available to the model.
+            temperature: Sampling temperature.
+            max_tokens: Optional cap on generated tokens.
+
+        Returns:
+            Tuple of ``(AIMessage, TokenUsage)``.
+
+        Raises:
+            LLMTimeoutError: If the request exceeds the configured timeout.
+            LLMClientError: If the server returns an HTTP error.
+        """
+        url = f"{self._config.url}/chat/completions"
+        payload = self._build_payload(messages, tools, temperature, max_tokens)
+        logger.debug("chat request", extra={"backend": self._name})
+
+        try:
+            response = await self._http.post(url, json=payload)
+            response.raise_for_status()
+        except httpx.TimeoutException as exc:
+            raise LLMTimeoutError(
+                f"Request to '{self._name}' timed out",
+                backend_name=self._name,
+            ) from exc
+        except httpx.HTTPStatusError as exc:
+            raise LLMClientError(
+                f"HTTP {exc.response.status_code} from '{self._name}'",
+                backend_name=self._name,
+                status_code=exc.response.status_code,
+            ) from exc
+
+        return self._parse_response(response.json())
+
+    async def chat_stream(
+        self,
+        messages: list[BaseMessage],
+        tools: list[ToolSchema] | None = None,
+        temperature: float = 0.7,
+        max_tokens: int | None = None,
+    ) -> AsyncIterator[str]:
+        """Stream raw SSE lines from the chat completion endpoint.
+
+        Each yielded string is a raw ``data: ...`` SSE line. The streaming
+        layer is responsible for parsing these into delta chunks.
+
+        Args:
+            messages: Conversation history in langchain-core format.
+            tools: Optional tools to make available to the model.
+            temperature: Sampling temperature.
+            max_tokens: Optional cap on generated tokens.
+
+        Yields:
+            Raw SSE data lines from the server.
+
+        Raises:
+            LLMTimeoutError: If the connection or streaming exceeds the timeout.
+            LLMClientError: If the server returns an HTTP error.
+        """
+        url = f"{self._config.url}/chat/completions"
+        payload = self._build_payload(
+            messages, tools, temperature, max_tokens, stream=True
+        )
+
+        try:
+            async with self._http.stream("POST", url, json=payload) as response:
+                response.raise_for_status()
+                async for line in response.aiter_lines():
+                    if line:
+                        yield line
+        except httpx.TimeoutException as exc:
+            raise LLMTimeoutError(
+                f"Streaming request to '{self._name}' timed out",
+                backend_name=self._name,
+            ) from exc
+        except httpx.HTTPStatusError as exc:
+            raise LLMClientError(
+                f"HTTP {exc.response.status_code} from '{self._name}'",
+                backend_name=self._name,
+                status_code=exc.response.status_code,
+            ) from exc
+
+    async def health_check(self) -> bool:
+        """Check whether the backend is reachable.
+
+        Calls ``GET {base_url}/health``, stripping the ``/v1`` suffix from
+        the configured URL.
+
+        Returns:
+            ``True`` if the server responds with 200, ``False`` for any
+            network error or non-200 status.
+        """
+        base = self._config.url.rstrip("/")
+        if base.endswith("/v1"):
+            base = base[:-3]
+        try:
+            response = await self._http.get(f"{base}/health")
+            return response.status_code == 200
+        except httpx.RequestError:
+            return False
+
+    async def close(self) -> None:
+        """Close the underlying httpx client and release connections."""
+        await self._http.aclose()
