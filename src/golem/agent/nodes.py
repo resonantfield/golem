@@ -1,0 +1,228 @@
+"""ReAct node functions for the LangGraph agent loop.
+
+Node functions are plain async functions that receive state and dependencies
+via keyword arguments. The graph builder closes over the dependencies so
+LangGraph sees the standard ``(state) -> dict`` signature.
+"""
+
+import asyncio
+import json
+import logging
+from typing import Any
+
+from langchain_core.messages import AIMessage, SystemMessage, ToolMessage
+from langchain_core.messages.tool import ToolCall
+
+from golem.agent.state import AgentState, BudgetUsage
+from golem.config import TopologyLimits
+from golem.llm.client import LLMClient
+from golem.llm.models import ToolSchema
+from golem.status import StatusEmitter
+from golem.tools.registry import ToolRegistry
+
+logger = logging.getLogger(__name__)
+
+# Sentinel stored in AIMessage.additional_kwargs when call_model hits a budget
+# limit so that should_continue can distinguish a budget stop from a normal end.
+_BUDGET_EXHAUSTED_KEY = "budget_exhausted"
+
+
+def _args_summary(args: dict[str, Any]) -> str:  # noqa: ANN401
+    """Return a short human-readable summary of tool arguments."""
+    try:
+        return json.dumps(args, ensure_ascii=False)[:120]
+    except (TypeError, ValueError):
+        return str(args)[:120]
+
+
+async def call_model(
+    state: AgentState,
+    *,
+    client: LLMClient,
+    system_prompt: str,
+    tool_schemas: list[ToolSchema] | None,
+    emitter: StatusEmitter,
+    limits: TopologyLimits,
+    stream_thinking: bool = True,
+) -> dict[str, Any]:  # noqa: ANN401
+    """Call the LLM and return state updates.
+
+    Steps:
+    1. Check LLM-call and token budgets; return a budget-warning message if
+       either is exhausted.
+    2. Prepend a SystemMessage to the conversation.
+    3. Emit a ``"thinking"`` status event.
+    4. Call ``client.chat()`` with the assembled messages.
+    5. If reasoning content is present and ``stream_thinking`` is True,
+       emit it as a ``"thinking"`` status event.
+    6. Update ``budget_usage`` with the latest token counts.
+    7. Return updated ``messages``, ``budget_usage``, and ``status_updates``.
+
+    Args:
+        state: Current agent state.
+        client: LLM client to call.
+        system_prompt: Assembled system prompt string.
+        tool_schemas: Tool schemas to bind, or ``None`` for no tools.
+        emitter: Status emitter for intermediate updates.
+        limits: Resource budget limits for this topology.
+        stream_thinking: Whether to emit reasoning traces as status events.
+
+    Returns:
+        Partial state dict with ``messages``, ``budget_usage``, and
+        ``status_updates`` keys.
+    """
+    usage = state["budget_usage"]
+
+    if usage["llm_calls"] >= limits.max_llm_calls:
+        logger.warning("LLM call budget exhausted", extra={"usage": usage})
+        await emitter.emit("budget_warning", "LLM call budget exhausted.")
+        budget_msg = AIMessage(
+            content="I have reached the maximum number of LLM calls for this request.",
+            additional_kwargs={_BUDGET_EXHAUSTED_KEY: True},
+        )
+        return {
+            "messages": [budget_msg],
+            "budget_usage": usage,
+            "status_updates": [],
+        }
+
+    if usage["total_tokens"] >= limits.max_total_tokens:
+        logger.warning("Token budget exhausted", extra={"usage": usage})
+        await emitter.emit("budget_warning", "Token budget exhausted.")
+        budget_msg = AIMessage(
+            content="I have reached the maximum token budget for this request.",
+            additional_kwargs={_BUDGET_EXHAUSTED_KEY: True},
+        )
+        return {
+            "messages": [budget_msg],
+            "budget_usage": usage,
+            "status_updates": [],
+        }
+
+    messages = [SystemMessage(content=system_prompt), *state["messages"]]
+
+    await emitter.emit("thinking", "Calling LLM...")
+    logger.debug("Calling LLM", extra={"backend": client.backend_name})
+
+    ai_message, token_usage = await client.chat(
+        messages,
+        tools=tool_schemas,
+    )
+
+    if stream_thinking:
+        reasoning = ai_message.additional_kwargs.get("reasoning_content")
+        if reasoning:
+            await emitter.emit("thinking", str(reasoning))
+
+    updated_usage: BudgetUsage = {
+        "llm_calls": usage["llm_calls"] + 1,
+        "tool_calls": usage["tool_calls"],
+        "total_tokens": usage["total_tokens"] + token_usage.total_tokens,
+    }
+
+    return {
+        "messages": [ai_message],
+        "budget_usage": updated_usage,
+        "status_updates": [],
+    }
+
+
+async def execute_tools(
+    state: AgentState,
+    *,
+    registry: ToolRegistry,
+    emitter: StatusEmitter,
+    limits: TopologyLimits,
+) -> dict[str, Any]:  # noqa: ANN401
+    """Execute all tool calls from the last AIMessage concurrently.
+
+    Steps:
+    1. Extract ``tool_calls`` from the last ``AIMessage`` in state.
+    2. Check the tool-call budget; return error ToolMessages if exhausted.
+    3. For each tool call concurrently (via ``asyncio.gather``):
+       a. Emit a ``"tool_call"`` status event.
+       b. Invoke the tool via ``registry.invoke``.
+       c. Emit a ``"tool_result"`` status event.
+       d. Build a ``ToolMessage`` with the result.
+    4. Update ``budget_usage`` and return state updates.
+
+    Args:
+        state: Current agent state.
+        registry: Tool registry to invoke tools from.
+        emitter: Status emitter for intermediate updates.
+        limits: Resource budget limits for this topology.
+
+    Returns:
+        Partial state dict with ``messages``, ``budget_usage``, and
+        ``status_updates`` keys.
+    """
+    last_message = state["messages"][-1]
+    if not isinstance(last_message, AIMessage):
+        logger.warning("execute_tools called but last message is not AIMessage")
+        return {"messages": [], "budget_usage": state["budget_usage"], "status_updates": []}
+
+    tool_calls = last_message.tool_calls or []
+    usage = state["budget_usage"]
+
+    if usage["tool_calls"] >= limits.max_tool_calls:
+        logger.warning("Tool call budget exhausted", extra={"usage": usage})
+        await emitter.emit("budget_warning", "Tool call budget exhausted.")
+        error_messages = [
+            ToolMessage(
+                content="Tool call budget exhausted.",
+                tool_call_id=tc["id"],
+                name=tc["name"],
+            )
+            for tc in tool_calls
+        ]
+        return {
+            "messages": error_messages,
+            "budget_usage": usage,
+            "status_updates": [],
+        }
+
+    async def _invoke_one(tc: ToolCall) -> ToolMessage:
+        name: str = tc["name"]
+        args: dict[str, Any] = tc["args"]  # noqa: ANN401
+        call_id: str = tc["id"] or ""
+
+        await emitter.emit("tool_call", f"{name}({_args_summary(args)})")
+        result = await registry.invoke(name, args, emitter)
+        status = "success" if result.success else f"error: {result.error}"
+        await emitter.emit("tool_result", f"{name} -> {status}")
+
+        content = result.data if result.success else f"Error: {result.error}"
+        return ToolMessage(content=content, tool_call_id=call_id, name=name)
+
+    tool_messages = list(await asyncio.gather(*[_invoke_one(tc) for tc in tool_calls]))
+
+    updated_usage: BudgetUsage = {
+        "llm_calls": usage["llm_calls"],
+        "tool_calls": usage["tool_calls"] + len(tool_calls),
+        "total_tokens": usage["total_tokens"],
+    }
+
+    return {
+        "messages": tool_messages,
+        "budget_usage": updated_usage,
+        "status_updates": [],
+    }
+
+
+def should_continue(state: AgentState) -> str:
+    """Routing function for the ReAct loop.
+
+    Returns:
+        ``"budget_exceeded"`` if the last AIMessage carries a budget-exhausted
+        flag set by :func:`call_model`.
+        ``"tools"`` if the last message is an AIMessage with pending tool calls.
+        ``"end"`` otherwise (final response or non-AI message).
+    """
+    last = state["messages"][-1]
+    if not isinstance(last, AIMessage):
+        return "end"
+    if last.additional_kwargs.get(_BUDGET_EXHAUSTED_KEY):
+        return "budget_exceeded"
+    if last.tool_calls:
+        return "tools"
+    return "end"

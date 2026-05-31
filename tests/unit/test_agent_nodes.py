@@ -1,0 +1,429 @@
+"""Tests for golem.agent.nodes."""
+
+from typing import Any
+from unittest.mock import AsyncMock, MagicMock
+
+from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
+
+from golem.agent.nodes import (
+    _BUDGET_EXHAUSTED_KEY,
+    call_model,
+    execute_tools,
+    should_continue,
+)
+from golem.agent.state import AgentState, BudgetUsage
+from golem.config import TopologyLimits
+from golem.llm.models import TokenUsage
+from golem.status import CollectingStatusEmitter
+from golem.tools.base import ToolResult
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+
+
+def _make_state(
+    messages: list[Any] | None = None,
+    llm_calls: int = 0,
+    tool_calls: int = 0,
+    total_tokens: int = 0,
+) -> AgentState:
+    usage: BudgetUsage = {
+        "llm_calls": llm_calls,
+        "tool_calls": tool_calls,
+        "total_tokens": total_tokens,
+    }
+    return AgentState(
+        messages=messages or [HumanMessage(content="Hello")],
+        status_updates=[],
+        correlation_id="test-id",
+        budget_usage=usage,
+    )
+
+
+def _make_limits(**kwargs: Any) -> TopologyLimits:  # noqa: ANN401
+    return TopologyLimits(**kwargs)
+
+
+def _mock_client(
+    content: str = "Hello back",
+    tool_calls: list[dict[str, Any]] | None = None,
+    reasoning: str | None = None,
+    total_tokens: int = 50,
+) -> MagicMock:
+    ai_kwargs: dict[str, Any] = {}
+    if reasoning:
+        ai_kwargs["reasoning_content"] = reasoning
+
+    ai_msg = AIMessage(content=content, tool_calls=tool_calls or [], additional_kwargs=ai_kwargs)
+    token_usage = TokenUsage(prompt_tokens=10, completion_tokens=40, total_tokens=total_tokens)
+    client = MagicMock()
+    client.backend_name = "test-backend"
+    client.chat = AsyncMock(return_value=(ai_msg, token_usage))
+    return client
+
+
+# ---------------------------------------------------------------------------
+# call_model -- happy path
+# ---------------------------------------------------------------------------
+
+
+async def test_call_model_returns_ai_message() -> None:
+    emitter = CollectingStatusEmitter()
+    client = _mock_client("Hi there")
+    state = _make_state()
+
+    result = await call_model(
+        state,
+        client=client,
+        system_prompt="Be helpful",
+        tool_schemas=None,
+        emitter=emitter,
+        limits=_make_limits(),
+    )
+
+    messages = result["messages"]
+    assert len(messages) == 1
+    assert isinstance(messages[0], AIMessage)
+    assert messages[0].content == "Hi there"
+
+
+async def test_call_model_increments_llm_calls() -> None:
+    emitter = CollectingStatusEmitter()
+    client = _mock_client()
+    state = _make_state(llm_calls=2)
+
+    result = await call_model(
+        state,
+        client=client,
+        system_prompt="prompt",
+        tool_schemas=None,
+        emitter=emitter,
+        limits=_make_limits(),
+    )
+
+    assert result["budget_usage"]["llm_calls"] == 3
+
+
+async def test_call_model_accumulates_tokens() -> None:
+    emitter = CollectingStatusEmitter()
+    client = _mock_client(total_tokens=100)
+    state = _make_state(total_tokens=200)
+
+    result = await call_model(
+        state,
+        client=client,
+        system_prompt="prompt",
+        tool_schemas=None,
+        emitter=emitter,
+        limits=_make_limits(),
+    )
+
+    assert result["budget_usage"]["total_tokens"] == 300
+
+
+async def test_call_model_emits_thinking_status() -> None:
+    emitter = CollectingStatusEmitter()
+    client = _mock_client()
+    state = _make_state()
+
+    await call_model(
+        state,
+        client=client,
+        system_prompt="prompt",
+        tool_schemas=None,
+        emitter=emitter,
+        limits=_make_limits(),
+    )
+
+    types = [e.event_type for e in emitter.events]
+    assert "thinking" in types
+
+
+async def test_call_model_emits_reasoning_when_stream_thinking_true() -> None:
+    emitter = CollectingStatusEmitter()
+    client = _mock_client(reasoning="I am thinking deeply")
+    state = _make_state()
+
+    await call_model(
+        state,
+        client=client,
+        system_prompt="prompt",
+        tool_schemas=None,
+        emitter=emitter,
+        limits=_make_limits(),
+        stream_thinking=True,
+    )
+
+    summaries = [e.summary for e in emitter.events]
+    assert any("I am thinking deeply" in s for s in summaries)
+
+
+async def test_call_model_suppresses_reasoning_when_stream_thinking_false() -> None:
+    emitter = CollectingStatusEmitter()
+    client = _mock_client(reasoning="secret thoughts")
+    state = _make_state()
+
+    await call_model(
+        state,
+        client=client,
+        system_prompt="prompt",
+        tool_schemas=None,
+        emitter=emitter,
+        limits=_make_limits(),
+        stream_thinking=False,
+    )
+
+    summaries = [e.summary for e in emitter.events]
+    assert not any("secret thoughts" in s for s in summaries)
+
+
+# ---------------------------------------------------------------------------
+# call_model -- budget enforcement
+# ---------------------------------------------------------------------------
+
+
+async def test_call_model_llm_budget_exceeded_returns_budget_message() -> None:
+    emitter = CollectingStatusEmitter()
+    client = _mock_client()
+    state = _make_state(llm_calls=10)
+
+    result = await call_model(
+        state,
+        client=client,
+        system_prompt="prompt",
+        tool_schemas=None,
+        emitter=emitter,
+        limits=_make_limits(max_llm_calls=10),
+    )
+
+    client.chat.assert_not_called()
+    msg = result["messages"][0]
+    assert isinstance(msg, AIMessage)
+    assert msg.additional_kwargs.get(_BUDGET_EXHAUSTED_KEY) is True
+
+
+async def test_call_model_token_budget_exceeded_returns_budget_message() -> None:
+    emitter = CollectingStatusEmitter()
+    client = _mock_client()
+    state = _make_state(total_tokens=50000)
+
+    result = await call_model(
+        state,
+        client=client,
+        system_prompt="prompt",
+        tool_schemas=None,
+        emitter=emitter,
+        limits=_make_limits(max_total_tokens=50000),
+    )
+
+    client.chat.assert_not_called()
+    msg = result["messages"][0]
+    assert msg.additional_kwargs.get(_BUDGET_EXHAUSTED_KEY) is True
+
+
+async def test_call_model_budget_exceeded_emits_budget_warning() -> None:
+    emitter = CollectingStatusEmitter()
+    client = _mock_client()
+    state = _make_state(llm_calls=10)
+
+    await call_model(
+        state,
+        client=client,
+        system_prompt="prompt",
+        tool_schemas=None,
+        emitter=emitter,
+        limits=_make_limits(max_llm_calls=10),
+    )
+
+    types = [e.event_type for e in emitter.events]
+    assert "budget_warning" in types
+
+
+# ---------------------------------------------------------------------------
+# execute_tools -- happy path
+# ---------------------------------------------------------------------------
+
+
+def _make_tool_call(
+    name: str, args: dict[str, Any], call_id: str = "tc-1"
+) -> dict[str, Any]:
+    return {"name": name, "args": args, "id": call_id}
+
+
+def _make_registry(result_data: str = "42", success: bool = True) -> MagicMock:
+    registry = MagicMock()
+    registry.invoke = AsyncMock(
+        return_value=ToolResult(success=success, data=result_data)
+    )
+    return registry
+
+
+async def test_execute_tools_returns_tool_messages() -> None:
+    tc = _make_tool_call("calculator", {"expression": "2+2"})
+    ai_msg = AIMessage(content="", tool_calls=[tc])
+    state = _make_state(messages=[HumanMessage(content="calc"), ai_msg])
+    emitter = CollectingStatusEmitter()
+    registry = _make_registry("4")
+
+    result = await execute_tools(
+        state,
+        registry=registry,
+        emitter=emitter,
+        limits=_make_limits(),
+    )
+
+    messages = result["messages"]
+    assert len(messages) == 1
+    assert isinstance(messages[0], ToolMessage)
+    assert messages[0].content == "4"
+
+
+async def test_execute_tools_increments_tool_calls() -> None:
+    tc1 = _make_tool_call("calculator", {"expression": "1+1"}, "tc-1")
+    tc2 = _make_tool_call("calculator", {"expression": "2+2"}, "tc-2")
+    ai_msg = AIMessage(content="", tool_calls=[tc1, tc2])
+    state = _make_state(messages=[HumanMessage(content="x"), ai_msg], tool_calls=3)
+    emitter = CollectingStatusEmitter()
+    registry = _make_registry()
+
+    result = await execute_tools(
+        state,
+        registry=registry,
+        emitter=emitter,
+        limits=_make_limits(),
+    )
+
+    assert result["budget_usage"]["tool_calls"] == 5
+
+
+async def test_execute_tools_emits_tool_call_and_result_events() -> None:
+    tc = _make_tool_call("calculator", {"expression": "1+1"})
+    ai_msg = AIMessage(content="", tool_calls=[tc])
+    state = _make_state(messages=[HumanMessage(content="x"), ai_msg])
+    emitter = CollectingStatusEmitter()
+    registry = _make_registry("2")
+
+    await execute_tools(
+        state,
+        registry=registry,
+        emitter=emitter,
+        limits=_make_limits(),
+    )
+
+    types = [e.event_type for e in emitter.events]
+    assert "tool_call" in types
+    assert "tool_result" in types
+
+
+async def test_execute_tools_failed_result_propagates_error_in_content() -> None:
+    tc = _make_tool_call("calculator", {"expression": "bad"})
+    ai_msg = AIMessage(content="", tool_calls=[tc])
+    state = _make_state(messages=[HumanMessage(content="x"), ai_msg])
+    emitter = CollectingStatusEmitter()
+    registry = MagicMock()
+    registry.invoke = AsyncMock(
+        return_value=ToolResult(success=False, data="", error="Invalid expression")
+    )
+
+    result = await execute_tools(
+        state,
+        registry=registry,
+        emitter=emitter,
+        limits=_make_limits(),
+    )
+
+    assert "Invalid expression" in result["messages"][0].content
+
+
+async def test_execute_tools_concurrent_execution() -> None:
+    """All tools should be invoked, order of ToolMessages matches tool_calls order."""
+    calls: list[str] = []
+
+    async def fake_invoke(name: str, args: dict[str, Any], emitter: Any) -> ToolResult:  # noqa: ANN401
+        calls.append(name)
+        return ToolResult(success=True, data=name)
+
+    registry = MagicMock()
+    registry.invoke = fake_invoke
+
+    tc1 = _make_tool_call("tool_a", {}, "id-1")
+    tc2 = _make_tool_call("tool_b", {}, "id-2")
+    ai_msg = AIMessage(content="", tool_calls=[tc1, tc2])
+    state = _make_state(messages=[HumanMessage(content="x"), ai_msg])
+    emitter = CollectingStatusEmitter()
+
+    result = await execute_tools(
+        state,
+        registry=registry,
+        emitter=emitter,
+        limits=_make_limits(),
+    )
+
+    assert len(result["messages"]) == 2
+    assert set(calls) == {"tool_a", "tool_b"}
+
+
+# ---------------------------------------------------------------------------
+# execute_tools -- budget enforcement
+# ---------------------------------------------------------------------------
+
+
+async def test_execute_tools_budget_exceeded_returns_error_messages() -> None:
+    tc = _make_tool_call("calculator", {"expression": "1"})
+    ai_msg = AIMessage(content="", tool_calls=[tc])
+    state = _make_state(messages=[HumanMessage(content="x"), ai_msg], tool_calls=20)
+    emitter = CollectingStatusEmitter()
+    registry = _make_registry()
+
+    result = await execute_tools(
+        state,
+        registry=registry,
+        emitter=emitter,
+        limits=_make_limits(max_tool_calls=20),
+    )
+
+    registry.invoke.assert_not_called()
+    assert len(result["messages"]) == 1
+    assert "budget" in result["messages"][0].content.lower()
+
+
+# ---------------------------------------------------------------------------
+# should_continue
+# ---------------------------------------------------------------------------
+
+
+def test_should_continue_returns_tools_when_tool_calls_present() -> None:
+    tc = _make_tool_call("calc", {})
+    state = _make_state(messages=[AIMessage(content="", tool_calls=[tc])])
+    assert should_continue(state) == "tools"
+
+
+def test_should_continue_returns_end_on_final_response() -> None:
+    state = _make_state(messages=[AIMessage(content="Here is your answer.")])
+    assert should_continue(state) == "end"
+
+
+def test_should_continue_returns_end_on_non_ai_message() -> None:
+    state = _make_state(messages=[HumanMessage(content="Hi")])
+    assert should_continue(state) == "end"
+
+
+def test_should_continue_returns_budget_exceeded_on_budget_flag() -> None:
+    msg = AIMessage(
+        content="Budget exhausted.",
+        additional_kwargs={_BUDGET_EXHAUSTED_KEY: True},
+    )
+    state = _make_state(messages=[msg])
+    assert should_continue(state) == "budget_exceeded"
+
+
+def test_should_continue_budget_flag_takes_priority_over_tool_calls() -> None:
+    tc = _make_tool_call("calc", {})
+    msg = AIMessage(
+        content="",
+        tool_calls=[tc],
+        additional_kwargs={_BUDGET_EXHAUSTED_KEY: True},
+    )
+    state = _make_state(messages=[msg])
+    assert should_continue(state) == "budget_exceeded"

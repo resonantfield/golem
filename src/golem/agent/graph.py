@@ -1,0 +1,120 @@
+"""ReAct graph builder for the M1 single-agent topology."""
+
+import asyncio
+import logging
+from typing import Any
+
+from langgraph.checkpoint.memory import MemorySaver
+from langgraph.graph import END, StateGraph
+
+from golem.agent.nodes import call_model, execute_tools, should_continue
+from golem.agent.prompts import assemble_system_prompt
+from golem.agent.state import AgentState
+from golem.config import GolemConfig, TopologyConfig
+from golem.llm.router import ModelRouter
+from golem.status import StatusEmitter, StatusEvent, StreamingStatusEmitter
+from golem.tools.registry import ToolRegistry
+
+logger = logging.getLogger(__name__)
+
+REACT_SYSTEM_PROMPT = (
+    "You are Golem, a helpful AI assistant. You have access to tools "
+    "that you can use to answer questions and complete tasks.\n\n"
+    "When you need information you don't have, use the available tools. "
+    "When you have enough information to answer, respond directly.\n\n"
+    "Always be accurate. If you are unsure about something and have a tool "
+    "that could help, use it rather than guessing."
+)
+
+
+def build_react_graph(
+    registry: ToolRegistry,
+    router: ModelRouter,
+    config: TopologyConfig,
+    golem_config: GolemConfig,
+) -> Any:  # noqa: ANN401 -- CompiledGraph type not exported from langgraph public API
+    """Build and return a compiled ReAct agent graph.
+
+    The graph has two nodes:
+
+    - ``"agent"``: calls the LLM with tools bound.
+    - ``"tools"``: executes tool calls from the LLM response.
+
+    Conditional edges from ``"agent"``:
+
+    - ``"tools"`` if the response contains tool calls.
+    - ``END`` on final response or budget exhaustion.
+
+    ``"tools"`` always returns to ``"agent"`` to continue the loop.
+
+    Dependencies (client, registry, emitter) are closed over via inner
+    async functions so LangGraph sees the standard ``(state) -> dict``
+    node signature.
+
+    Args:
+        registry: Tool registry with all available tools.
+        router: Model router used to select the LLM backend.
+        config: Topology-level configuration (limits, role mappings, etc.).
+        golem_config: Root Golem configuration.
+
+    Returns:
+        A compiled LangGraph ``StateGraph`` ready for ``ainvoke`` or
+        ``astream_events``.
+    """
+    client = router.get(config.role_backends["default"])
+
+    project_context: str | None = None
+    if golem_config.project_context_file and golem_config.project_context_file.exists():
+        project_context = golem_config.project_context_file.read_text()
+        logger.debug(
+            "Loaded project context",
+            extra={"path": str(golem_config.project_context_file)},
+        )
+
+    system_prompt = assemble_system_prompt(REACT_SYSTEM_PROMPT, project_context)
+    tool_schemas = registry.to_schemas() or None
+    limits = config.limits
+    stream_thinking = config.stream_thinking
+
+    def _make_emitter(correlation_id: str) -> StatusEmitter:
+        queue: asyncio.Queue[StatusEvent] = asyncio.Queue()
+        return StreamingStatusEmitter(
+            queue=queue,
+            agent_name="golem",
+            agent_role="default",
+            correlation_id=correlation_id,
+        )
+
+    async def agent_node(state: AgentState) -> dict[str, Any]:  # noqa: ANN401
+        emitter = _make_emitter(state.get("correlation_id", "unknown"))
+        return await call_model(
+            state,
+            client=client,
+            system_prompt=system_prompt,
+            tool_schemas=tool_schemas,
+            emitter=emitter,
+            limits=limits,
+            stream_thinking=stream_thinking,
+        )
+
+    async def tools_node(state: AgentState) -> dict[str, Any]:  # noqa: ANN401
+        emitter = _make_emitter(state.get("correlation_id", "unknown"))
+        return await execute_tools(
+            state,
+            registry=registry,
+            emitter=emitter,
+            limits=limits,
+        )
+
+    workflow = StateGraph(AgentState)
+    workflow.add_node("agent", agent_node)
+    workflow.add_node("tools", tools_node)
+    workflow.set_entry_point("agent")
+    workflow.add_conditional_edges(
+        "agent",
+        should_continue,
+        {"tools": "tools", "end": END, "budget_exceeded": END},
+    )
+    workflow.add_edge("tools", "agent")
+
+    return workflow.compile(checkpointer=MemorySaver())
