@@ -87,11 +87,7 @@ class CalculatorTool(BaseTool[CalculatorArgs]):
         except ZeroDivisionError:
             return ToolResult(success=False, data="", error="Division by zero.")
         except OverflowError:
-            return ToolResult(
-                success=False, data="", error="Numerical result out of range."
-            )
+            return ToolResult(success=False, data="", error="Numerical result out of range.")
         except (InvalidExpression, SyntaxError, ValueError, TypeError) as exc:
-            return ToolResult(
-                success=False, data="", error=f"Invalid expression: {exc}"
-            )
+            return ToolResult(success=False, data="", error=f"Invalid expression: {exc}")
         return ToolResult(success=True, data=str(result))

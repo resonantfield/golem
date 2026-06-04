@@ -50,8 +50,7 @@ class ModelRouter:
         capable = [
             name
             for name, client in self._clients.items()
-            if capabilities_needed is None
-            or capabilities_needed.issubset(client.capabilities)
+            if capabilities_needed is None or capabilities_needed.issubset(client.capabilities)
         ]
 
         if not capable:

@@ -1,7 +1,34 @@
-# golem
-My Pythonic Extensible Agent Harness
+# Golem
 
-## Development
+An expandable agentic harness for local LLMs running on an NVIDIA DGX Spark. Exposes an OpenAI-compatible API so Open WebUI connects to it out of the box.
+
+## Architecture
+
+```
+Open WebUI  ->  FastAPI (/v1/chat/completions)
+                   |
+            LangGraph ReAct graph
+           /                     \
+     call_model              execute_tools
+    (LLMClient)             (ToolRegistry)
+         |                       |
+   llama-server          calculator, datetime
+   (DGX Spark)              (extensible)
+```
+
+- **Config** (`golem.yaml`) -- backends, topologies, tool manifest, budget limits
+- **LLM client** -- httpx, accepts/returns langchain-core message types, SSE streaming, deepseek reasoning extraction
+- **Tool registry** -- pre/post hooks, manifest loading, concurrent execution
+- **Agent graph** -- LangGraph ReAct loop with budget enforcement and status streaming
+- **API** -- OpenAI-compatible `/v1/models`, `/v1/chat/completions` (streaming + blocking), `/health`
+
+## Requirements
+
+- Python 3.12+
+- [uv](https://docs.astral.sh/uv/)
+- A running `llama-server` instance (local or on the DGX Spark)
+
+## Setup
 
 First-time setup -- installs pytest, mypy, ruff, and pytest-cov into the project virtualenv:
 
@@ -10,6 +37,132 @@ make install-dev
 ```
 
 > Run `make install` instead if you only need production dependencies.
+
+Copy and edit the config:
+
+```bash
+cp golem.yaml.example golem.yaml   # if present, else edit golem.yaml directly
+```
+
+Configure your backends in `golem.yaml`:
+
+```yaml
+backends:
+  my-model:
+    url: "http://localhost:8080/v1"
+    model_name: "my-model-name"
+    capabilities: [text]
+
+topologies:
+  quick:
+    display_name: "Golem Quick"
+    builder: "react"
+    role_backends:
+      default: "my-model"
+```
+
+## Running
+
+```bash
+uv run python -m golem
+```
+
+This reads `server.host` and `server.port` from `golem.yaml` (defaults: `0.0.0.0:8100`) and emits structured logs.
+
+For local development with auto-reload:
+
+```bash
+make serve
+```
+
+`make serve` runs uvicorn directly with `--reload` and a **hardcoded** `--host 0.0.0.0 --port 8100`, so it ignores the `server` block in `golem.yaml`. Use `python -m golem` when you need the configured host/port.
+
+Point Open WebUI at `http://<host>:8100` as an OpenAI-compatible endpoint.
+
+## Endpoints
+
+| Endpoint | Description |
+|---|---|
+| `GET /health` | Backend connectivity status |
+| `GET /v1/models` | Lists topologies as OpenAI model objects |
+| `POST /v1/chat/completions` | Chat endpoint, supports `stream: true` and `stream: false` |
+
+## Observability
+
+- **Structured logging** -- structlog emits JSON in production and human-readable console output when `log_level` is `DEBUG`. Standard-library loggers (httpx, uvicorn, langgraph) are routed through the same pipeline.
+- **Request correlation IDs** -- every request is assigned a correlation ID, bound for the duration of the request so every log line it produces carries the same `correlation_id`. The same ID is threaded into agent state and status events. If the client sends an `x-request-id` or `x-correlation-id` header, that value is reused; otherwise one is generated. The ID is returned on the response as `x-request-id`.
+- **Startup backend health check** -- at startup each configured backend is health-checked concurrently (5s timeout each). Unreachable backends log a warning but do not prevent startup, so the harness comes up even if the DGX Spark is offline.
+
+## Configuration
+
+`golem.yaml` fields:
+
+| Field | Default | Description |
+|---|---|---|
+| `backends` | required | Named llama-server endpoints |
+| `topologies` | required | Named agent configurations |
+| `tools_manifest` | `[]` | Dotted paths to `BaseTool` subclasses to register |
+| `project_context_file` | `"golem.md"` | Optional project context prepended to system prompt |
+| `log_level` | `"INFO"` | `DEBUG` enables console logging; production emits JSON |
+| `server.host` | `"0.0.0.0"` | Bind address |
+| `server.port` | `8100` | Listen port |
+
+### Budget limits (per topology)
+
+```yaml
+limits:
+  max_llm_calls: 10
+  max_tool_calls: 20
+  max_total_tokens: 50000
+  max_wall_clock_seconds: 120
+```
+
+### SSE streaming format
+
+Status events appear as visible markdown in the stream, readable in Open WebUI without frontend changes. They stream in real time as the graph runs. Once the graph finishes, a `---` separator divides the status block from the final answer so the answer renders as its own paragraph rather than being absorbed into the status blockquote:
+
+```
+> *[thinking]* analyzing the request...
+> **[golem]** calculator({"expression": "sqrt(144)"})
+> **[golem]** calculator -> success
+
+---
+
+Here is the answer: 12
+```
+
+## Adding tools
+
+Implement `BaseTool[ArgsT]` and add the dotted path to `tools_manifest` in `golem.yaml`:
+
+```python
+from pydantic import BaseModel
+from golem.tools.base import BaseTool, ToolMetadata, ToolResult
+from golem.status import StatusEmitter
+
+class MyArgs(BaseModel):
+    query: str
+
+class MyTool(BaseTool[MyArgs]):
+    @property
+    def metadata(self) -> ToolMetadata:
+        return ToolMetadata(
+            name="my_tool",
+            description="Does something useful.",
+            args_schema=MyArgs,
+        )
+
+    async def execute(self, args: MyArgs, emitter: StatusEmitter) -> ToolResult:
+        await emitter.emit("tool_call", f"Running my_tool({args.query})")
+        return ToolResult(success=True, data="result")
+```
+
+```yaml
+tools_manifest:
+  - "mypackage.tools.MyTool"
+```
+
+## Development
 
 Once installed, `make` (or `make help`) lists all available commands.
 
@@ -20,7 +173,9 @@ Once installed, `make` (or `make help`) lists all available commands.
 | `make check` | Run all quality checks (lint, format, type-check, tests) |
 | `make test` | Run tests only |
 | `make lint` | Ruff lint check |
+| `make lint-fix` | Auto-fix lint issues |
 | `make fmt` | Auto-format with ruff |
 | `make type-check` | mypy strict type check |
 | `make coverage` | Run tests with coverage; HTML report written to `htmlcov/index.html` |
+| `make serve` | Start uvicorn with `--reload` on a hardcoded `0.0.0.0:8100` (dev only) |
 | `make clean` | Remove virtualenv, caches, and build artifacts |

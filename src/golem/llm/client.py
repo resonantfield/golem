@@ -86,9 +86,7 @@ class LLMClient:
             return {"role": "user", "content": msg.content}
 
         if isinstance(msg, ToolMessage):
-            content = (
-                msg.content if isinstance(msg.content, str) else json.dumps(msg.content)
-            )
+            content = msg.content if isinstance(msg.content, str) else json.dumps(msg.content)
             return {
                 "role": "tool",
                 "content": content,
@@ -283,9 +281,7 @@ class LLMClient:
             LLMClientError: If the server returns an HTTP error.
         """
         url = f"{self._config.url}/chat/completions"
-        payload = self._build_payload(
-            messages, tools, temperature, max_tokens, stream=True
-        )
+        payload = self._build_payload(messages, tools, temperature, max_tokens, stream=True)
 
         try:
             async with self._http.stream("POST", url, json=payload) as response:

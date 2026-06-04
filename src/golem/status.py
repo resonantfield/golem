@@ -4,11 +4,12 @@ StatusEmitter is a Protocol so any class satisfying the interface can be
 injected into nodes and tools without inheriting from a common base.
 """
 
-import asyncio
 import logging
 from datetime import UTC, datetime
 from typing import Literal, Protocol
 
+import structlog
+from langgraph.types import StreamWriter
 from pydantic import BaseModel, Field
 from uuid_utils import uuid7
 
@@ -36,6 +37,23 @@ def new_correlation_id() -> str:
         A string representation of a UUID7.
     """
     return str(uuid7())
+
+
+def current_correlation_id() -> str:
+    """Return the correlation ID bound to the current request context.
+
+    Reads the ``correlation_id`` bound via ``structlog.contextvars`` (set
+    by the request middleware). Falls back to generating a fresh ID when
+    none is bound, so callers outside a request context still get a usable
+    value.
+
+    Returns:
+        The bound correlation ID, or a newly generated one if unbound.
+    """
+    bound = structlog.contextvars.get_contextvars().get("correlation_id")
+    if isinstance(bound, str):
+        return bound
+    return new_correlation_id()
 
 
 class StatusEvent(BaseModel):
@@ -76,10 +94,14 @@ class StatusEmitter(Protocol):
 
 
 class StreamingStatusEmitter:
-    """Production implementation. Pushes events to an async queue for SSE.
+    """Production implementation. Emits events to a LangGraph custom stream.
+
+    Wraps the ``StreamWriter`` that LangGraph injects into a node. Each
+    ``emit`` call pushes a ``StatusEvent`` onto the custom stream, where
+    the SSE layer consumes it via ``graph.astream(stream_mode="custom")``.
 
     Args:
-        queue: The async queue to push StatusEvent objects onto.
+        writer: The LangGraph stream writer to push StatusEvent objects to.
         agent_name: Display name of the agent emitting events.
         agent_role: Role of the agent.
         correlation_id: Request-scoped identifier for log correlation.
@@ -87,18 +109,18 @@ class StreamingStatusEmitter:
 
     def __init__(
         self,
-        queue: asyncio.Queue[StatusEvent],
+        writer: StreamWriter,
         agent_name: str,
         agent_role: str,
         correlation_id: str,
     ) -> None:
-        self._queue = queue
+        self._writer = writer
         self._agent_name = agent_name
         self._agent_role = agent_role
         self._correlation_id = correlation_id
 
     async def emit(self, event_type: str, summary: str) -> None:
-        """Push a StatusEvent onto the queue.
+        """Push a StatusEvent onto the LangGraph custom stream.
 
         Args:
             event_type: Semantic category of the event.
@@ -111,7 +133,7 @@ class StreamingStatusEmitter:
             summary=summary,
             correlation_id=self._correlation_id,
         )
-        await self._queue.put(event)
+        self._writer(event)
 
 
 class CollectingStatusEmitter:

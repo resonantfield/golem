@@ -1,7 +1,13 @@
 """Shared pytest fixtures."""
 
-import pytest
+from pathlib import Path
+from unittest.mock import AsyncMock, MagicMock
 
+import pytest
+from langchain_core.messages import AIMessage
+
+from golem.config import BackendConfig, GolemConfig, TopologyConfig, TopologyLimits
+from golem.llm.models import TokenUsage
 from golem.status import CollectingStatusEmitter
 from golem.tools.calculator import CalculatorTool
 from golem.tools.datetime_tool import DatetimeTool
@@ -25,3 +31,54 @@ def test_registry() -> ToolRegistry:
     registry.register(DatetimeTool())
     registry.register(CalculatorTool())
     return registry
+
+
+def _make_mock_client(responses: list[AIMessage]) -> MagicMock:
+    """Build a mock LLMClient that returns scripted AIMessage responses in sequence."""
+    token_usage = TokenUsage(prompt_tokens=10, completion_tokens=20, total_tokens=30)
+    client = MagicMock()
+    client.backend_name = "mock-backend"
+    client.chat = AsyncMock(side_effect=[(msg, token_usage) for msg in responses])
+    client.health_check = AsyncMock(return_value=True)
+    client.close = AsyncMock()
+    return client
+
+
+@pytest.fixture
+def mock_llm_client() -> MagicMock:
+    """A mock LLMClient that returns a single plain text response."""
+    return _make_mock_client([AIMessage(content="Mock response")])
+
+
+@pytest.fixture
+def test_config(tmp_path: Path) -> GolemConfig:
+    """A GolemConfig with a mock backend and a single react topology."""
+    backend = BackendConfig(
+        url="http://localhost:9999/v1",
+        model_name="mock-model",
+        capabilities=frozenset({"text"}),
+    )
+    topology = TopologyConfig(
+        display_name="Mock Topology",
+        builder="react",
+        role_backends={"default": "mock"},
+        limits=TopologyLimits(max_llm_calls=5),
+    )
+    return GolemConfig(
+        backends={"mock": backend},
+        topologies={"mock": topology},
+        tools_manifest=[
+            "golem.tools.datetime_tool.DatetimeTool",
+            "golem.tools.calculator.CalculatorTool",
+        ],
+        project_context_file=None,
+    )
+
+
+def make_scripted_client(responses: list[AIMessage]) -> MagicMock:
+    """Build a mock LLMClient with a custom response sequence.
+
+    Exported as a function (not fixture) so integration tests can call it
+    directly with their own response lists.
+    """
+    return _make_mock_client(responses)

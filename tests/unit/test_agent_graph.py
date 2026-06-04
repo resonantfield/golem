@@ -143,9 +143,7 @@ async def test_graph_ainvoke_returns_final_response() -> None:
         "budget_usage": usage,
     }
 
-    result = await graph.ainvoke(
-        initial_state, config={"configurable": {"thread_id": "t1"}}
-    )
+    result = await graph.ainvoke(initial_state, config={"configurable": {"thread_id": "t1"}})
 
     messages = result["messages"]
     last = messages[-1]
@@ -168,9 +166,7 @@ async def test_graph_ainvoke_increments_llm_calls() -> None:
         "budget_usage": usage,
     }
 
-    result = await graph.ainvoke(
-        initial_state, config={"configurable": {"thread_id": "t2"}}
-    )
+    result = await graph.ainvoke(initial_state, config={"configurable": {"thread_id": "t2"}})
 
     assert result["budget_usage"]["llm_calls"] == 1
 
@@ -191,9 +187,7 @@ async def test_graph_stops_at_budget(tmp_path: Path) -> None:
         "budget_usage": usage,
     }
 
-    result = await graph.ainvoke(
-        initial_state, config={"configurable": {"thread_id": "t3"}}
-    )
+    result = await graph.ainvoke(initial_state, config={"configurable": {"thread_id": "t3"}})
 
     last = result["messages"][-1]
     assert isinstance(last, AIMessage)

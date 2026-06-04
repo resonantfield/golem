@@ -1,6 +1,5 @@
 """Unit tests for golem.status."""
 
-import asyncio
 from datetime import UTC
 
 import pytest
@@ -135,75 +134,51 @@ class TestCollectingStatusEmitter:
 class TestStreamingStatusEmitter:
     """Tests for StreamingStatusEmitter."""
 
-    async def test_emit_puts_event_on_queue(self) -> None:
-        """emit() puts a StatusEvent onto the queue."""
-        queue: asyncio.Queue[StatusEvent] = asyncio.Queue()
+    async def test_emit_calls_writer_with_event(self) -> None:
+        """emit() pushes a StatusEvent to the writer."""
+        events: list[StatusEvent] = []
         emitter = StreamingStatusEmitter(
-            queue=queue,
+            writer=events.append,
             agent_name="agent",
             agent_role="default",
             correlation_id="corr-1",
         )
         await emitter.emit("thinking", "Processing")
-        assert queue.qsize() == 1
-        event = queue.get_nowait()
-        assert isinstance(event, StatusEvent)
-        assert event.summary == "Processing"
+        assert len(events) == 1
+        assert isinstance(events[0], StatusEvent)
+        assert events[0].summary == "Processing"
 
     async def test_emit_event_has_correct_fields(self) -> None:
-        """Event on queue has all fields set from emitter configuration."""
-        queue: asyncio.Queue[StatusEvent] = asyncio.Queue()
+        """Event pushed to the writer has all fields set from emitter config."""
+        events: list[StatusEvent] = []
         emitter = StreamingStatusEmitter(
-            queue=queue,
+            writer=events.append,
             agent_name="MyAgent",
             agent_role="worker",
             correlation_id="corr-42",
         )
         await emitter.emit("tool_call", "Calling calculator")
-        event = queue.get_nowait()
+        event = events[0]
         assert event.agent_name == "MyAgent"
         assert event.agent_role == "worker"
         assert event.correlation_id == "corr-42"
         assert event.event_type == "tool_call"
         assert event.summary == "Calling calculator"
 
-    async def test_multiple_emits_fill_queue_in_order(self) -> None:
-        """Multiple emit() calls put events onto the queue in order."""
-        queue: asyncio.Queue[StatusEvent] = asyncio.Queue()
+    async def test_multiple_emits_call_writer_in_order(self) -> None:
+        """Multiple emit() calls push events to the writer in order."""
+        events: list[StatusEvent] = []
         emitter = StreamingStatusEmitter(
-            queue=queue,
+            writer=events.append,
             agent_name="agent",
             agent_role="default",
             correlation_id="corr-1",
         )
         await emitter.emit("thinking", "first")
         await emitter.emit("tool_call", "second")
-        assert queue.qsize() == 2
-        first = queue.get_nowait()
-        second = queue.get_nowait()
-        assert first.summary == "first"
-        assert second.summary == "second"
-
-    async def test_end_to_end_with_real_queue(self) -> None:
-        """End-to-end: emit and consume events from a real asyncio.Queue."""
-        queue: asyncio.Queue[StatusEvent] = asyncio.Queue()
-        emitter = StreamingStatusEmitter(
-            queue=queue,
-            agent_name="e2e-agent",
-            agent_role="default",
-            correlation_id="e2e-corr",
-        )
-
-        await emitter.emit("thinking", "start")
-        await emitter.emit("speaking", "done")
-
-        collected: list[StatusEvent] = []
-        while not queue.empty():
-            collected.append(await queue.get())
-
-        assert len(collected) == 2
-        assert collected[0].event_type == "thinking"
-        assert collected[1].event_type == "speaking"
+        assert len(events) == 2
+        assert events[0].summary == "first"
+        assert events[1].summary == "second"
 
 
 class TestNewCorrelationId:

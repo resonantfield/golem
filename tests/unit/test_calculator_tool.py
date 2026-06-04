@@ -123,26 +123,20 @@ async def test_combined_expression(tool: CalculatorTool) -> None:
 # ---------------------------------------------------------------------------
 
 
-async def test_division_by_zero(
-    tool: CalculatorTool, emitter: CollectingStatusEmitter
-) -> None:
+async def test_division_by_zero(tool: CalculatorTool, emitter: CollectingStatusEmitter) -> None:
     result = await tool.execute(CalculatorArgs(expression="1 / 0"), emitter)
     assert result.success is False
     assert result.error is not None
     assert "zero" in result.error.lower()
 
 
-async def test_invalid_expression(
-    tool: CalculatorTool, emitter: CollectingStatusEmitter
-) -> None:
+async def test_invalid_expression(tool: CalculatorTool, emitter: CollectingStatusEmitter) -> None:
     result = await tool.execute(CalculatorArgs(expression="not an expression @@@@"), emitter)
     assert result.success is False
     assert result.error is not None
 
 
-async def test_empty_expression(
-    tool: CalculatorTool, emitter: CollectingStatusEmitter
-) -> None:
+async def test_empty_expression(tool: CalculatorTool, emitter: CollectingStatusEmitter) -> None:
     result = await tool.execute(CalculatorArgs(expression=""), emitter)
     assert result.success is False
 

@@ -50,18 +50,14 @@ async def test_utc_default_returns_iso_string(
     assert parsed.tzinfo is not None
 
 
-async def test_timezone_new_york(
-    tool: DatetimeTool, emitter: CollectingStatusEmitter
-) -> None:
+async def test_timezone_new_york(tool: DatetimeTool, emitter: CollectingStatusEmitter) -> None:
     result = await tool.execute(DatetimeArgs(timezone="America/New_York"), emitter)
     assert result.success is True
     parsed = datetime.fromisoformat(result.data)
     assert parsed.tzinfo is not None
 
 
-async def test_timezone_london(
-    tool: DatetimeTool, emitter: CollectingStatusEmitter
-) -> None:
+async def test_timezone_london(tool: DatetimeTool, emitter: CollectingStatusEmitter) -> None:
     result = await tool.execute(DatetimeArgs(timezone="Europe/London"), emitter)
     assert result.success is True
 
@@ -84,9 +80,7 @@ async def test_default_timezone_is_utc(
     assert result.success is True
 
 
-async def test_run_with_valid_args(
-    tool: DatetimeTool, emitter: CollectingStatusEmitter
-) -> None:
+async def test_run_with_valid_args(tool: DatetimeTool, emitter: CollectingStatusEmitter) -> None:
     result = await tool.run({"timezone": "UTC"}, emitter)
     assert result.success is True
 

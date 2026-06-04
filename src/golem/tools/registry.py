@@ -61,8 +61,7 @@ class ToolRegistry:
         """
         if name not in self._tools:
             raise ToolNotFoundError(
-                f"Tool '{name}' is not registered. "
-                f"Known tools: {list(self._tools.keys())}"
+                f"Tool '{name}' is not registered. Known tools: {list(self._tools.keys())}"
             )
         return self._tools[name]
 
@@ -218,9 +217,7 @@ class ToolRegistry:
                     f"Class '{class_name}' not found in module '{module_path}'."
                 )
             if not (isinstance(cls_obj, type) and issubclass(cls_obj, BaseTool)):
-                raise ConfigurationError(
-                    f"'{path}' is not a BaseTool subclass."
-                )
+                raise ConfigurationError(f"'{path}' is not a BaseTool subclass.")
 
             registry.register(cls_obj())
             logger.debug("Loaded tool from manifest", extra={"path": path})

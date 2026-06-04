@@ -1,18 +1,18 @@
 """ReAct graph builder for the M1 single-agent topology."""
 
-import asyncio
 import logging
 from typing import Any
 
 from langgraph.checkpoint.memory import MemorySaver
 from langgraph.graph import END, StateGraph
+from langgraph.types import StreamWriter
 
 from golem.agent.nodes import call_model, execute_tools, should_continue
 from golem.agent.prompts import assemble_system_prompt
 from golem.agent.state import AgentState
 from golem.config import GolemConfig, TopologyConfig
 from golem.llm.router import ModelRouter
-from golem.status import StatusEmitter, StatusEvent, StreamingStatusEmitter
+from golem.status import StatusEmitter, StreamingStatusEmitter
 from golem.tools.registry import ToolRegistry
 
 logger = logging.getLogger(__name__)
@@ -76,17 +76,16 @@ def build_react_graph(
     limits = config.limits
     stream_thinking = config.stream_thinking
 
-    def _make_emitter(correlation_id: str) -> StatusEmitter:
-        queue: asyncio.Queue[StatusEvent] = asyncio.Queue()
+    def _make_emitter(writer: StreamWriter, correlation_id: str) -> StatusEmitter:
         return StreamingStatusEmitter(
-            queue=queue,
+            writer=writer,
             agent_name="golem",
             agent_role="default",
             correlation_id=correlation_id,
         )
 
-    async def agent_node(state: AgentState) -> dict[str, Any]:  # noqa: ANN401
-        emitter = _make_emitter(state.get("correlation_id", "unknown"))
+    async def agent_node(state: AgentState, writer: StreamWriter) -> dict[str, Any]:  # noqa: ANN401
+        emitter = _make_emitter(writer, state.get("correlation_id", "unknown"))
         return await call_model(
             state,
             client=client,
@@ -97,8 +96,8 @@ def build_react_graph(
             stream_thinking=stream_thinking,
         )
 
-    async def tools_node(state: AgentState) -> dict[str, Any]:  # noqa: ANN401
-        emitter = _make_emitter(state.get("correlation_id", "unknown"))
+    async def tools_node(state: AgentState, writer: StreamWriter) -> dict[str, Any]:  # noqa: ANN401
+        emitter = _make_emitter(writer, state.get("correlation_id", "unknown"))
         return await execute_tools(
             state,
             registry=registry,

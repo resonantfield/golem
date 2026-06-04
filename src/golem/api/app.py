@@ -1,0 +1,332 @@
+"""FastAPI application factory and endpoint definitions."""
+
+import logging
+from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import asynccontextmanager
+from typing import Any
+
+import structlog
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.responses import StreamingResponse
+from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, SystemMessage
+
+from golem.agent.state import BudgetUsage
+from golem.api.dependencies import get_graph, setup_dependencies, teardown_dependencies
+from golem.api.models import (
+    ChatCompletionChoice,
+    ChatCompletionRequest,
+    ChatCompletionResponse,
+    ModelObject,
+)
+from golem.api.streaming import format_done, format_status_event, format_token
+from golem.config import GolemConfig
+from golem.status import StatusEvent, current_correlation_id, new_correlation_id
+
+logger = logging.getLogger(__name__)
+
+# Minimal ASGI type aliases. Pure ASGI (not BaseHTTPMiddleware) so the bound
+# correlation ID propagates into the endpoint, graph nodes, and SSE generator,
+# which all run in the same context as the middleware.
+ASGIScope = dict[str, Any]
+ASGIMessage = dict[str, Any]
+ASGIReceive = Callable[[], Awaitable[ASGIMessage]]
+ASGISend = Callable[[ASGIMessage], Awaitable[None]]
+ASGIApp = Callable[[ASGIScope, ASGIReceive, ASGISend], Awaitable[None]]
+
+
+class CorrelationIdMiddleware:
+    """Bind a request-scoped correlation ID for structured logging.
+
+    Pure ASGI middleware: the downstream app is awaited in the same context
+    as the binding, so the ID is visible to the endpoint, the graph nodes,
+    and the SSE generator. ``BaseHTTPMiddleware`` is deliberately avoided
+    because it runs the downstream in a separate task, which breaks
+    contextvar propagation for streaming responses.
+
+    For each HTTP request, reuses an inbound ``x-request-id`` or
+    ``x-correlation-id`` header when present, otherwise generates a fresh
+    UUID7. The ID is bound via ``structlog.contextvars`` so every stdlib log
+    record emitted during the request carries it, and is cleared afterwards
+    so it never leaks across requests on the same worker.
+
+    Args:
+        app: The downstream ASGI application.
+    """
+
+    def __init__(self, app: ASGIApp) -> None:
+        self._app = app
+
+    async def __call__(
+        self,
+        scope: ASGIScope,
+        receive: ASGIReceive,
+        send: ASGISend,
+    ) -> None:
+        """Bind the correlation ID, await the downstream app, then clear it."""
+        if scope["type"] != "http":
+            await self._app(scope, receive, send)
+            return
+
+        cid = self._resolve_id(scope)
+
+        async def _send_with_header(message: ASGIMessage) -> None:
+            if message["type"] == "http.response.start":
+                headers = list(message.get("headers", []))
+                headers.append((b"x-request-id", cid.encode("latin-1")))
+                message = {**message, "headers": headers}
+            await send(message)
+
+        structlog.contextvars.bind_contextvars(correlation_id=cid)
+        try:
+            await self._app(scope, receive, _send_with_header)
+        finally:
+            structlog.contextvars.clear_contextvars()
+
+    @staticmethod
+    def _resolve_id(scope: ASGIScope) -> str:
+        """Return an inbound request/correlation ID header, or a new one."""
+        for raw_name, raw_value in scope.get("headers", []):
+            if raw_name in (b"x-request-id", b"x-correlation-id"):
+                value: str = raw_value.decode("latin-1").strip()
+                if value:
+                    return value
+        return new_correlation_id()
+
+
+def _convert_messages(raw: list[dict[str, Any]]) -> list[Any]:  # noqa: ANN401
+    """Convert OpenAI-format message dicts to langchain-core message objects.
+
+    Only ``role: "user"`` messages are converted; others are skipped.
+    The last user message is what drives the agent for M1.
+
+    Args:
+        raw: List of OpenAI-format message dicts.
+
+    Returns:
+        List of langchain-core ``BaseMessage`` instances.
+    """
+    result: list[BaseMessage] = []
+    for msg in raw:
+        role = msg.get("role", "")
+        content = msg.get("content", "")
+        if role == "user":
+            result.append(HumanMessage(content=content))
+        elif role == "assistant":
+            result.append(AIMessage(content=content))
+        elif role == "system":
+            result.append(SystemMessage(content=content))
+    return result
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+    """Startup: load config, build clients and graphs. Shutdown: close clients.
+
+    Args:
+        app: The FastAPI application instance.
+
+    Yields:
+        Control to the running application.
+    """
+    await setup_dependencies(app)
+    logger.info("Golem startup complete")
+    yield
+    await teardown_dependencies(app)
+    logger.info("Golem shutdown complete")
+
+
+def create_app(config: GolemConfig | None = None) -> FastAPI:
+    """Factory function for the FastAPI application.
+
+    Args:
+        config: Pre-built config for testing. When ``None``, config is
+            loaded from ``golem.yaml`` during the lifespan startup.
+
+    Returns:
+        A configured FastAPI instance with all routes registered.
+    """
+    if config is not None:
+
+        @asynccontextmanager
+        async def _test_lifespan(app: FastAPI) -> AsyncIterator[None]:
+            await setup_dependencies(app, config=config)
+            yield
+            await teardown_dependencies(app)
+
+        app = FastAPI(title="Golem", lifespan=_test_lifespan)
+    else:
+        app = FastAPI(title="Golem", lifespan=lifespan)
+
+    app.add_middleware(CorrelationIdMiddleware)
+
+    # -------------------------------------------------------------------------
+    # Health
+    # -------------------------------------------------------------------------
+
+    @app.get("/health")
+    async def health(request: Request) -> dict[str, Any]:  # noqa: ANN401
+        """Return 200 with backend connectivity status.
+
+        Returns:
+            Dict with ``status`` key and per-backend health flags.
+        """
+        clients = getattr(request.app.state, "clients", {})
+        backend_status: dict[str, bool] = {}
+        for name, client in clients.items():
+            backend_status[name] = await client.health_check()
+        overall = all(backend_status.values()) if backend_status else True
+        return {"status": "ok" if overall else "degraded", "backends": backend_status}
+
+    # -------------------------------------------------------------------------
+    # Models
+    # -------------------------------------------------------------------------
+
+    @app.get("/v1/models")
+    async def list_models(request: Request) -> dict[str, Any]:  # noqa: ANN401
+        """Return available topologies as OpenAI-compatible model objects.
+
+        Returns:
+            OpenAI ``/v1/models`` compatible response dict.
+        """
+        cfg: GolemConfig = request.app.state.golem_config
+        objects = [ModelObject(id=topology.display_name) for topology in cfg.topologies.values()]
+        return {"object": "list", "data": [m.model_dump() for m in objects]}
+
+    # -------------------------------------------------------------------------
+    # Chat completions
+    # -------------------------------------------------------------------------
+
+    @app.post("/v1/chat/completions")
+    async def chat_completions(
+        body: ChatCompletionRequest,
+        request: Request,
+    ) -> Any:  # noqa: ANN401
+        """Handle a chat completion request.
+
+        Supports both streaming (SSE) and blocking modes. The ``model``
+        field selects the topology by display name or internal key.
+
+        Args:
+            body: The parsed request body.
+            request: The raw FastAPI request (for app.state access).
+
+        Returns:
+            ``StreamingResponse`` for SSE, or a ``ChatCompletionResponse``
+            for blocking requests.
+        """
+        cfg: GolemConfig = request.app.state.golem_config
+
+        # Resolve model name: try display_name first, then internal key.
+        topology_key = _resolve_topology(cfg, body.model)
+        graph = get_graph(request.app, topology_key)
+
+        # Reuse the ID the middleware bound for logging so logs, agent state,
+        # and status events all share one correlation ID.
+        correlation_id = current_correlation_id()
+        messages = _convert_messages(body.messages)
+        if not messages:
+            raise HTTPException(status_code=400, detail="No messages provided.")
+
+        initial_budget: BudgetUsage = {"llm_calls": 0, "tool_calls": 0, "total_tokens": 0}
+        initial_state = {
+            "messages": messages,
+            "status_updates": [],
+            "correlation_id": correlation_id,
+            "budget_usage": initial_budget,
+        }
+        thread_id = correlation_id
+
+        if body.stream:
+            return StreamingResponse(
+                _stream_graph(graph, initial_state, thread_id, correlation_id),
+                media_type="text/event-stream",
+            )
+
+        # Blocking mode
+        result = await graph.ainvoke(
+            initial_state,
+            config={"configurable": {"thread_id": thread_id}},
+        )
+        final_message = result["messages"][-1]
+        content = final_message.content if hasattr(final_message, "content") else ""
+
+        return ChatCompletionResponse(
+            id=f"chatcmpl-{correlation_id}",
+            model=body.model,
+            choices=[ChatCompletionChoice(message={"role": "assistant", "content": content})],
+        )
+
+    return app
+
+
+def _resolve_topology(config: GolemConfig, model_name: str) -> str:
+    """Resolve an OpenAI model name to a topology key.
+
+    Checks internal keys first, then display names.
+
+    Args:
+        config: The loaded Golem config.
+        model_name: The ``model`` field from the request.
+
+    Returns:
+        The internal topology key.
+
+    Raises:
+        HTTPException: 404 if no matching topology is found.
+    """
+    if model_name in config.topologies:
+        return model_name
+    for key, topology in config.topologies.items():
+        if topology.display_name == model_name:
+            return key
+    raise HTTPException(status_code=404, detail=f"Model '{model_name}' not found.")
+
+
+async def _stream_graph(
+    graph: Any,  # noqa: ANN401
+    initial_state: dict[str, Any],  # noqa: ANN401
+    thread_id: str,
+    correlation_id: str,
+) -> AsyncIterator[str]:
+    """Drive the graph and yield SSE chunks in real time.
+
+    Status events emitted by nodes through the LangGraph custom stream are
+    formatted as visible markdown and yielded as they occur. Once the graph
+    completes, a separator is emitted (when any status was shown) so the
+    final answer renders as its own paragraph outside the status blockquote,
+    followed by the final assistant message and the terminal sentinel.
+
+    Args:
+        graph: Compiled LangGraph graph.
+        initial_state: Initial agent state dict.
+        thread_id: LangGraph thread identifier.
+        correlation_id: Request-scoped ID for log correlation.
+
+    Yields:
+        SSE-formatted strings.
+    """
+    config = {"configurable": {"thread_id": thread_id}}
+    logger.debug(
+        "Starting stream",
+        extra={"correlation_id": correlation_id, "thread_id": thread_id},
+    )
+    saw_status = False
+    try:
+        async for event in graph.astream(initial_state, config, stream_mode="custom"):
+            if isinstance(event, StatusEvent):
+                saw_status = True
+                yield format_status_event(event)
+        snapshot = await graph.aget_state(config)
+        final = snapshot.values["messages"][-1]
+        content: str = final.content if hasattr(final, "content") else ""
+        if content:
+            if saw_status:
+                yield format_token("\n\n---\n\n")
+            yield format_token(content)
+    except Exception as exc:  # noqa: BLE001 -- errors must not crash the SSE stream
+        logger.exception(
+            "Graph execution error during streaming",
+            exc_info=exc,
+            extra={"correlation_id": correlation_id},
+        )
+    yield format_done()

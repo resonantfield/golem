@@ -245,17 +245,13 @@ async def test_call_model_budget_exceeded_emits_budget_warning() -> None:
 # ---------------------------------------------------------------------------
 
 
-def _make_tool_call(
-    name: str, args: dict[str, Any], call_id: str = "tc-1"
-) -> dict[str, Any]:
+def _make_tool_call(name: str, args: dict[str, Any], call_id: str = "tc-1") -> dict[str, Any]:
     return {"name": name, "args": args, "id": call_id}
 
 
 def _make_registry(result_data: str = "42", success: bool = True) -> MagicMock:
     registry = MagicMock()
-    registry.invoke = AsyncMock(
-        return_value=ToolResult(success=success, data=result_data)
-    )
+    registry.invoke = AsyncMock(return_value=ToolResult(success=success, data=result_data))
     return registry
 
 

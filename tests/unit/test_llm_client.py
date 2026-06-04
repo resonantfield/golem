@@ -321,9 +321,7 @@ async def test_chat_stream_yields_lines(client: LLMClient) -> None:
         'data: {"choices":[{"delta":{"content":" world"}}]}\n\n'
         "data: [DONE]\n\n"
     )
-    respx.post(COMPLETIONS_URL).mock(
-        return_value=httpx.Response(200, text=sse_body)
-    )
+    respx.post(COMPLETIONS_URL).mock(return_value=httpx.Response(200, text=sse_body))
     lines = [line async for line in client.chat_stream([HumanMessage(content="hi")])]
 
     assert len(lines) == 3
