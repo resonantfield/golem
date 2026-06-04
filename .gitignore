@@ -9,6 +9,10 @@ dist/
 *.egg-info/
 *.egg
 
+# Container image exports (make save)
+*.tar
+golem-*.tar
+
 # Unit test / coverage
 htmlcov/
 .coverage

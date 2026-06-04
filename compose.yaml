@@ -1,0 +1,28 @@
+services:
+  golem:
+    build:
+      context: .
+      args:
+        VERSION: ${VERSION:-0.0.0}
+    image: resonatfield/golem:${VERSION:-latest}
+    container_name: golem
+    restart: unless-stopped
+    ports:
+      - "8100:8100"
+    env_file:
+      - .env                 # BROWSERLESS_TOKEN (and optional URL overrides)
+    environment:
+      # Tool services reached by service name on the shared network.
+      SEARXNG_URL: ${SEARXNG_URL:-http://searxng:8080}
+      BROWSERLESS_URL: ${BROWSERLESS_URL:-http://browserless:3000}
+      # BROWSERLESS_TOKEN comes from .env via env_file.
+      # Qwen backend URLs are NOT here; they live in the mounted golem.yaml.
+    volumes:
+      - ./golem.yaml:/app/golem.yaml:ro
+    networks:
+      - openwebui
+
+networks:
+  openwebui:
+    external: true
+    name: REPLACE_WITH_EXISTING_OPENWEBUI_NETWORK_NAME

@@ -51,6 +51,32 @@ release: check ## Tag a release (usage: make release v=0.2.0)
 	git push origin v$(v)
 	@echo "Tagged and pushed v$(v)"
 
+# ---------- Container ----------
+IMAGE ?= resonatfield/golem
+REGISTRY ?=
+
+# v0.1.0 -> 0.1.0; override with `make build VERSION=0.2.0`
+PKG_VERSION ?= $(shell git describe --tags --abbrev=0 2>/dev/null | sed 's/^v//' || echo 0.0.0)
+
+.PHONY: build save up down logs
+
+build: ## Build the image (amd64)
+	sudo docker build --network=host \
+		--build-arg VERSION=$(PKG_VERSION) \
+		-t $(IMAGE):$(PKG_VERSION) -t $(IMAGE):latest .
+
+save: ## Export the image to a tarball for docker load on the target
+	sudo docker save $(IMAGE):$(PKG_VERSION) $(IMAGE):latest -o golem-$(PKG_VERSION).tar
+
+up: ## Start Golem via docker compose
+	VERSION=$(PKG_VERSION) sudo docker compose up -d
+
+down: ## Stop Golem
+	sudo docker compose down
+
+logs: ## Tail Golem logs
+	sudo docker compose logs -f golem
+
 # --Help -----------------------------------------------------------------------
 help: ## Display this help
 	@grep -E '^[a-zA-Z0-9_-]+:.*## ' $(MAKEFILE_LIST) \

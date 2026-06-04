@@ -79,6 +79,57 @@ make serve
 
 Point Open WebUI at `http://<host>:8100` as an OpenAI-compatible endpoint.
 
+## Running with Docker
+
+Golem ships as a lightweight container that holds no models and nothing GPU-related. It reaches the Spark (llama-server) by host address and the tool services by service name on the shared Docker network.
+
+1. **Tool env:** copy `.env.example` to `.env` and set `BROWSERLESS_TOKEN` (and optionally override `SEARXNG_URL` / `BROWSERLESS_URL`):
+
+   ```bash
+   cp .env.example .env
+   ```
+
+2. **Config:** copy `golem.yaml.example` to `golem.yaml` and set your backend and topology config. The Spark backend URLs live here (use the Spark's host address, not `localhost`). This file is mounted read-only into the container at `/app/golem.yaml`:
+
+   ```bash
+   cp golem.yaml.example golem.yaml
+   ```
+
+3. **Network:** edit `compose.yaml` and set `networks.openwebui.name` to the name of your existing Open WebUI network (find it with `docker network ls`; it is often `<compose-project>_default`).
+
+4. **Build:**
+
+   ```bash
+   make build   # builds resonatfield/golem:<version> and :latest
+   ```
+
+5. **Run:**
+
+   ```bash
+   make up      # start on the shared network (docker compose up -d)
+   make logs    # tail logs
+   make down    # stop
+   ```
+
+The Make targets invoke `sudo docker`, so they prompt for a password unless your user is in the `docker` group. The build passes `--network=host` so its dependency downloads resolve through the host's DNS; without it, BuildKit's isolated network cannot reach a Tailscale/MagicDNS resolver and `uv` fails with a DNS lookup error.
+
+The image version comes from the latest git tag (`git describe --tags --abbrev=0`, with the leading `v` stripped) and is passed in as a build argument, so the build never needs a `.git` directory. Override it with `make build PKG_VERSION=0.2.0`. The container runs as a non-root `golem` user and a **single uvicorn worker**: the `MemorySaver` checkpointer is in-process, so multiple workers would fragment conversation state. It starts even when the Spark or tool services are unreachable (the startup backend check warns but does not crash).
+
+### Deploying to another host
+
+There is no registry push; deploy by exporting the image and loading it on the target:
+
+```bash
+make save    # writes golem-<version>.tar (the version tag plus :latest)
+```
+
+Copy `golem-<version>.tar`, `compose.yaml`, your `golem.yaml`, and `.env` to the target host, then:
+
+```bash
+sudo docker load -i golem-<version>.tar
+sudo docker compose up -d   # or: make up
+```
+
 ## Endpoints
 
 | Endpoint | Description |
