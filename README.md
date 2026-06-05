@@ -17,15 +17,16 @@ Open WebUI  ->  FastAPI (/v1/chat/completions)
      call_model              execute_tools
     (LLMClient)             (ToolRegistry)
          |                       |
-   llama-server          calculator, datetime
-   (DGX Spark)              (extensible)
+   llama-server      datetime, calculator, web_search, fetch_webpage
+   (DGX Spark)       (web_search/fetch_webpage call SearXNG/Browserless)
 ```
 
 - **Config** (`golem.yaml`) -- backends, topologies, tool manifest, budget limits
 - **LLM client** -- httpx, accepts/returns langchain-core message types, SSE streaming, deepseek reasoning extraction
 - **Tool registry** -- pre/post hooks, manifest loading, concurrent execution
 - **Agent graph** -- LangGraph ReAct loop with budget enforcement and status streaming
-- **API** -- OpenAI-compatible `/v1/models`, `/v1/chat/completions` (streaming + blocking), `/health`
+- **Health monitor** -- background task that probes backends and tools and backs `/health` and the status page
+- **API** -- OpenAI-compatible `/v1/models`, `/v1/chat/completions` (streaming + blocking), `/health`, and a human status page at `/`
 
 ## Requirements
 
@@ -118,7 +119,7 @@ Golem ships as a lightweight container that holds no models and nothing GPU-rela
 
 The Make targets invoke `sudo docker`, so they prompt for a password unless your user is in the `docker` group. The build passes `--network=host` so its dependency downloads resolve through the host's DNS; without it, BuildKit's isolated network cannot reach a Tailscale/MagicDNS resolver and `uv` fails with a DNS lookup error.
 
-The image version comes from the latest git tag (`git describe --tags --abbrev=0`, with the leading `v` stripped) and is passed in as a build argument, so the build never needs a `.git` directory. Override it with `make build PKG_VERSION=0.2.0`. The container runs as a non-root `golem` user and a **single uvicorn worker**: the `MemorySaver` checkpointer is in-process, so multiple workers would fragment conversation state. It starts even when the Spark or tool services are unreachable (the startup backend check warns but does not crash).
+The image version comes from the latest git tag (`git describe --tags --abbrev=0`, with the leading `v` stripped) and is passed in as a build argument, so the build never needs a `.git` directory. Override it with `make build PKG_VERSION=0.2.0`. The container runs as a non-root `golem` user and a **single uvicorn worker**: the `MemorySaver` checkpointer is in-process, so multiple workers would fragment conversation state. It starts even when the Spark or tool services are unreachable (the health monitor's initial probe of backends and tools warns but does not crash).
 
 ### Deploying to another host
 
@@ -139,7 +140,8 @@ sudo docker compose up -d   # or: make up
 
 | Endpoint | Description |
 |---|---|
-| `GET /health` | Backend connectivity status |
+| `GET /` | Human HTML status page (auto-refreshes every 10s) |
+| `GET /health` | Liveness plus per-component health (backends and tools), `ok` or `degraded` |
 | `GET /v1/models` | Lists topologies as OpenAI model objects |
 | `POST /v1/chat/completions` | Chat endpoint, supports `stream: true` and `stream: false` |
 
@@ -147,7 +149,7 @@ sudo docker compose up -d   # or: make up
 
 - **Structured logging** -- structlog emits JSON in production and human-readable console output when `log_level` is `DEBUG`. Standard-library loggers (httpx, uvicorn, langgraph) are routed through the same pipeline.
 - **Request correlation IDs** -- every request is assigned a correlation ID, bound for the duration of the request so every log line it produces carries the same `correlation_id`. The same ID is threaded into agent state and status events. If the client sends an `x-request-id` or `x-correlation-id` header, that value is reused; otherwise one is generated. The ID is returned on the response as `x-request-id`.
-- **Startup backend health check** -- at startup each configured backend is health-checked concurrently (5s timeout each). Unreachable backends log a warning but do not prevent startup, so the harness comes up even if the DGX Spark is offline.
+- **Health monitor** -- a background `HealthMonitor` probes backends and tools at startup and then every `health_interval` seconds (`health_timeout` per probe). Unreachable components are recorded and surfaced in `/health` but never block startup, so the harness comes up even if the DGX Spark or a tool service is offline. Only a down backend marks the system `degraded`; a down tool does not.
 
 ## Configuration
 
@@ -162,6 +164,8 @@ sudo docker compose up -d   # or: make up
 | `log_level` | `"INFO"` | `DEBUG` enables console logging; production emits JSON |
 | `server.host` | `"0.0.0.0"` | Bind address |
 | `server.port` | `8100` | Listen port |
+| `health_interval` | `30.0` | Seconds between periodic health probes |
+| `health_timeout` | `5.0` | Per-probe timeout for the health monitor (seconds) |
 
 ### Budget limits (per topology)
 
@@ -189,7 +193,9 @@ Here is the answer: 12
 
 ## Adding tools
 
-Implement `BaseTool[ArgsT]` and add the dotted path to `tools_manifest` in `golem.yaml`:
+There are two base classes. Use `BaseTool[ArgsT]` for a self-contained tool: implement the `metadata` property and the async `execute()` method. Use `ExternalTool[ArgsT]` for a tool backed by an HTTP service (as `web_search` and `fetch_webpage` are): implement `_execute()` instead of `execute()`, set `health_path`, and read connection config from `os.environ`. An `ExternalTool` inherits an availability gate, a health check that feeds the monitor and `/health`, and soft-failure messages, so a down or unconfigured service returns a readable result rather than an error. Never override `run()` on either base.
+
+For a self-contained tool, implement `BaseTool[ArgsT]` and add the dotted path to `tools_manifest` in `golem.yaml`:
 
 ```python
 from pydantic import BaseModel
