@@ -88,6 +88,22 @@ class HealthMonitor:
         """
         return {c.name: c.health for c in self._all}
 
+    def backend_components(self) -> dict[str, HealthStatus]:
+        """Return a name-to-health map of the backends only.
+
+        Returns:
+            Mapping of backend name to its latest :class:`HealthStatus`.
+        """
+        return {c.name: c.health for c in self._backends}
+
+    def tool_components(self) -> dict[str, HealthStatus]:
+        """Return a name-to-health map of the external tools only.
+
+        Returns:
+            Mapping of tool name to its latest :class:`HealthStatus`.
+        """
+        return {c.name: c.health for c in self._tools}
+
     def is_degraded(self) -> bool:
         """Return whether any required backend is not available.
 

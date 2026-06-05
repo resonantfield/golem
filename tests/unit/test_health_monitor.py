@@ -57,6 +57,16 @@ async def test_components_maps_name_to_health() -> None:
     assert components["web_search"].status is HealthState.UNAVAILABLE
 
 
+async def test_backend_and_tool_components_are_grouped() -> None:
+    backend = _FakeComponent("qwen-27b", HealthState.AVAILABLE)
+    tool = _FakeComponent("web_search", HealthState.UNAVAILABLE)
+    monitor = _monitor([backend], [tool])
+    assert set(monitor.backend_components()) == {"qwen-27b"}
+    assert set(monitor.tool_components()) == {"web_search"}
+    assert monitor.backend_components()["qwen-27b"].status is HealthState.AVAILABLE
+    assert monitor.tool_components()["web_search"].status is HealthState.UNAVAILABLE
+
+
 async def test_is_degraded_true_when_backend_unavailable() -> None:
     backend = _FakeComponent("qwen-27b", HealthState.UNAVAILABLE)
     tool = _FakeComponent("web_search", HealthState.AVAILABLE)

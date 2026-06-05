@@ -3,11 +3,12 @@
 import logging
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
+from datetime import UTC, datetime
 from typing import Any
 
 import structlog
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import StreamingResponse
+from fastapi.responses import HTMLResponse, StreamingResponse
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, SystemMessage
 
 from golem.agent.state import BudgetUsage
@@ -19,6 +20,7 @@ from golem.api.models import (
     HealthResponse,
     ModelObject,
 )
+from golem.api.status_page import render_status_page
 from golem.api.streaming import format_done, format_status_event, format_token
 from golem.config import GolemConfig
 from golem.health.monitor import HealthMonitor
@@ -181,6 +183,31 @@ def create_app(config: GolemConfig | None = None) -> FastAPI:
             status="degraded" if monitor.is_degraded() else "ok",
             components=monitor.components(),
         )
+
+    # -------------------------------------------------------------------------
+    # Status page (human-facing; kept out of the OpenAPI schema)
+    # -------------------------------------------------------------------------
+
+    @app.get("/", include_in_schema=False)
+    async def status_page(request: Request) -> HTMLResponse:
+        """Render the human-facing HTML status page from the health monitor.
+
+        Auto-refreshes client-side via an HTML meta refresh. Reads the same
+        monitor off ``app.state`` that ``/health`` uses; renders an empty page
+        if the monitor is not yet present.
+        """
+        monitor: HealthMonitor | None = getattr(request.app.state, "health_monitor", None)
+        now = datetime.now(UTC)
+        if monitor is None:
+            body = render_status_page(degraded=False, backends={}, tools={}, now=now)
+        else:
+            body = render_status_page(
+                degraded=monitor.is_degraded(),
+                backends=monitor.backend_components(),
+                tools=monitor.tool_components(),
+                now=now,
+            )
+        return HTMLResponse(body)
 
     # -------------------------------------------------------------------------
     # Models

@@ -105,6 +105,23 @@ def _app_with_monitor(
 
 
 # ---------------------------------------------------------------------------
+# GET / (status page)
+# ---------------------------------------------------------------------------
+
+
+async def test_status_page_returns_html(app_client: AsyncClient) -> None:
+    resp = await app_client.get("/")
+    assert resp.status_code == 200
+    assert "text/html" in resp.headers["content-type"]
+    assert "Golem" in resp.text
+
+
+async def test_status_page_not_in_openapi_schema(app_client: AsyncClient) -> None:
+    schema = (await app_client.get("/openapi.json")).json()
+    assert "/" not in schema["paths"]
+
+
+# ---------------------------------------------------------------------------
 # /health
 # ---------------------------------------------------------------------------
 
