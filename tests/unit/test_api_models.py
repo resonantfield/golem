@@ -4,8 +4,10 @@ from golem.api.models import (
     ChatCompletionChoice,
     ChatCompletionRequest,
     ChatCompletionResponse,
+    HealthResponse,
     ModelObject,
 )
+from golem.health.models import HealthState, HealthStatus
 
 # ---------------------------------------------------------------------------
 # ChatCompletionRequest
@@ -92,3 +94,23 @@ def test_model_object_defaults() -> None:
 def test_model_object_id_preserved() -> None:
     obj = ModelObject(id="Golem Research")
     assert obj.id == "Golem Research"
+
+
+# ---------------------------------------------------------------------------
+# HealthResponse
+# ---------------------------------------------------------------------------
+
+
+def test_health_response_serialises() -> None:
+    resp = HealthResponse(
+        status="degraded",
+        components={"qwen-27b": HealthStatus(status=HealthState.UNAVAILABLE)},
+    )
+    data = resp.model_dump(mode="json")
+    assert data["status"] == "degraded"
+    assert data["components"]["qwen-27b"]["status"] == "unavailable"
+
+
+def test_health_response_empty_components() -> None:
+    resp = HealthResponse(status="ok", components={})
+    assert resp.model_dump(mode="json") == {"status": "ok", "components": {}}

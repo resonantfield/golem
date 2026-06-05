@@ -101,6 +101,10 @@ class GolemConfig(BaseSettings):
         project_context_file: Path to the golem.md project context file.
         log_level: Logging level (e.g. ``"INFO"``, ``"DEBUG"``).
         server: FastAPI server settings.
+        health_interval: Seconds between periodic health probes
+            (``GOLEM_HEALTH_INTERVAL``).
+        health_timeout: Per-probe timeout for the health monitor in seconds
+            (``GOLEM_HEALTH_TIMEOUT``).
     """
 
     backends: dict[str, BackendConfig]
@@ -110,6 +114,8 @@ class GolemConfig(BaseSettings):
     project_context_file: Path | None = Path("golem.md")
     log_level: str = "INFO"
     server: ServerConfig = ServerConfig()
+    health_interval: float = 30.0
+    health_timeout: float = 5.0
 
     model_config = SettingsConfigDict(env_prefix="GOLEM_")
 

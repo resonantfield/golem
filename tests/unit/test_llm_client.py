@@ -13,6 +13,7 @@ from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, Tool
 
 from golem.config import BackendConfig
 from golem.exceptions import LLMClientError, LLMTimeoutError
+from golem.health.models import HealthReason, HealthState
 from golem.llm.client import LLMClient
 from golem.llm.models import ToolSchema
 
@@ -357,21 +358,30 @@ async def test_chat_stream_raises_on_http_error(client: LLMClient) -> None:
 
 
 @respx.mock
-async def test_health_check_returns_true_on_200(client: LLMClient) -> None:
+async def test_health_check_available_on_200(client: LLMClient) -> None:
     respx.get(HEALTH_URL).mock(return_value=httpx.Response(200))
-    assert await client.health_check() is True
+    status = await client.health_check()
+    assert status.status is HealthState.AVAILABLE
+    assert status.reason is None
+    assert status.latency_ms is not None
+    # The result is cached on the client.
+    assert client.health is status
 
 
 @respx.mock
-async def test_health_check_returns_false_on_non_200(client: LLMClient) -> None:
+async def test_health_check_unavailable_on_non_200(client: LLMClient) -> None:
     respx.get(HEALTH_URL).mock(return_value=httpx.Response(503))
-    assert await client.health_check() is False
+    status = await client.health_check()
+    assert status.status is HealthState.UNAVAILABLE
+    assert status.reason is HealthReason.ERROR
 
 
 @respx.mock
-async def test_health_check_returns_false_on_network_error(client: LLMClient) -> None:
+async def test_health_check_unreachable_on_network_error(client: LLMClient) -> None:
     respx.get(HEALTH_URL).mock(side_effect=httpx.ConnectError("refused"))
-    assert await client.health_check() is False
+    status = await client.health_check()
+    assert status.status is HealthState.UNAVAILABLE
+    assert status.reason is HealthReason.UNREACHABLE
 
 
 @respx.mock

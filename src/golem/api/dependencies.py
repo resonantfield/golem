@@ -5,6 +5,7 @@ startup via ``setup_dependencies`` and stored on ``app.state``.
 """
 
 import asyncio
+import contextlib
 import logging
 from pathlib import Path
 from typing import Any
@@ -13,8 +14,10 @@ from fastapi import FastAPI, HTTPException
 
 from golem.agent.graph import build_react_graph
 from golem.config import GolemConfig, load_config
+from golem.health.monitor import HealthMonitor
 from golem.llm.client import LLMClient
 from golem.llm.router import ModelRouter
+from golem.tools.external import ExternalTool
 from golem.tools.registry import ToolRegistry
 
 logger = logging.getLogger(__name__)
@@ -45,8 +48,6 @@ async def setup_dependencies(
         clients[name] = LLMClient(name=name, config=backend_cfg)
         logger.info("Created LLM client", extra={"backend": name})
 
-    await _check_backends(clients)
-
     router = ModelRouter(clients=clients, configs=config.backends)
 
     registry = ToolRegistry.from_manifest(config.tools_manifest)
@@ -66,45 +67,41 @@ async def setup_dependencies(
         graphs[name] = build_react_graph(registry, router, topology, config)
         logger.info("Built graph", extra={"topology": name})
 
+    # One health monitor covers backends and external tools. The initial probe
+    # is awaited (superseding the M1 one-shot backend check) so health is
+    # populated before serving; the periodic task keeps it fresh. The monitor
+    # never raises, so a down dependency does not block startup.
+    external_tools = [t for t in registry.list_tools() if isinstance(t, ExternalTool)]
+    monitor = HealthMonitor(
+        router.backends(),
+        external_tools,
+        interval=config.health_interval,
+        timeout=config.health_timeout,
+    )
+    await monitor.check_all()
+    health_task = asyncio.create_task(monitor.run_periodic())
+
     app.state.golem_config = config
     app.state.router = router
     app.state.registry = registry
     app.state.graphs = graphs
     app.state.clients = clients
-
-
-async def _check_backends(clients: dict[str, LLMClient]) -> None:
-    """Health-check all backends concurrently, warning on unreachable ones.
-
-    This is best-effort startup validation: a down backend logs a warning
-    but must never prevent startup. Each check is bounded by a short timeout
-    so a hung backend cannot stall the whole process.
-
-    Args:
-        clients: Mapping of backend name to its LLM client.
-    """
-
-    async def _check_one(name: str, client: LLMClient) -> tuple[str, bool]:
-        try:
-            reachable = await asyncio.wait_for(client.health_check(), timeout=5.0)
-        except Exception:  # noqa: BLE001 -- any failure or timeout means unreachable; never fatal
-            reachable = False
-        return name, reachable
-
-    results = await asyncio.gather(*(_check_one(name, client) for name, client in clients.items()))
-    for name, reachable in results:
-        if reachable:
-            logger.info("Backend reachable", extra={"backend": name})
-        else:
-            logger.warning("Backend unreachable at startup", extra={"backend": name})
+    app.state.health_monitor = monitor
+    app.state.health_task = health_task
 
 
 async def teardown_dependencies(app: FastAPI) -> None:
-    """Close all HTTP client connections.
+    """Cancel the health monitor task and close all HTTP client connections.
 
     Args:
         app: The FastAPI application instance.
     """
+    health_task: asyncio.Task[None] | None = getattr(app.state, "health_task", None)
+    if health_task is not None:
+        health_task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await health_task
+
     clients: dict[str, LLMClient] = getattr(app.state, "clients", {})
     for name, client in clients.items():
         await client.close()

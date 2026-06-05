@@ -17,7 +17,12 @@ from langchain_core.messages import (
 
 from golem.config import BackendConfig
 from golem.exceptions import LLMClientError, LLMTimeoutError
+from golem.health.checkable import probe_http_health
+from golem.health.models import HealthStatus
 from golem.llm.models import TokenUsage, ToolSchema
+
+# Default per-probe timeout for the backend health check, in seconds.
+_HEALTH_TIMEOUT: float = 5.0
 
 logger = logging.getLogger(__name__)
 
@@ -51,11 +56,22 @@ class LLMClient:
         self._name = name
         self._config = config
         self._http = httpx.AsyncClient(timeout=httpx.Timeout(timeout))
+        self._health = HealthStatus()  # UNKNOWN until first probe
+
+    @property
+    def name(self) -> str:
+        """Backend identifier, satisfying the ``HealthCheckable`` protocol."""
+        return self._name
 
     @property
     def backend_name(self) -> str:
         """Backend key name as configured in golem.yaml."""
         return self._name
+
+    @property
+    def health(self) -> HealthStatus:
+        """Return the last cached health snapshot."""
+        return self._health
 
     @property
     def capabilities(self) -> frozenset[str]:
@@ -301,24 +317,26 @@ class LLMClient:
                 status_code=exc.response.status_code,
             ) from exc
 
-    async def health_check(self) -> bool:
-        """Check whether the backend is reachable.
+    async def health_check(self, timeout: float | None = None) -> HealthStatus:
+        """Probe the backend's liveness endpoint and cache the result.
 
-        Calls ``GET {base_url}/health``, stripping the ``/v1`` suffix from
-        the configured URL.
+        Calls ``GET {base_url}/health`` (stripping the ``/v1`` suffix from the
+        configured URL) via the shared :func:`probe_http_health`, so backends
+        and tools classify identically. This endpoint does not consume an
+        inference slot, which matters under MTP and ``--parallel 1``. Never
+        raises.
+
+        Args:
+            timeout: Per-probe timeout in seconds, or ``None`` for the default.
 
         Returns:
-            ``True`` if the server responds with 200, ``False`` for any
-            network error or non-200 status.
+            The freshly cached :class:`HealthStatus`.
         """
         base = self._config.url.rstrip("/")
         if base.endswith("/v1"):
             base = base[:-3]
-        try:
-            response = await self._http.get(f"{base}/health")
-            return response.status_code == 200
-        except httpx.RequestError:
-            return False
+        self._health = await probe_http_health(f"{base}/health", timeout or _HEALTH_TIMEOUT)
+        return self._health
 
     async def close(self) -> None:
         """Close the underlying httpx client and release connections."""

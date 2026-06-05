@@ -61,6 +61,8 @@ personas_dir: "personas"
 tools_manifest:
   - "golem.tools.datetime_tool.DatetimeTool"
   - "golem.tools.calculator.CalculatorTool"
+  - "golem.tools.web_search.WebSearchTool"
+  - "golem.tools.fetch_webpage.FetchWebpageTool"
 
 project_context_file: "golem.md"
 

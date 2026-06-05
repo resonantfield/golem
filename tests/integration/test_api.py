@@ -9,6 +9,7 @@ call setup_dependencies to populate app.state before issuing requests.
 
 import json
 from collections.abc import AsyncIterator
+from datetime import UTC, datetime
 from typing import Any
 from unittest.mock import patch
 
@@ -19,6 +20,8 @@ from langchain_core.messages import AIMessage
 from golem.api.app import create_app
 from golem.api.dependencies import setup_dependencies, teardown_dependencies
 from golem.config import BackendConfig, GolemConfig, TopologyConfig, TopologyLimits
+from golem.health.models import HealthState, HealthStatus
+from golem.health.monitor import HealthMonitor
 from tests.conftest import make_scripted_client
 
 
@@ -71,6 +74,36 @@ async def _build_app(responses: list[AIMessage]) -> Any:  # noqa: ANN401
     return app
 
 
+class _FakeComponent:
+    """Minimal HealthCheckable whose .health drives the monitor."""
+
+    def __init__(self, name: str, state: HealthState) -> None:
+        self.name = name
+        self._health = HealthStatus(status=state, checked_at=datetime.now(UTC))
+
+    @property
+    def health(self) -> HealthStatus:
+        return self._health
+
+    async def health_check(self, timeout: float | None = None) -> HealthStatus:
+        return self._health
+
+
+def _app_with_monitor(
+    backends: list[_FakeComponent],
+    tools: list[_FakeComponent],
+) -> Any:  # noqa: ANN401
+    """Build an app whose /health monitor is in a fixed, fake state.
+
+    Sets ``app.state.health_monitor`` directly (ASGITransport does not run the
+    lifespan), so /health reports the given backend and tool health
+    deterministically without real probes.
+    """
+    app = create_app(config=_make_config())
+    app.state.health_monitor = HealthMonitor(backends, tools, interval=30.0, timeout=5.0)
+    return app
+
+
 # ---------------------------------------------------------------------------
 # /health
 # ---------------------------------------------------------------------------
@@ -82,9 +115,38 @@ async def test_health_returns_200(app_client: AsyncClient) -> None:
     assert resp.json()["status"] in ("ok", "degraded")
 
 
-async def test_health_has_backends_key(app_client: AsyncClient) -> None:
+async def test_health_has_components_key(app_client: AsyncClient) -> None:
     resp = await app_client.get("/health")
-    assert "backends" in resp.json()
+    body = resp.json()
+    assert "components" in body
+    # The mock backend is registered with the monitor and surfaces in components.
+    assert "mock-backend" in body["components"]
+    assert body["components"]["mock-backend"]["status"] == "available"
+    assert body["status"] == "ok"
+
+
+async def test_health_endpoint_down_tool_does_not_degrade() -> None:
+    app = _app_with_monitor(
+        [_FakeComponent("qwen-27b", HealthState.AVAILABLE)],
+        [_FakeComponent("web_search", HealthState.UNAVAILABLE)],
+    )
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        resp = await client.get("/health")
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["status"] == "ok"
+    assert body["components"]["web_search"]["status"] == "unavailable"
+
+
+async def test_health_endpoint_down_backend_is_degraded() -> None:
+    app = _app_with_monitor(
+        [_FakeComponent("qwen-27b", HealthState.UNAVAILABLE)],
+        [],
+    )
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        resp = await client.get("/health")
+    assert resp.status_code == 200
+    assert resp.json()["status"] == "degraded"
 
 
 # ---------------------------------------------------------------------------

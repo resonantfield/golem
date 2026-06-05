@@ -55,7 +55,7 @@ release: check ## Tag a release (usage: make release v=0.2.0)
 IMAGE ?= resonatfield/golem
 REGISTRY ?=
 
-# v0.1.0 -> 0.1.0; override with `make build VERSION=0.2.0`
+# v0.1.0 -> 0.1.0; override with `make build PKG_VERSION=0.2.0`
 PKG_VERSION ?= $(shell git describe --tags --abbrev=0 2>/dev/null | sed 's/^v//' || echo 0.0.0)
 
 .PHONY: build save up down logs

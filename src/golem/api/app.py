@@ -16,10 +16,12 @@ from golem.api.models import (
     ChatCompletionChoice,
     ChatCompletionRequest,
     ChatCompletionResponse,
+    HealthResponse,
     ModelObject,
 )
 from golem.api.streaming import format_done, format_status_event, format_token
 from golem.config import GolemConfig
+from golem.health.monitor import HealthMonitor
 from golem.status import StatusEvent, current_correlation_id, new_correlation_id
 
 logger = logging.getLogger(__name__)
@@ -164,18 +166,21 @@ def create_app(config: GolemConfig | None = None) -> FastAPI:
     # -------------------------------------------------------------------------
 
     @app.get("/health")
-    async def health(request: Request) -> dict[str, Any]:  # noqa: ANN401
-        """Return 200 with backend connectivity status.
+    async def health(request: Request) -> HealthResponse:
+        """Return 200 with cached component health from the monitor.
 
-        Returns:
-            Dict with ``status`` key and per-backend health flags.
+        Always returns HTTP 200 (this is a liveness endpoint the container
+        HEALTHCHECK relies on). ``status`` is ``"degraded"`` only when a backend
+        is not available (unavailable or not yet probed); a down tool is shown in
+        ``components`` but does not flip it.
         """
-        clients = getattr(request.app.state, "clients", {})
-        backend_status: dict[str, bool] = {}
-        for name, client in clients.items():
-            backend_status[name] = await client.health_check()
-        overall = all(backend_status.values()) if backend_status else True
-        return {"status": "ok" if overall else "degraded", "backends": backend_status}
+        monitor: HealthMonitor | None = getattr(request.app.state, "health_monitor", None)
+        if monitor is None:
+            return HealthResponse(status="ok", components={})
+        return HealthResponse(
+            status="degraded" if monitor.is_degraded() else "ok",
+            components=monitor.components(),
+        )
 
     # -------------------------------------------------------------------------
     # Models

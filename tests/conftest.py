@@ -1,5 +1,6 @@
 """Shared pytest fixtures."""
 
+from datetime import UTC, datetime
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
 
@@ -7,6 +8,7 @@ import pytest
 from langchain_core.messages import AIMessage
 
 from golem.config import BackendConfig, GolemConfig, TopologyConfig, TopologyLimits
+from golem.health.models import HealthState, HealthStatus
 from golem.llm.models import TokenUsage
 from golem.status import CollectingStatusEmitter
 from golem.tools.calculator import CalculatorTool
@@ -34,12 +36,24 @@ def test_registry() -> ToolRegistry:
 
 
 def _make_mock_client(responses: list[AIMessage]) -> MagicMock:
-    """Build a mock LLMClient that returns scripted AIMessage responses in sequence."""
+    """Build a mock LLMClient that returns scripted AIMessage responses in sequence.
+
+    The mock satisfies the ``HealthCheckable`` shape the monitor expects: it
+    exposes ``name`` and an AVAILABLE ``health`` snapshot, and ``health_check``
+    returns a HealthStatus.
+    """
     token_usage = TokenUsage(prompt_tokens=10, completion_tokens=20, total_tokens=30)
+    healthy = HealthStatus(
+        status=HealthState.AVAILABLE,
+        checked_at=datetime.now(UTC),
+        latency_ms=1.0,
+    )
     client = MagicMock()
+    client.name = "mock-backend"
     client.backend_name = "mock-backend"
+    client.health = healthy
     client.chat = AsyncMock(side_effect=[(msg, token_usage) for msg in responses])
-    client.health_check = AsyncMock(return_value=True)
+    client.health_check = AsyncMock(return_value=healthy)
     client.close = AsyncMock()
     return client
 

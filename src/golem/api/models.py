@@ -1,9 +1,11 @@
 """OpenAI-compatible request/response models for the Golem API."""
 
 import logging
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel
+
+from golem.health.models import HealthStatus
 
 logger = logging.getLogger(__name__)
 
@@ -71,3 +73,27 @@ class ModelObject(BaseModel):
     id: str
     object: str = "model"
     owned_by: str = "golem"
+
+
+class HealthResponse(BaseModel):
+    """Health payload for the liveness endpoint.
+
+    ``status`` is ``"degraded"`` only when a backend is not available
+    (unavailable, or not yet probed since startup). A down tool is listed
+    in ``components`` but does NOT degrade overall status.
+
+    Args:
+        status: ``"ok"`` or ``"degraded"`` for the system as a whole.
+        components: Per-component health, keyed by component name. Includes
+            both backends and tools; a tool here may be unavailable without
+            flipping ``status``.
+    """
+
+    status: Literal["ok", "degraded"]
+    # NOTE: components reuses the internal HealthStatus DTO directly, coupling
+    # the public /health schema to our internal health representation. Fine
+    # while HealthStatus stays a clean wire-safe DTO. If it ever gains
+    # internal-only fields (raw exceptions, connection handles, internal
+    # timing), split a separate ComponentHealth response shape so they do not
+    # leak onto the wire.
+    components: dict[str, HealthStatus]

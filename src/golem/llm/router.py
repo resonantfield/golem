@@ -84,6 +84,17 @@ class ModelRouter:
             )
         return self._clients[backend_name]
 
+    def backends(self) -> list[LLMClient]:
+        """Return all managed backend clients.
+
+        Used by the health monitor, which treats each backend as a
+        ``HealthCheckable`` dependency.
+
+        Returns:
+            The list of registered :class:`LLMClient` instances.
+        """
+        return list(self._clients.values())
+
     async def close_all(self) -> None:
         """Close all managed httpx clients. Called during FastAPI shutdown."""
         for name, client in self._clients.items():
