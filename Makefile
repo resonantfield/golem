@@ -60,12 +60,12 @@ PKG_VERSION ?= $(shell git describe --tags --abbrev=0 2>/dev/null | sed 's/^v//'
 
 .PHONY: build save up down logs
 
-build: ## Build the image (amd64)
+build: ## Build the image (override with `make build PKG_VERSION=0.2.0)
 	sudo docker build --network=host \
 		--build-arg VERSION=$(PKG_VERSION) \
 		-t $(IMAGE):$(PKG_VERSION) -t $(IMAGE):latest .
 
-save: ## Export the image to a tarball for docker load on the target
+save: ## Export the image to a tarball for docker load (override with `make save PKG_VERSION=0.2.0`)
 	sudo docker save $(IMAGE):$(PKG_VERSION) $(IMAGE):latest -o golem-$(PKG_VERSION).tar
 
 up: ## Start Golem via docker compose
