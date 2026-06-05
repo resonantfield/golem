@@ -52,7 +52,7 @@ release: check ## Tag a release (usage: make release v=0.2.0)
 	@echo "Tagged and pushed v$(v)"
 
 # ---------- Container ----------
-IMAGE ?= resonatfield/golem
+IMAGE ?= resonantfield/golem
 REGISTRY ?=
 
 # v0.1.0 -> 0.1.0; override with `make build PKG_VERSION=0.2.0`

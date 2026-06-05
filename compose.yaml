@@ -4,7 +4,7 @@ services:
       context: .
       args:
         VERSION: ${VERSION:-0.0.0}
-    image: resonatfield/golem:${VERSION:-latest}
+    image: resonantfield/golem:${VERSION:-latest}
     container_name: golem
     restart: unless-stopped
     ports:

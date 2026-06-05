@@ -1,5 +1,10 @@
 # Golem
 
+[![License: Apache 2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
+![Python](https://img.shields.io/badge/python-3.12%2B-blue)
+[![Ruff](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/astral-sh/ruff/main/assets/badge/v2.json)](https://github.com/astral-sh/ruff)
+[![uv](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/astral-sh/uv/main/assets/badge/v0.json)](https://github.com/astral-sh/uv)
+
 An expandable agentic harness for local LLMs running on an NVIDIA DGX Spark. Exposes an OpenAI-compatible API so Open WebUI connects to it out of the box.
 
 ## Architecture
@@ -100,7 +105,7 @@ Golem ships as a lightweight container that holds no models and nothing GPU-rela
 4. **Build:**
 
    ```bash
-   make build   # builds resonatfield/golem:<version> and :latest
+   make build   # builds resonantfield/golem:<version> and :latest
    ```
 
 5. **Run:**
