@@ -6,7 +6,13 @@ import pytest
 import yaml
 from pydantic import ValidationError
 
-from golem.config import BackendConfig, GolemConfig, TopologyLimits, load_config
+from golem.config import (
+    BackendConfig,
+    GolemConfig,
+    ResearchLimits,
+    TopologyLimits,
+    load_config,
+)
 from golem.exceptions import ConfigurationError
 
 MINIMAL_VALID_YAML = {
@@ -194,3 +200,142 @@ class TestTopologyLimits:
         assert limits.max_tool_calls == 50
         assert limits.max_total_tokens == 100000
         assert limits.max_wall_clock_seconds == 600
+
+
+def _backend(slots: int | None = None) -> dict[str, object]:
+    """Build a minimal backend config dict, optionally with ``slots``."""
+    cfg: dict[str, object] = {
+        "url": "http://localhost:8080/v1",
+        "model_name": "test-model",
+        "capabilities": ["text"],
+    }
+    if slots is not None:
+        cfg["slots"] = slots
+    return cfg
+
+
+_RESEARCH_LIMITS = {
+    "supervisor": {"max_llm_calls": 20, "max_tool_calls": 0, "max_total_tokens": 120000},
+    "worker": {"max_llm_calls": 12, "max_tool_calls": 20, "max_total_tokens": 32000},
+    "max_workers": 9,
+    "max_rounds": 4,
+    "max_wall_clock_seconds": 600,
+    "max_call_retries": 2,
+}
+
+
+def _research_yaml(worker: object) -> dict[str, object]:
+    """Build a research-topology YAML dict with the given ``worker`` value."""
+    return {
+        "backends": {
+            "sup": _backend(),
+            "w1": _backend(slots=8),
+            "w2": _backend(),
+        },
+        "topologies": {
+            "research": {
+                "display_name": "Research",
+                "builder": "research",
+                "role_backends": {"supervisor": "sup", "worker": worker},
+                "limits": _RESEARCH_LIMITS,
+            }
+        },
+    }
+
+
+class TestResearchTopologyConfig:
+    """Tests for the research topology config: worker list and nested limits."""
+
+    def test_worker_string_normalizes_to_one_element_list(self, tmp_path: Path) -> None:
+        """A bare-string ``worker`` becomes a one-element list."""
+        yaml_path = write_yaml(tmp_path, _research_yaml("w1"))
+        config = load_config(yaml_path)
+        assert config.topologies["research"].role_backends["worker"] == ["w1"]
+
+    def test_worker_list_preserves_order(self, tmp_path: Path) -> None:
+        """A ``worker`` list keeps its priority order."""
+        yaml_path = write_yaml(tmp_path, _research_yaml(["w1", "w2"]))
+        config = load_config(yaml_path)
+        assert config.topologies["research"].role_backends["worker"] == ["w1", "w2"]
+
+    def test_supervisor_stays_a_string(self, tmp_path: Path) -> None:
+        """The ``supervisor`` role is not normalized to a list."""
+        yaml_path = write_yaml(tmp_path, _research_yaml(["w1"]))
+        config = load_config(yaml_path)
+        assert config.topologies["research"].role_backends["supervisor"] == "sup"
+
+    def test_unknown_worker_backend_rejected(self, tmp_path: Path) -> None:
+        """A worker referencing an undefined backend raises ConfigurationError."""
+        yaml_path = write_yaml(tmp_path, _research_yaml(["w1", "ghost"]))
+        with pytest.raises(ConfigurationError, match="ghost"):
+            load_config(yaml_path)
+
+    def test_nested_limits_parse(self, tmp_path: Path) -> None:
+        """The nested research limits parse into ResearchLimits."""
+        yaml_path = write_yaml(tmp_path, _research_yaml(["w1", "w2"]))
+        config = load_config(yaml_path)
+        limits = config.topologies["research"].limits
+        assert isinstance(limits, ResearchLimits)
+        assert limits.supervisor.max_llm_calls == 20
+        assert limits.supervisor.max_tool_calls == 0
+        assert limits.worker.max_tool_calls == 20
+        assert limits.max_workers == 9
+        assert limits.max_rounds == 4
+        assert limits.max_wall_clock_seconds == 600
+        assert limits.max_call_retries == 2
+
+
+class TestBackendSlots:
+    """Tests for the backend ``slots`` field."""
+
+    def test_slots_defaults_to_one(self) -> None:
+        """slots defaults to 1 when not specified."""
+        backend = BackendConfig(
+            url="http://localhost:8080/v1",
+            model_name="test",
+            capabilities=frozenset(["text"]),
+        )
+        assert backend.slots == 1
+
+    def test_slots_explicit_value(self, tmp_path: Path) -> None:
+        """An explicit slots value is parsed; an omitted one defaults to 1."""
+        yaml_path = write_yaml(tmp_path, _research_yaml(["w1", "w2"]))
+        config = load_config(yaml_path)
+        assert config.backends["w1"].slots == 8
+        assert config.backends["w2"].slots == 1
+
+
+class TestReactTopologyStillParses:
+    """The react topology keeps its flat TopologyLimits shape."""
+
+    def test_react_default_limits(self, tmp_path: Path) -> None:
+        """A react topology with no limits gets the flat default TopologyLimits."""
+        yaml_path = write_yaml(tmp_path, MINIMAL_VALID_YAML)
+        config = load_config(yaml_path)
+        limits = config.topologies["default"].limits
+        assert isinstance(limits, TopologyLimits)
+        assert limits.max_llm_calls == 10
+
+    def test_react_flat_limits(self, tmp_path: Path) -> None:
+        """A react topology with flat limits parses into TopologyLimits."""
+        data = {
+            "backends": {"b": _backend()},
+            "topologies": {
+                "quick": {
+                    "display_name": "Quick",
+                    "builder": "react",
+                    "role_backends": {"default": "b"},
+                    "limits": {
+                        "max_llm_calls": 10,
+                        "max_tool_calls": 20,
+                        "max_total_tokens": 50000,
+                        "max_wall_clock_seconds": 120,
+                    },
+                }
+            },
+        }
+        yaml_path = write_yaml(tmp_path, data)
+        config = load_config(yaml_path)
+        limits = config.topologies["quick"].limits
+        assert isinstance(limits, TopologyLimits)
+        assert limits.max_tool_calls == 20

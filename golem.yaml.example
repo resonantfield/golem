@@ -1,21 +1,40 @@
+# A backend is a named OpenAI-compatible endpoint (llama-server, vLLM, etc.).
+# These keys are arbitrary labels; the topologies below map roles to them.
+# Point url and model_name at your own servers and rename freely.
 backends:
-  qwen-27b:
+  main-llm:
+    # General-purpose model: serves quick's "default" and research's
+    # "supervisor". Example here is a single-slot llama-server with MTP.
     url: "http://localhost:8080/v1"
-    model_name: "qwen3.6-27b"
+    model_name: "your-primary-model-id"
     capabilities: [text, vision, reasoning]
     mtp_enabled: true
     max_context_tokens: 131072
     max_predict_tokens: 32768
     reasoning_format: "deepseek"
+    slots: 1                 # concurrent in-flight LLM calls this backend serves
 
-  qwen-35b-a3b:
+  worker-fast:
+    # High-throughput research worker, e.g. a batching server (vLLM). A larger
+    # `slots` lets the research admission layer run that many workers at once.
+    url: "http://localhost:8000/v1"
+    model_name: "your-worker-model-id"
+    capabilities: [text, reasoning]
+    max_context_tokens: 131072
+    max_predict_tokens: 32768
+    reasoning_format: "deepseek"
+    slots: 8
+
+  worker-extra:
+    # A second, single-slot worker for spillover (e.g. another llama-server).
     url: "http://localhost:8081/v1"
-    model_name: "qwen3.6-35b-a3b"
-    capabilities: [text, vision, reasoning]
+    model_name: "your-worker-model-id"
+    capabilities: [text, reasoning]
     mtp_enabled: true
     max_context_tokens: 131072
     max_predict_tokens: 32768
     reasoning_format: "deepseek"
+    slots: 1
 
 topologies:
   quick:
@@ -23,7 +42,7 @@ topologies:
     builder: "react"
     stream_thinking: false
     role_backends:
-      default: "qwen-27b"
+      default: "main-llm"
     limits:
       max_llm_calls: 10
       max_tool_calls: 20
@@ -35,26 +54,16 @@ topologies:
     builder: "research"
     stream_thinking: true
     role_backends:
-      supervisor: "qwen-27b"
-      worker: "qwen-35b-a3b"
+      supervisor: "main-llm"
+      # list order is priority: fill worker-fast first, then spill to worker-extra
+      worker: [worker-fast, worker-extra]
     limits:
-      max_llm_calls: 30
-      max_tool_calls: 50
-      max_total_tokens: 100000
+      supervisor: {max_llm_calls: 20, max_tool_calls: 0, max_total_tokens: 120000}
+      worker: {max_llm_calls: 12, max_tool_calls: 20, max_total_tokens: 32000}
+      max_workers: 9            # breadth cap per round; static, not derived from slots
+      max_rounds: 4             # iteration depth cap
       max_wall_clock_seconds: 600
-
-  collab:
-    display_name: "Golem Collab"
-    builder: "collaborative"
-    stream_thinking: true
-    role_backends:
-      organizer: "qwen-27b"
-      agents: "qwen-27b"
-    limits:
-      max_llm_calls: 40
-      max_tool_calls: 30
-      max_total_tokens: 100000
-      max_wall_clock_seconds: 600
+      max_call_retries: 2       # failover attempts per failed call
 
 personas_dir: "personas"
 

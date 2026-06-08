@@ -25,6 +25,9 @@ coverage.xml
 .envrc
 .venv
 
+# Local config (private; copy from golem.yaml.example and edit)
+golem.yaml
+
 # Type checkers
 .mypy_cache/
 .dmypy.json

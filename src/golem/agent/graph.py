@@ -10,7 +10,8 @@ from langgraph.types import StreamWriter
 from golem.agent.nodes import call_model, execute_tools, should_continue
 from golem.agent.prompts import assemble_system_prompt
 from golem.agent.state import AgentState
-from golem.config import GolemConfig, TopologyConfig
+from golem.config import GolemConfig, TopologyConfig, TopologyLimits
+from golem.exceptions import ConfigurationError
 from golem.llm.router import ModelRouter
 from golem.status import StatusEmitter, StreamingStatusEmitter
 from golem.tools.registry import ToolRegistry
@@ -61,7 +62,15 @@ def build_react_graph(
         A compiled LangGraph ``StateGraph`` ready for ``ainvoke`` or
         ``astream_events``.
     """
-    client = router.get(config.role_backends["default"])
+    # role_backends values widened to ``str | list[str]`` for the research
+    # worker role; the react builder uses a single ``default`` backend name.
+    default_backend = config.role_backends["default"]
+    if not isinstance(default_backend, str):
+        raise ConfigurationError(
+            "The 'react' builder requires a single 'default' backend name, got "
+            f"a list: {default_backend!r}"
+        )
+    client = router.get(default_backend)
 
     project_context: str | None = None
     if golem_config.project_context_file and golem_config.project_context_file.exists():
@@ -73,7 +82,13 @@ def build_react_graph(
 
     system_prompt = assemble_system_prompt(REACT_SYSTEM_PROMPT, project_context)
     tool_schemas = registry.to_schemas() or None
+    # limits widened to a union for the research builder; react uses the flat shape.
     limits = config.limits
+    if not isinstance(limits, TopologyLimits):
+        raise ConfigurationError(
+            "The 'react' builder requires the flat limits shape (TopologyLimits), "
+            f"got: {type(limits).__name__}"
+        )
     stream_thinking = config.stream_thinking
 
     def _make_emitter(writer: StreamWriter, correlation_id: str) -> StatusEmitter:
