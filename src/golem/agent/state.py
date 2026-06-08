@@ -6,6 +6,7 @@ from typing import Annotated, TypedDict
 from langchain_core.messages import BaseMessage
 from langgraph.graph.message import add_messages
 
+from golem.agent.research.models import Source
 from golem.status import StatusEvent
 
 
@@ -33,9 +34,13 @@ class AgentState(TypedDict):
             Uses ``operator.add`` so each node's updates are concatenated.
         correlation_id: Request-scoped identifier for log correlation.
         budget_usage: Running tally of resource consumption.
+        sources: Pages fetched during the run that may be cited. Uses
+            ``operator.add`` to accumulate. Empty for tools that touch no URLs,
+            so golem-quick behaves identically.
     """
 
     messages: Annotated[list[BaseMessage], add_messages]
     status_updates: Annotated[list[StatusEvent], operator.add]
     correlation_id: str
     budget_usage: BudgetUsage
+    sources: Annotated[list[Source], operator.add]

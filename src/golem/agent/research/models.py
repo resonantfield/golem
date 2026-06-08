@@ -1,0 +1,161 @@
+"""Data contracts for the research topology (golem-research).
+
+These Pydantic v2 models define the boundaries the research graph passes data
+across: the supervisor's decompose and assess decisions, the worker's structured
+result, and the accumulated findings with their cited sources. IDs are
+graph-assigned (UUID7) at dispatch time and are never produced by these models.
+"""
+
+from enum import StrEnum
+from typing import Annotated, Literal
+
+from pydantic import BaseModel, ConfigDict, Field, HttpUrl
+
+
+class Source(BaseModel):
+    """A web page a worker fetched and may cite.
+
+    A source is a page actually read (via ``fetch_webpage``), not a search hit.
+    This is the citable set that feeds the synthesis used/referenced split.
+
+    Args:
+        url: The fetched page URL.
+        title: The page title, if one was extracted.
+    """
+
+    model_config = ConfigDict(frozen=True)
+
+    url: HttpUrl
+    title: str | None = None
+
+
+class FindingStatus(StrEnum):
+    """How completely a worker covered its subtask.
+
+    Attributes:
+        OK: The subtask was answered with sources and no material gaps.
+        PARTIAL: Answered, but the worker flagged uncovered angles.
+        EMPTY: No content or no sources were gathered.
+        ERRORED: The worker raised or exhausted its budget with no content.
+    """
+
+    OK = "ok"
+    PARTIAL = "partial"
+    EMPTY = "empty"
+    ERRORED = "errored"
+
+
+class Finding(BaseModel):
+    """One worker's result for one subtask, accumulated across rounds.
+
+    Args:
+        subtask_id: Graph-assigned UUID7 tying this finding back to its subtask.
+        subtask: The objective the worker was given.
+        content: The worker's summarized answer.
+        sources: The pages the worker fetched and may be cited from.
+        status: How completely the subtask was covered.
+        uncovered: Angles the worker could not close, fuel for a next round.
+    """
+
+    model_config = ConfigDict(frozen=True)
+
+    subtask_id: str
+    subtask: str
+    content: str
+    sources: list[Source] = Field(default_factory=list)
+    status: FindingStatus = FindingStatus.OK
+    uncovered: list[str] = Field(default_factory=list)
+
+
+class WorkerResult(BaseModel):
+    """The worker's structured final output, parsed at the worker boundary.
+
+    Args:
+        content: The worker's summarized answer to its subtask.
+        uncovered: Genuine gaps the worker could not reach.
+    """
+
+    content: str
+    uncovered: list[str] = Field(default_factory=list)
+
+
+class SubtaskSpec(BaseModel):
+    """A single research subtask the supervisor dispatches to a worker.
+
+    Args:
+        label: Short title; drives the ``[Researcher:<label>]`` status line.
+        objective: What the worker should find out.
+        scope: In/out boundaries, so workers do not overlap.
+        output_format: How the worker should shape its answer.
+        source_hints: Optional pointers to where to look.
+    """
+
+    label: str
+    objective: str
+    scope: str
+    output_format: str
+    source_hints: str | None = None
+
+
+class DirectAnswer(BaseModel):
+    """Decompose decision: answer directly without dispatching workers.
+
+    Args:
+        kind: Discriminator literal, always ``"answer"``.
+        answer: The supervisor's direct answer to the query.
+    """
+
+    kind: Literal["answer"] = "answer"
+    answer: str
+
+
+class ResearchPlan(BaseModel):
+    """Decompose decision: research the query via a set of subtasks.
+
+    The ``subtasks`` length cap against ``limits.max_workers`` is config-driven
+    and enforced at parse time in the decompose node, not in this model.
+
+    Args:
+        kind: Discriminator literal, always ``"plan"``.
+        plan: The supervisor's narrative plan for the round.
+        subtasks: The subtasks to dispatch this round.
+    """
+
+    kind: Literal["plan"] = "plan"
+    plan: str
+    subtasks: list[SubtaskSpec]
+
+
+type ResearchDecision = Annotated[DirectAnswer | ResearchPlan, Field(discriminator="kind")]
+"""The supervisor's decompose decision: answer directly or plan a research round."""
+
+
+class ContinueResearch(BaseModel):
+    """Assess decision: run another round with new subtasks.
+
+    The ``subtasks`` length cap against ``limits.max_workers`` is config-driven
+    and enforced at parse time in the assess node, not in this model.
+
+    Args:
+        kind: Discriminator literal, always ``"continue"``.
+        plan: The supervisor's narrative plan for the next round.
+        subtasks: The subtasks to dispatch next round.
+    """
+
+    kind: Literal["continue"] = "continue"
+    plan: str
+    subtasks: list[SubtaskSpec]
+
+
+class FinishResearch(BaseModel):
+    """Assess decision: stop iterating and synthesize the report.
+
+    Args:
+        kind: Discriminator literal, always ``"done"``.
+    """
+
+    kind: Literal["done"] = "done"
+
+
+type AssessDecision = Annotated[ContinueResearch | FinishResearch, Field(discriminator="kind")]
+"""The supervisor's per-round assess decision: continue researching or finish."""

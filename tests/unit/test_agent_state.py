@@ -16,3 +16,4 @@ def test_agent_state_keys() -> None:
     assert "status_updates" in keys
     assert "correlation_id" in keys
     assert "budget_usage" in keys
+    assert "sources" in keys

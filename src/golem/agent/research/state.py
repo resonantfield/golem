@@ -1,0 +1,50 @@
+"""Graph state for the research topology (golem-research).
+
+``ResearchState`` is the supervisor graph's state. It mirrors the M1
+``AgentState`` reducer idioms: ``add_messages`` for the message log and
+``operator.add`` for the lists that accumulate across rounds (findings and
+status updates). The remaining fields are last-write-wins plain values.
+"""
+
+import operator
+from typing import Annotated, TypedDict
+
+from langchain_core.messages import BaseMessage
+from langgraph.graph.message import add_messages
+
+from golem.agent.research.models import Finding, ResearchPlan
+from golem.agent.state import BudgetUsage
+from golem.status import StatusEvent
+
+
+class ResearchState(TypedDict):
+    """State for the research supervisor graph.
+
+    Args:
+        messages: Conversation history. The query, plus the prior report
+            prepended as context on a continuation. Uses ``add_messages``.
+        findings: Findings accumulated across all rounds. Uses ``operator.add``.
+        plan: The current round's plan, last-write-wins; ``None`` before
+            decompose or for a direct answer.
+        round: Number of rounds completed so far.
+        deadline: ``loop.time() + max_wall_clock_seconds``, the master stop.
+        budget_usage: The supervisor's own running budget tally.
+        stopped_on_budget: True when a budget or wall-clock bound forced the
+            stop; drives the synthesis continuation caveat.
+        report: The synthesized report, also the continuation carry-forward;
+            ``None`` until synthesize runs.
+        correlation_id: Request-scoped identifier for log correlation.
+        status_updates: Status events emitted during the run. Uses
+            ``operator.add`` so each node's updates are concatenated.
+    """
+
+    messages: Annotated[list[BaseMessage], add_messages]
+    findings: Annotated[list[Finding], operator.add]
+    plan: ResearchPlan | None
+    round: int
+    deadline: float
+    budget_usage: BudgetUsage
+    stopped_on_budget: bool
+    report: str | None
+    correlation_id: str
+    status_updates: Annotated[list[StatusEvent], operator.add]

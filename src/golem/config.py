@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any
 
 import yaml
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 from pydantic.fields import FieldInfo
 from pydantic_settings import (
     BaseSettings,
@@ -33,6 +33,10 @@ class BackendConfig(BaseModel):
         max_context_tokens: Maximum context window in tokens.
         max_predict_tokens: Maximum tokens the model will generate per request.
         reasoning_format: Output format for reasoning traces, e.g. ``"deepseek"``.
+        slots: Number of concurrent in-flight LLM calls this backend can serve.
+            One for an MTP llama-server (``--parallel 1``); higher for a backend
+            that batches (e.g. vLLM). The research admission layer sizes its
+            per-backend semaphore from this.
     """
 
     url: str
@@ -42,6 +46,7 @@ class BackendConfig(BaseModel):
     max_context_tokens: int = 8192
     max_predict_tokens: int = 4096
     reasoning_format: str | None = None
+    slots: int = 1
 
 
 class TopologyLimits(BaseModel):
@@ -60,6 +65,49 @@ class TopologyLimits(BaseModel):
     max_wall_clock_seconds: int = 120
 
 
+class ResearchRoleBudget(BaseModel):
+    """Per-agent budget for one role in the research topology.
+
+    Args:
+        max_llm_calls: Maximum LLM calls this role may make.
+        max_tool_calls: Maximum tool calls this role may make.
+        max_total_tokens: Maximum total tokens (prompt + completion) for the role.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    max_llm_calls: int
+    max_tool_calls: int
+    max_total_tokens: int
+
+
+class ResearchLimits(BaseModel):
+    """Nested resource budget for the research topology.
+
+    The supervisor and each worker own separate per-agent budgets; the
+    remaining fields bound the overall run. ``extra="forbid"`` keeps this shape
+    disjoint from the flat :class:`TopologyLimits` so the ``limits`` union
+    resolves unambiguously.
+
+    Args:
+        supervisor: The supervisor's per-agent budget.
+        worker: Each worker's per-agent budget.
+        max_workers: Breadth cap on subtasks dispatched per round.
+        max_rounds: Iteration depth cap.
+        max_wall_clock_seconds: Master wall-clock stop for the whole run.
+        max_call_retries: Failover attempts per failed LLM call.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    supervisor: ResearchRoleBudget
+    worker: ResearchRoleBudget
+    max_workers: int
+    max_rounds: int
+    max_wall_clock_seconds: int
+    max_call_retries: int
+
+
 class TopologyConfig(BaseModel):
     """How a topology maps roles to backends.
 
@@ -67,15 +115,41 @@ class TopologyConfig(BaseModel):
         display_name: Human-readable name shown in the model selector.
         builder: Name of the graph builder function to use (e.g. ``"react"``).
         stream_thinking: Whether to stream reasoning traces to the user.
-        role_backends: Mapping of role names to backend keys.
-        limits: Resource budget for requests through this topology.
+        role_backends: Mapping of role names to backend keys. A single role
+            value is one backend name, except ``worker`` which may be an ordered
+            list (priority order) and is normalized to a list.
+        limits: Resource budget. The flat :class:`TopologyLimits` for the
+            ``react`` builder, or the nested :class:`ResearchLimits` for the
+            ``research`` builder.
     """
 
     display_name: str
     builder: str
     stream_thinking: bool = True
-    role_backends: dict[str, str]
-    limits: TopologyLimits = TopologyLimits()
+    role_backends: dict[str, str | list[str]]
+    limits: ResearchLimits | TopologyLimits = Field(
+        default_factory=TopologyLimits, union_mode="left_to_right"
+    )
+
+    @field_validator("role_backends", mode="before")
+    @classmethod
+    def _normalize_worker_backends(cls, value: object) -> object:
+        """Normalize a bare-string ``worker`` backend into a one-element list.
+
+        The ``worker`` role may be configured as a single backend name or an
+        ordered list whose order is priority. Every other role stays a single
+        string. Existence of the named backends is checked in ``load_config``.
+
+        Args:
+            value: The raw ``role_backends`` mapping from configuration.
+
+        Returns:
+            The mapping with ``worker`` wrapped in a list when it was a string,
+            otherwise the value unchanged.
+        """
+        if isinstance(value, dict) and isinstance(value.get("worker"), str):
+            return {**value, "worker": [value["worker"]]}
+        return value
 
 
 class ServerConfig(BaseModel):
@@ -225,14 +299,17 @@ def load_config(yaml_path: Path = Path("golem.yaml")) -> GolemConfig:
 
     config = _ConfigWithYaml()
 
-    # Validate that every role_backends value is a known backend key.
+    # Validate that every role_backends value is a known backend key. A value
+    # is a single name except for ``worker``, which is normalized to a list.
     for topology_name, topology in config.topologies.items():
-        for role, backend_name in topology.role_backends.items():
-            if backend_name not in config.backends:
-                raise ConfigurationError(
-                    f"Topology '{topology_name}' role '{role}' references unknown "
-                    f"backend '{backend_name}'. Known backends: "
-                    f"{list(config.backends.keys())}"
-                )
+        for role, backend_ref in topology.role_backends.items():
+            names = backend_ref if isinstance(backend_ref, list) else [backend_ref]
+            for backend_name in names:
+                if backend_name not in config.backends:
+                    raise ConfigurationError(
+                        f"Topology '{topology_name}' role '{role}' references unknown "
+                        f"backend '{backend_name}'. Known backends: "
+                        f"{list(config.backends.keys())}"
+                    )
 
     return config
