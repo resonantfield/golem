@@ -4,6 +4,7 @@ import httpx
 import respx
 from pydantic import BaseModel
 
+from golem.agent.research.models import Source
 from golem.health.models import HealthReason, HealthState
 from golem.status import CollectingStatusEmitter
 from golem.tools.base import ToolMetadata
@@ -31,8 +32,8 @@ class _DummyTool(ExternalTool[_DummyArgs]):
             tags=frozenset({"research"}),
         )
 
-    async def _execute(self, args: _DummyArgs) -> str:
-        return "EXECUTED"
+    async def _execute(self, args: _DummyArgs) -> tuple[str, list[Source]]:
+        return "EXECUTED", []
 
 
 def _emitter() -> CollectingStatusEmitter:

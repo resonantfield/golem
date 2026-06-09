@@ -5,6 +5,7 @@ import os
 import httpx
 from pydantic import BaseModel, Field
 
+from golem.agent.research.models import Source
 from golem.health.models import HealthReason
 from golem.tools.base import ToolMetadata
 from golem.tools.external import ExternalTool
@@ -66,15 +67,19 @@ class WebSearchTool(ExternalTool[WebSearchArgs]):
             tags=frozenset({"research"}),
         )
 
-    async def _execute(self, args: WebSearchArgs) -> str:
+    async def _execute(self, args: WebSearchArgs) -> tuple[str, list[Source]]:
         """Query SearXNG and format the results, or return a soft message.
+
+        ``web_search`` is discovery, not a citable read, so it never returns
+        sources; the source list is always empty.
 
         Args:
             args: Validated search arguments.
 
         Returns:
-            A numbered result list, an informational empty-result message, or
-            a soft failure message on a known network or HTTP error.
+            A ``(text, [])`` pair: a numbered result list, an informational
+            empty-result message, or a soft failure message on a known network
+            or HTTP error. The source list is always empty.
         """
         # The availability gate guarantees a base URL before _execute runs.
         assert self._base_url is not None
@@ -85,23 +90,23 @@ class WebSearchTool(ExternalTool[WebSearchArgs]):
                 resp = await client.get(url, params=params)
         except httpx.TimeoutException:
             self._mark_unavailable(HealthReason.TIMEOUT)
-            return f"{self.name} timed out."
+            return f"{self.name} timed out.", []
         except httpx.RequestError:
             self._mark_unavailable(HealthReason.UNREACHABLE)
-            return f"{self.name}: service unreachable."
+            return f"{self.name}: service unreachable.", []
 
         if resp.status_code in (_UNAUTHORIZED, _FORBIDDEN):
             self._mark_unavailable(HealthReason.AUTH)
-            return f"{self.name}: authentication failed."
+            return f"{self.name}: authentication failed.", []
         if not resp.is_success:
             self._mark_unavailable(HealthReason.ERROR)
-            return f"{self.name}: request failed (HTTP {resp.status_code})."
+            return f"{self.name}: request failed (HTTP {resp.status_code}).", []
 
         data = resp.json()
         results = data.get("results", [])[: args.num_results]
         if not results:
-            return f"No results found for: {args.query}"
-        return self._format_results(results)
+            return f"No results found for: {args.query}", []
+        return self._format_results(results), []
 
     def _format_results(self, results: list[dict[str, object]]) -> str:
         """Format raw SearXNG result dicts as a numbered list.

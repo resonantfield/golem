@@ -105,16 +105,21 @@ class AdmissionRouter:
         )
         return [self._supervisor_backend]
 
-    async def _acquire(self, candidates: Sequence[str], deadline: float) -> str:
+    async def _acquire(self, role: Role, deadline: float) -> str:
         """Acquire one slot from the first available candidate, deadline-bounded.
 
-        Scans the candidates in priority order for the first that is both
-        health-available and has a free slot, decrements it, and returns its
-        name. If none qualifies, waits on the condition until a slot frees,
-        bounded by the deadline, then re-scans.
+        Recomputes the placement candidates on every pass via :meth:`_candidates`
+        so the worker floor stays live. If a non-empty worker pool empties later,
+        during the acquire wait or via a concurrent call's failover, the next
+        re-scan falls back to the supervisor backend rather than scanning a
+        frozen, now-empty candidate list and waiting out the deadline. Scans the
+        candidates in priority order for the first that is both health-available
+        and has a free slot, decrements it, and returns its name. If none
+        qualifies, waits on the condition until a slot frees, bounded by the
+        deadline, then re-scans.
 
         Args:
-            candidates: Backend names to try, highest priority first.
+            role: The call's role, re-resolved to candidates on each pass.
             deadline: Loop-clock time after which the wait must give up.
 
         Returns:
@@ -125,20 +130,20 @@ class AdmissionRouter:
         """
         async with self._cond:
             while True:
-                for name in candidates:
+                for name in self._candidates(role):
                     if self._monitor.is_available(name) and self._free[name] > 0:
                         self._free[name] -= 1
                         return name
                 remaining = deadline - self._now()
                 if remaining <= 0:
                     raise DeadlineExceededError(
-                        f"No slot acquired before the deadline for candidates {list(candidates)}."
+                        f"No slot acquired before the deadline for role {role!r}."
                     )
                 try:
                     await asyncio.wait_for(self._cond.wait(), timeout=remaining)
                 except TimeoutError as exc:
                     raise DeadlineExceededError(
-                        f"No slot acquired before the deadline for candidates {list(candidates)}."
+                        f"No slot acquired before the deadline for role {role!r}."
                     ) from exc
 
     async def _release(self, name: str) -> None:
@@ -188,10 +193,9 @@ class AdmissionRouter:
             LLMClientError: If a reachable backend returns an error; this is the
                 caller's concern and is not retried.
         """
-        candidates = self._candidates(role)
         attempts = 0
         while True:
-            name = await self._acquire(candidates, deadline)
+            name = await self._acquire(role, deadline)
             attempts += 1
             try:
                 return await self._router.get(name).chat(
@@ -217,8 +221,8 @@ class AdmissionRouter:
                 )
                 if attempts >= self._max_call_retries:
                     raise BackendsExhaustedError(
-                        f"Exhausted {attempts} call attempts across candidates "
-                        f"{list(candidates)}; no reachable backend."
+                        f"Exhausted {attempts} call attempts for role {role!r}; "
+                        "no reachable backend."
                     ) from exc
             finally:
                 await self._release(name)

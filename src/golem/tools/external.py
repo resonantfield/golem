@@ -14,6 +14,7 @@ from datetime import UTC, datetime
 
 from pydantic import BaseModel
 
+from golem.agent.research.models import Source
 from golem.health.checkable import probe_http_health
 from golem.health.models import HealthReason, HealthState, HealthStatus
 from golem.status import StatusEmitter
@@ -99,31 +100,39 @@ class ExternalTool[ArgsT: BaseModel](BaseTool[ArgsT], ABC):
 
         Soft results (gate messages, per-call failures, informational empty
         results) are returned as ``success=True`` so the agent reads them as
-        content. Unexpected exceptions propagate to :meth:`BaseTool.run`.
+        content. The success/failure flag stays owned by this base: a normal
+        return is ``success=True``; only a raised exception (caught by
+        :meth:`BaseTool.run`) is a failure. Unexpected exceptions propagate to
+        :meth:`BaseTool.run`.
 
         Args:
             args: Validated tool arguments.
             emitter: Status emitter (unused; external tools are status-silent).
 
         Returns:
-            A :class:`ToolResult` wrapping the operation or soft message.
+            A :class:`ToolResult` wrapping the operation text and any citable
+            sources, or the soft unavailable message.
         """
         gate = await self._ensure_available()
         if gate is not None:
             return ToolResult(success=True, data=gate)
-        return ToolResult(success=True, data=await self._execute(args))
+        text, sources = await self._execute(args)
+        return ToolResult(success=True, data=text, sources=sources)
 
     @abstractmethod
-    async def _execute(self, args: ArgsT) -> str:
+    async def _execute(self, args: ArgsT) -> tuple[str, list[Source]]:
         """Perform the actual operation against the external service.
 
         Args:
             args: Validated tool arguments.
 
         Returns:
-            The textual result for the agent. Implementations apply the
-            per-call error handling in :meth:`_mark_unavailable` and return
-            soft message strings on known failures.
+            A ``(text, sources)`` pair: the textual result for the agent and the
+            citable :class:`~golem.agent.research.models.Source` pages the call
+            read. Tools that read no citable page return an empty source list.
+            Implementations apply the per-call error handling in
+            :meth:`_mark_unavailable` and return ``(soft_message, [])`` on known
+            failures, recording a source only on a genuine successful read.
         """
 
     # ------------------------------------------------------------------

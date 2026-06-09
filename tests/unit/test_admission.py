@@ -298,6 +298,42 @@ async def test_worker_floor_falls_back_to_supervisor() -> None:
     assert clients["W"].calls == 0
 
 
+async def test_healthy_worker_is_used_not_the_floor() -> None:
+    admission, clients, _ = _build({"sup": 1, "W": 1}, {"supervisor": ["sup"], "worker": ["W"]})
+    msg, _ = await admission.chat("worker", _q(), deadline=_dl())
+    assert msg.content == "ok:W"  # the healthy worker is preferred over the floor
+    assert clients["W"].calls == 1
+    assert clients["sup"].calls == 0
+
+
+async def test_refloor_when_worker_pool_empties_mid_wait() -> None:
+    """A worker waiting on a slot re-floors to the supervisor if its one worker
+    backend goes unavailable while it waits, instead of deadlocking on a frozen
+    candidate list. This is the section A re-floor: candidates are recomputed on
+    every acquire pass, so the floor stays live."""
+    admission, clients, monitor = _build(
+        {"sup": 1, "W": 1}, {"supervisor": ["sup"], "worker": ["W"]}
+    )
+    gate = asyncio.Event()
+    clients["W"].gate = gate
+    # Occupy W's only slot with a held worker call.
+    holder = asyncio.create_task(admission.chat("worker", _q(), deadline=_dl(5.0)))
+    await asyncio.sleep(0.02)
+    assert clients["W"].in_flight == 1
+    # A second worker call parks: while W is healthy, sup is not a candidate.
+    waiter = asyncio.create_task(admission.chat("worker", _q(), deadline=_dl(5.0)))
+    await asyncio.sleep(0.02)
+    assert clients["sup"].in_flight == 0
+    # The worker pool empties mid-wait, then the held call releases and notifies.
+    monitor.mark_unavailable("W")
+    gate.set()
+    held, _ = await holder
+    floored, _ = await waiter
+    assert held.content == "ok:W"
+    assert floored.content == "ok:sup"  # re-floored onto the supervisor backend
+    assert clients["sup"].calls == 1
+
+
 async def test_wait_past_deadline_raises_deadline_exceeded() -> None:
     admission, clients, _ = _build({"sup": 1}, {"supervisor": ["sup"], "worker": ["sup"]})
     gate = asyncio.Event()
