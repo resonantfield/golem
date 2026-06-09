@@ -3,8 +3,9 @@
 from abc import ABC, abstractmethod
 from typing import Any, TypeVar, cast
 
-from pydantic import BaseModel, ValidationError
+from pydantic import BaseModel, Field, ValidationError
 
+from golem.agent.research.models import Source
 from golem.status import StatusEmitter
 
 ArgsT = TypeVar("ArgsT", bound=BaseModel)
@@ -18,11 +19,15 @@ class ToolResult(BaseModel):
         data: String-serialised result. Always a string so the agent state
             can handle all tool outputs uniformly.
         error: Human-readable error message when ``success`` is False.
+        sources: Citable pages the tool read while producing this result.
+            Empty for tools that read no URLs (the common case); ``fetch_webpage``
+            populates it so ``execute_tools`` can accumulate it into agent state.
     """
 
     success: bool
     data: str
     error: str | None = None
+    sources: list[Source] = Field(default_factory=list)
 
 
 class ToolMetadata(BaseModel):

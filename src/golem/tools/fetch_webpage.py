@@ -7,6 +7,7 @@ import httpx
 import trafilatura
 from pydantic import BaseModel, Field, HttpUrl
 
+from golem.agent.research.models import Source
 from golem.health.models import HealthReason
 from golem.tools.base import ToolMetadata
 from golem.tools.external import ExternalTool
@@ -76,16 +77,22 @@ class FetchWebpageTool(ExternalTool[FetchWebpageArgs]):
             tags=frozenset({"research"}),
         )
 
-    async def _execute(self, args: FetchWebpageArgs) -> str:
+    async def _execute(self, args: FetchWebpageArgs) -> tuple[str, list[Source]]:
         """Render the page via Browserless and extract markdown, or soft-fail.
+
+        A successful read of a page is a citable source, so the returned source
+        list carries one :class:`~golem.agent.research.models.Source` for the
+        fetched URL. Soft-failure and no-extraction paths read no usable page
+        and return an empty source list.
 
         Args:
             args: Validated fetch arguments.
 
         Returns:
-            Extracted markdown (possibly truncated with a marker), an
-            informational no-extraction message, or a soft failure message on
-            a known network or HTTP error.
+            A ``(text, sources)`` pair. ``text`` is extracted markdown (possibly
+            truncated with a marker), an informational no-extraction message, or
+            a soft failure message on a known network or HTTP error. ``sources``
+            holds the read page only on a successful extraction.
         """
         # The availability gate guarantees a base URL before _execute runs.
         assert self._base_url is not None
@@ -96,22 +103,40 @@ class FetchWebpageTool(ExternalTool[FetchWebpageArgs]):
                 resp = await client.post(url, params=params, json={"url": str(args.url)})
         except httpx.TimeoutException:
             self._mark_unavailable(HealthReason.TIMEOUT)
-            return f"{self.name} timed out."
+            return f"{self.name} timed out.", []
         except httpx.RequestError:
             self._mark_unavailable(HealthReason.UNREACHABLE)
-            return f"{self.name}: service unreachable."
+            return f"{self.name}: service unreachable.", []
 
         if resp.status_code in (_UNAUTHORIZED, _FORBIDDEN):
             self._mark_unavailable(HealthReason.AUTH)
-            return f"{self.name}: authentication failed."
+            return f"{self.name}: authentication failed.", []
         if not resp.is_success:
             self._mark_unavailable(HealthReason.ERROR)
-            return f"{self.name}: request failed (HTTP {resp.status_code})."
+            return f"{self.name}: request failed (HTTP {resp.status_code}).", []
 
-        html = resp.text
         # Run lxml parsing off the event loop so it does not block other tasks.
-        markdown = await asyncio.to_thread(
-            trafilatura.extract,
+        markdown, title = await asyncio.to_thread(self._extract, resp.text)
+        if not markdown:
+            return f"Could not extract readable content from {args.url}", []
+        source = Source(url=args.url, title=title)
+        return self._truncate(markdown, args.max_chars), [source]
+
+    @staticmethod
+    def _extract(html: str) -> tuple[str | None, str | None]:
+        """Extract markdown content and the page title from raw HTML.
+
+        Runs in a worker thread (lxml parsing blocks). The title is best-effort
+        metadata; extraction is skipped when there is no main content to read.
+
+        Args:
+            html: The raw HTML returned by Browserless.
+
+        Returns:
+            A ``(markdown, title)`` pair. ``markdown`` is ``None`` when no main
+            content could be extracted; ``title`` is ``None`` when unavailable.
+        """
+        markdown = trafilatura.extract(
             html,
             output_format="markdown",
             include_tables=True,
@@ -120,8 +145,10 @@ class FetchWebpageTool(ExternalTool[FetchWebpageArgs]):
             include_links=True,
         )
         if not markdown:
-            return f"Could not extract readable content from {args.url}"
-        return self._truncate(markdown, args.max_chars)
+            return None, None
+        metadata = trafilatura.extract_metadata(html)
+        title = metadata.title if metadata is not None else None
+        return markdown, title
 
     @staticmethod
     def _truncate(markdown: str, max_chars: int) -> str:

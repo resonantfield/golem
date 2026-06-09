@@ -13,6 +13,7 @@ from typing import Any
 from langchain_core.messages import AIMessage, SystemMessage, ToolMessage
 from langchain_core.messages.tool import ToolCall
 
+from golem.agent.research.models import Source
 from golem.agent.state import AgentState, BudgetUsage
 from golem.config import TopologyLimits
 from golem.llm.client import LLMClient
@@ -33,6 +34,44 @@ def _args_summary(args: dict[str, Any]) -> str:  # noqa: ANN401
         return json.dumps(args, ensure_ascii=False)[:120]
     except (TypeError, ValueError):
         return str(args)[:120]
+
+
+async def _enforce_call_budget(
+    usage: BudgetUsage,
+    limits: TopologyLimits,
+    emitter: StatusEmitter,
+) -> AIMessage | None:
+    """Return a budget-stop message if a per-call budget is exhausted, else None.
+
+    Checks the LLM-call and token budgets before an LLM call. On exhaustion it
+    emits a ``budget_warning`` and returns an ``AIMessage`` tagged with
+    :data:`_BUDGET_EXHAUSTED_KEY` so :func:`should_continue` routes the loop to
+    its end. Shared by :func:`call_model` and the research worker's model node so
+    both enforce budgets and terminate identically.
+
+    Args:
+        usage: The current budget tally.
+        limits: The budget caps for this agent.
+        emitter: Status emitter used to surface the budget warning.
+
+    Returns:
+        A budget-stop ``AIMessage`` if a budget is exhausted, otherwise ``None``.
+    """
+    if usage["llm_calls"] >= limits.max_llm_calls:
+        logger.warning("LLM call budget exhausted", extra={"usage": usage})
+        await emitter.emit("budget_warning", "LLM call budget exhausted.")
+        return AIMessage(
+            content="I have reached the maximum number of LLM calls for this request.",
+            additional_kwargs={_BUDGET_EXHAUSTED_KEY: True},
+        )
+    if usage["total_tokens"] >= limits.max_total_tokens:
+        logger.warning("Token budget exhausted", extra={"usage": usage})
+        await emitter.emit("budget_warning", "Token budget exhausted.")
+        return AIMessage(
+            content="I have reached the maximum token budget for this request.",
+            additional_kwargs={_BUDGET_EXHAUSTED_KEY: True},
+        )
+    return None
 
 
 async def call_model(
@@ -73,26 +112,8 @@ async def call_model(
     """
     usage = state["budget_usage"]
 
-    if usage["llm_calls"] >= limits.max_llm_calls:
-        logger.warning("LLM call budget exhausted", extra={"usage": usage})
-        await emitter.emit("budget_warning", "LLM call budget exhausted.")
-        budget_msg = AIMessage(
-            content="I have reached the maximum number of LLM calls for this request.",
-            additional_kwargs={_BUDGET_EXHAUSTED_KEY: True},
-        )
-        return {
-            "messages": [budget_msg],
-            "budget_usage": usage,
-            "status_updates": [],
-        }
-
-    if usage["total_tokens"] >= limits.max_total_tokens:
-        logger.warning("Token budget exhausted", extra={"usage": usage})
-        await emitter.emit("budget_warning", "Token budget exhausted.")
-        budget_msg = AIMessage(
-            content="I have reached the maximum token budget for this request.",
-            additional_kwargs={_BUDGET_EXHAUSTED_KEY: True},
-        )
+    budget_msg = await _enforce_call_budget(usage, limits, emitter)
+    if budget_msg is not None:
         return {
             "messages": [budget_msg],
             "budget_usage": usage,
@@ -181,7 +202,7 @@ async def execute_tools(
             "status_updates": [],
         }
 
-    async def _invoke_one(tc: ToolCall) -> ToolMessage:
+    async def _invoke_one(tc: ToolCall) -> tuple[ToolMessage, list[Source]]:
         name: str = tc["name"]
         args: dict[str, Any] = tc["args"]  # noqa: ANN401
         call_id: str = tc["id"] or ""
@@ -192,9 +213,13 @@ async def execute_tools(
         await emitter.emit("tool_result", f"{name} -> {status}")
 
         content = result.data if result.success else f"Error: {result.error}"
-        return ToolMessage(content=content, tool_call_id=call_id, name=name)
+        return ToolMessage(content=content, tool_call_id=call_id, name=name), list(result.sources)
 
-    tool_messages = list(await asyncio.gather(*[_invoke_one(tc) for tc in tool_calls]))
+    results = await asyncio.gather(*[_invoke_one(tc) for tc in tool_calls])
+    tool_messages = [message for message, _ in results]
+    # Accumulate citable sources read by the tools this round. Empty for tools
+    # that touch no URLs, so golem-quick behaves identically (its tools emit none).
+    sources = [source for _, tool_sources in results for source in tool_sources]
 
     updated_usage: BudgetUsage = {
         "llm_calls": usage["llm_calls"],
@@ -206,6 +231,7 @@ async def execute_tools(
         "messages": tool_messages,
         "budget_usage": updated_usage,
         "status_updates": [],
+        "sources": sources,
     }
 
 
