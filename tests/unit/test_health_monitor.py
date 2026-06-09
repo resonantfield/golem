@@ -5,17 +5,25 @@ from datetime import UTC, datetime
 
 import pytest
 
-from golem.health.models import HealthState, HealthStatus
+from golem.health.models import HealthReason, HealthState, HealthStatus
 from golem.health.monitor import HealthMonitor
 
 
 class _FakeComponent:
     """Minimal HealthCheckable for monitor tests."""
 
-    def __init__(self, name: str, state: HealthState, *, raises: bool = False) -> None:
+    def __init__(
+        self,
+        name: str,
+        state: HealthState,
+        *,
+        raises: bool = False,
+        recover_to: HealthStatus | None = None,
+    ) -> None:
         self.name = name
         self._health = HealthStatus(status=state, checked_at=datetime.now(UTC))
         self._raises = raises
+        self._recover_to = recover_to
         self.checks = 0
 
     @property
@@ -26,7 +34,16 @@ class _FakeComponent:
         self.checks += 1
         if self._raises:
             raise RuntimeError("probe blew up")
+        if self._recover_to is not None:
+            self._health = self._recover_to
         return self._health
+
+    def mark_unavailable(self, reason: HealthReason = HealthReason.UNREACHABLE) -> None:
+        self._health = HealthStatus(
+            status=HealthState.UNAVAILABLE,
+            reason=reason,
+            checked_at=datetime.now(UTC),
+        )
 
 
 def _monitor(backends: list[_FakeComponent], tools: list[_FakeComponent]) -> HealthMonitor:
@@ -82,6 +99,48 @@ async def test_is_degraded_false_when_only_tool_down() -> None:
     backend = _FakeComponent("qwen-27b", HealthState.AVAILABLE)
     tool = _FakeComponent("web_search", HealthState.UNAVAILABLE)
     assert _monitor([backend], [tool]).is_degraded() is False
+
+
+async def test_is_available_reflects_component_health() -> None:
+    up = _FakeComponent("up", HealthState.AVAILABLE)
+    down = _FakeComponent("down", HealthState.UNAVAILABLE)
+    unknown = _FakeComponent("unknown", HealthState.UNKNOWN)
+    monitor = HealthMonitor([up, down, unknown], [], interval=1.0, timeout=1.0)
+    assert monitor.is_available("up") is True
+    assert monitor.is_available("down") is False
+    assert monitor.is_available("unknown") is False
+    assert monitor.is_available("missing") is False  # unknown name
+
+
+async def test_mark_unavailable_invalidates_health() -> None:
+    backend = _FakeComponent("qwen-27b", HealthState.AVAILABLE)
+    monitor = HealthMonitor([backend], [], interval=1.0, timeout=1.0)
+    assert monitor.is_available("qwen-27b") is True
+    monitor.mark_unavailable("qwen-27b", HealthReason.UNREACHABLE)
+    assert monitor.is_available("qwen-27b") is False
+    assert backend.health.reason is HealthReason.UNREACHABLE
+
+
+async def test_mark_unavailable_unknown_component_is_ignored() -> None:
+    backend = _FakeComponent("qwen-27b", HealthState.AVAILABLE)
+    monitor = HealthMonitor([backend], [], interval=1.0, timeout=1.0)
+    monitor.mark_unavailable("no-such-backend")  # must not raise
+    assert monitor.is_available("qwen-27b") is True
+
+
+async def test_periodic_probe_restores_a_marked_down_backend() -> None:
+    recovered = HealthStatus(
+        status=HealthState.AVAILABLE,
+        checked_at=datetime.now(UTC),
+        latency_ms=1.0,
+    )
+    backend = _FakeComponent("qwen-27b", HealthState.AVAILABLE, recover_to=recovered)
+    monitor = HealthMonitor([backend], [], interval=1.0, timeout=1.0)
+    monitor.mark_unavailable("qwen-27b")
+    assert monitor.is_available("qwen-27b") is False
+    # The probe the periodic loop runs restores the backend once it answers.
+    await monitor.check_all()
+    assert monitor.is_available("qwen-27b") is True
 
 
 async def test_run_periodic_cancels_cleanly() -> None:

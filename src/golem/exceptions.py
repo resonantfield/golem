@@ -93,3 +93,26 @@ class BudgetExhaustedError(GolemError):
     Args:
         message: Human-readable description of the error.
     """
+
+
+class DeadlineExceededError(GolemError):
+    """A research call could not acquire a backend slot before its deadline.
+
+    Raised by the admission layer when the wall-clock deadline passes while a
+    call is waiting for a free slot. Contention alone never raises this; only
+    the deadline does.
+
+    Args:
+        message: Human-readable description of the deadline expiry.
+    """
+
+
+class BackendsExhaustedError(GolemError):
+    """Every candidate backend failed to answer within the retry budget.
+
+    Raised by the admission layer when repeated request-path reachability
+    failures use up ``max_call_retries`` without a successful call.
+
+    Args:
+        message: Human-readable description of the exhaustion.
+    """

@@ -4,6 +4,7 @@ import json
 import logging
 import re
 from collections.abc import AsyncIterator
+from datetime import UTC, datetime
 from typing import Any
 
 import httpx
@@ -18,7 +19,7 @@ from langchain_core.messages import (
 from golem.config import BackendConfig
 from golem.exceptions import LLMClientError, LLMTimeoutError
 from golem.health.checkable import probe_http_health
-from golem.health.models import HealthStatus
+from golem.health.models import HealthReason, HealthState, HealthStatus
 from golem.llm.models import TokenUsage, ToolSchema
 
 # Default per-probe timeout for the backend health check, in seconds.
@@ -337,6 +338,23 @@ class LLMClient:
             base = base[:-3]
         self._health = await probe_http_health(f"{base}/health", timeout or _HEALTH_TIMEOUT)
         return self._health
+
+    def mark_unavailable(self, reason: HealthReason = HealthReason.UNREACHABLE) -> None:
+        """Invalidate the cached health from the request path.
+
+        The admission layer calls this when a live call reveals the backend is
+        unreachable, so placement stops routing here before the next periodic
+        probe runs. The monitor's periodic probe restores the backend when it
+        answers again. Satisfies the :class:`SupportsMarkUnavailable` protocol.
+
+        Args:
+            reason: Why the backend is unavailable; defaults to ``UNREACHABLE``.
+        """
+        self._health = HealthStatus(
+            status=HealthState.UNAVAILABLE,
+            reason=reason,
+            checked_at=datetime.now(UTC),
+        )
 
     async def close(self) -> None:
         """Close the underlying httpx client and release connections."""

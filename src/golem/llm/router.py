@@ -84,6 +84,28 @@ class ModelRouter:
             )
         return self._clients[backend_name]
 
+    def backend_config(self, backend_name: str) -> BackendConfig:
+        """Return the configuration for a named backend.
+
+        The admission layer reads each backend's ``slots`` through this
+        accessor when sizing its slot pool.
+
+        Args:
+            backend_name: Backend key as defined in ``golem.yaml``.
+
+        Returns:
+            The :class:`BackendConfig` for the named backend.
+
+        Raises:
+            NoCapableBackendError: If the name is not registered.
+        """
+        if backend_name not in self._configs:
+            raise NoCapableBackendError(
+                f"Backend '{backend_name}' is not registered. "
+                f"Known backends: {list(self._configs.keys())}"
+            )
+        return self._configs[backend_name]
+
     def backends(self) -> list[LLMClient]:
         """Return all managed backend clients.
 

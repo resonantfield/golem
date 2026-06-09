@@ -1,0 +1,224 @@
+"""Slot-and-health-aware admission layer for research LLM calls.
+
+The research topology routes every supervisor and worker LLM call through an
+:class:`AdmissionRouter` instead of calling a backend client directly. The
+admission router does three things the bare :class:`~golem.llm.router.ModelRouter`
+does not: it places a call on a healthy backend chosen by role priority, it
+admits the call against a per-backend slot pool so concurrency never exceeds what
+each backend can serve, and it fails over to the next candidate when a live call
+reveals a backend is unreachable.
+
+A slot is one in-flight LLM call. It is held only for the duration of the call
+and released between calls, so worker conversation state never occupies a slot.
+The pool is a per-backend free-count guarded by a single :class:`asyncio.Condition`
+rather than per-backend semaphores, because a semaphore cannot express
+wait-on-any-of-several-backends in priority order without leaking a pending
+acquire when a different backend frees first.
+"""
+
+import asyncio
+import logging
+from collections.abc import Mapping, Sequence
+from typing import Literal
+
+import httpx
+from langchain_core.messages import AIMessage, BaseMessage
+
+from golem.exceptions import BackendsExhaustedError, DeadlineExceededError, LLMTimeoutError
+from golem.health.models import HealthReason
+from golem.health.monitor import HealthMonitor
+from golem.llm.models import TokenUsage, ToolSchema
+from golem.llm.router import ModelRouter
+
+logger = logging.getLogger(__name__)
+
+Role = Literal["supervisor", "worker"]
+
+
+class AdmissionRouter:
+    """Places, admits, and fails over research LLM calls across backends.
+
+    The constructor sizes the slot pool from each referenced backend's
+    configured ``slots`` (read through the router). Placement consults the
+    monitor for live availability; a request-path reachability failure marks the
+    backend down on the monitor and fails over, and the monitor's periodic probe
+    restores it later.
+
+    Args:
+        router: The model router used to reach each backend's client and read
+            its configuration.
+        monitor: The health monitor consulted for per-backend availability and
+            notified of request-path reachability failures.
+        role_backends: Resolved role-to-backends mapping. ``supervisor`` is a
+            one-element list; ``worker`` is a priority-ordered list. Every name
+            must be known to ``router``.
+        max_call_retries: Total call attempts a single :meth:`chat` makes before
+            raising :class:`BackendsExhaustedError` on repeated reachability failures.
+    """
+
+    def __init__(
+        self,
+        router: ModelRouter,
+        monitor: HealthMonitor,
+        role_backends: Mapping[str, Sequence[str]],
+        *,
+        max_call_retries: int,
+    ) -> None:
+        self._router = router
+        self._monitor = monitor
+        self._supervisor_backend = role_backends["supervisor"][0]
+        self._worker_backends = list(role_backends["worker"])
+        self._max_call_retries = max_call_retries
+
+        # One free-slot counter per distinct backend across both roles, sized
+        # from config. dict.fromkeys dedupes while preserving first-seen order.
+        names = list(dict.fromkeys([self._supervisor_backend, *self._worker_backends]))
+        self._free: dict[str, int] = {name: router.backend_config(name).slots for name in names}
+        self._cond = asyncio.Condition()
+
+    @staticmethod
+    def _now() -> float:
+        """Return the running loop's monotonic clock, matching the deadline base."""
+        return asyncio.get_running_loop().time()
+
+    def _candidates(self, role: Role) -> list[str]:
+        """Return the placement candidates for a role, in priority order.
+
+        For ``worker`` this is the priority-ordered worker backends, unless none
+        is currently available, in which case it falls back to the supervisor
+        backend (the degraded floor): worker and supervisor calls then share the
+        supervisor backend's slots and serialize.
+
+        Args:
+            role: The call's role.
+
+        Returns:
+            A non-empty list of backend names to try, highest priority first.
+        """
+        if role == "supervisor":
+            return [self._supervisor_backend]
+        if any(self._monitor.is_available(name) for name in self._worker_backends):
+            return list(self._worker_backends)
+        logger.warning(
+            "no worker backend available; falling back to the supervisor backend",
+            extra={"supervisor_backend": self._supervisor_backend},
+        )
+        return [self._supervisor_backend]
+
+    async def _acquire(self, candidates: Sequence[str], deadline: float) -> str:
+        """Acquire one slot from the first available candidate, deadline-bounded.
+
+        Scans the candidates in priority order for the first that is both
+        health-available and has a free slot, decrements it, and returns its
+        name. If none qualifies, waits on the condition until a slot frees,
+        bounded by the deadline, then re-scans.
+
+        Args:
+            candidates: Backend names to try, highest priority first.
+            deadline: Loop-clock time after which the wait must give up.
+
+        Returns:
+            The name of the backend whose slot was decremented.
+
+        Raises:
+            DeadlineExceededError: If the deadline passes before a slot is acquired.
+        """
+        async with self._cond:
+            while True:
+                for name in candidates:
+                    if self._monitor.is_available(name) and self._free[name] > 0:
+                        self._free[name] -= 1
+                        return name
+                remaining = deadline - self._now()
+                if remaining <= 0:
+                    raise DeadlineExceededError(
+                        f"No slot acquired before the deadline for candidates {list(candidates)}."
+                    )
+                try:
+                    await asyncio.wait_for(self._cond.wait(), timeout=remaining)
+                except TimeoutError as exc:
+                    raise DeadlineExceededError(
+                        f"No slot acquired before the deadline for candidates {list(candidates)}."
+                    ) from exc
+
+    async def _release(self, name: str) -> None:
+        """Return a slot to a backend and wake any waiters.
+
+        Args:
+            name: The backend whose slot is being returned.
+        """
+        async with self._cond:
+            self._free[name] += 1
+            self._cond.notify_all()
+
+    async def chat(
+        self,
+        role: Role,
+        messages: list[BaseMessage],
+        *,
+        tools: list[ToolSchema] | None = None,
+        deadline: float,
+        temperature: float = 0.7,
+        max_tokens: int | None = None,
+    ) -> tuple[AIMessage, TokenUsage]:
+        """Run one LLM call for a role through placement, admission, and failover.
+
+        Note:
+            ``tools`` is typed ``list[ToolSchema]`` rather than the spec's loose
+            ``list[dict]`` so it forwards unchanged to ``LLMClient.chat``, which
+            takes :class:`~golem.llm.models.ToolSchema`. The schemas come from
+            ``ToolRegistry.to_schemas`` in that shape.
+
+        Args:
+            role: ``"supervisor"`` or ``"worker"``; selects the candidate
+                backends and their priority order.
+            messages: Conversation history in langchain-core format.
+            tools: Optional tool schemas to bind for this call.
+            deadline: Loop-clock time (``loop.time()`` base) the slot wait is
+                bounded by. The call itself is not interrupted once admitted.
+            temperature: Sampling temperature.
+            max_tokens: Optional cap on generated tokens.
+
+        Returns:
+            Tuple of ``(AIMessage, TokenUsage)`` from the chosen backend.
+
+        Raises:
+            DeadlineExceededError: If no slot is acquired before the deadline.
+            BackendsExhaustedError: If reachability failures use up the retry budget.
+            LLMClientError: If a reachable backend returns an error; this is the
+                caller's concern and is not retried.
+        """
+        candidates = self._candidates(role)
+        attempts = 0
+        while True:
+            name = await self._acquire(candidates, deadline)
+            attempts += 1
+            try:
+                return await self._router.get(name).chat(
+                    messages,
+                    tools,
+                    temperature=temperature,
+                    max_tokens=max_tokens,
+                )
+            except (LLMTimeoutError, httpx.RequestError) as exc:
+                # A reachability failure: the backend did not answer. Mark it
+                # down so placement skips it, then fail over to the next
+                # candidate. A non-reachability error (a reachable backend
+                # returning an HTTP error) is not caught here and propagates.
+                reason = (
+                    HealthReason.TIMEOUT
+                    if isinstance(exc, LLMTimeoutError | httpx.TimeoutException)
+                    else HealthReason.UNREACHABLE
+                )
+                self._monitor.mark_unavailable(name, reason)
+                logger.warning(
+                    "backend unreachable; failing over",
+                    extra={"backend": name, "attempt": attempts, "reason": reason.value},
+                )
+                if attempts >= self._max_call_retries:
+                    raise BackendsExhaustedError(
+                        f"Exhausted {attempts} call attempts across candidates "
+                        f"{list(candidates)}; no reachable backend."
+                    ) from exc
+            finally:
+                await self._release(name)

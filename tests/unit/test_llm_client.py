@@ -390,3 +390,20 @@ async def test_health_check_strips_v1_suffix(client: LLMClient) -> None:
     await client.health_check()
     assert route.called
     assert str(route.calls[0].request.url) == HEALTH_URL
+
+
+# ---------------------------------------------------------------------------
+# mark_unavailable()
+# ---------------------------------------------------------------------------
+
+
+def test_mark_unavailable_sets_health_without_network(client: LLMClient) -> None:
+    client.mark_unavailable(HealthReason.UNREACHABLE)
+    assert client.health.status is HealthState.UNAVAILABLE
+    assert client.health.reason is HealthReason.UNREACHABLE
+    assert client.health.checked_at is not None
+
+
+def test_mark_unavailable_defaults_to_unreachable(client: LLMClient) -> None:
+    client.mark_unavailable()
+    assert client.health.reason is HealthReason.UNREACHABLE

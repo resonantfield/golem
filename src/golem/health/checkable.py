@@ -52,6 +52,26 @@ class HealthCheckable(Protocol):
         ...
 
 
+@runtime_checkable
+class SupportsMarkUnavailable(Protocol):
+    """A component whose cached health can be invalidated from the request path.
+
+    The admission layer marks a backend unavailable the instant a live call
+    reveals it is unreachable, rather than waiting for the next periodic probe.
+    The monitor restores the component on its next successful probe. Only
+    components that implement this can be marked down out of band; the periodic
+    probe remains the only thing that marks them back up.
+    """
+
+    def mark_unavailable(self, reason: HealthReason = HealthReason.UNREACHABLE) -> None:
+        """Set ``health`` to UNAVAILABLE with the given reason.
+
+        Args:
+            reason: Why the component is unavailable.
+        """
+        ...
+
+
 async def probe_http_health(
     url: str,
     timeout: float,
