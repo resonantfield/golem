@@ -12,8 +12,9 @@ def test_research_state_keys() -> None:
         "round",
         "deadline",
         "budget_usage",
-        "stopped_on_budget",
+        "stopped_on_limit",
         "report",
+        "carry_forward",
         "correlation_id",
         "status_updates",
     ):

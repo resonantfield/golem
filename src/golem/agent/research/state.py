@@ -29,10 +29,15 @@ class ResearchState(TypedDict):
         round: Number of rounds completed so far.
         deadline: ``loop.time() + max_wall_clock_seconds``, the master stop.
         budget_usage: The supervisor's own running budget tally.
-        stopped_on_budget: True when a budget or wall-clock bound forced the
-            stop; drives the synthesis continuation caveat.
+        stopped_on_limit: True when a hard limit (the round cap, the wall-clock
+            deadline, or the supervisor budget) forced the stop; drives the
+            synthesis continuation offer. A model-chosen finish leaves it False.
         report: The synthesized report, also the continuation carry-forward;
             ``None`` until synthesize runs.
+        carry_forward: On a continuation, the prior run's report (its offer
+            stripped) carried forward as decompose context; ``None`` on a fresh
+            run. Only the report is carried, never the raw findings, so context
+            stays bounded across continuations.
         correlation_id: Request-scoped identifier for log correlation.
         golem_md: The per-run golem.md snapshot, resolved once at run setup and
             read by every supervisor node and worker so the whole run sees one
@@ -47,8 +52,9 @@ class ResearchState(TypedDict):
     round: int
     deadline: float
     budget_usage: BudgetUsage
-    stopped_on_budget: bool
+    stopped_on_limit: bool
     report: str | None
+    carry_forward: str | None
     correlation_id: str
     golem_md: str
     status_updates: Annotated[list[StatusEvent], operator.add]

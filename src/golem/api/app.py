@@ -13,7 +13,7 @@ from fastapi.responses import HTMLResponse, StreamingResponse
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, SystemMessage
 
 from golem.agent.prompts import resolve_golem_md
-from golem.agent.research.graph import research_recursion_limit
+from golem.agent.research.graph import parse_continuation, research_recursion_limit
 from golem.agent.state import BudgetUsage
 from golem.api.dependencies import get_graph, setup_dependencies, teardown_dependencies
 from golem.api.models import (
@@ -326,8 +326,15 @@ def _seed_research_state(
     carries the per-run golem.md snapshot so every node and worker reads one
     consistent project context.
 
+    Continuation is detected from the request history: when the latest assistant
+    turn carries the continuation marker (a prior run that stopped at a limit),
+    the prior report is carried forward as decompose context and only the new
+    user turn is kept as the query, so context stays bounded. Budgets, deadline,
+    round, and findings always start fresh, so each continuation is its own
+    bounded run. A request without the marker seeds a fresh run unchanged.
+
     Args:
-        messages: The converted request messages (the query).
+        messages: The converted request messages (the conversation history).
         limits: The research topology's nested limits.
         correlation_id: The request's correlation id.
         golem_md: The resolved golem.md snapshot for this run.
@@ -336,15 +343,22 @@ def _seed_research_state(
         A fully populated ``ResearchState`` as a plain dict.
     """
     deadline = asyncio.get_running_loop().time() + limits.max_wall_clock_seconds
+    carry_forward = parse_continuation(messages)
+    if carry_forward is not None:
+        latest_user = next((m for m in reversed(messages) if isinstance(m, HumanMessage)), None)
+        seeded_messages = [latest_user] if latest_user is not None else messages
+    else:
+        seeded_messages = messages
     return {
-        "messages": messages,
+        "messages": seeded_messages,
         "findings": [],
         "plan": None,
         "round": 0,
         "deadline": deadline,
         "budget_usage": {"llm_calls": 0, "tool_calls": 0, "total_tokens": 0},
-        "stopped_on_budget": False,
+        "stopped_on_limit": False,
         "report": None,
+        "carry_forward": carry_forward,
         "correlation_id": correlation_id,
         "golem_md": golem_md,
         "status_updates": [],

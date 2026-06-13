@@ -5,7 +5,7 @@ isolation. It reuses the M1 ReAct loop (the ``execute_tools`` node and the
 ``should_continue`` router) but swaps the model node for one that routes through
 the :class:`~golem.llm.admission.AdmissionRouter` as a ``worker`` role, filters
 tools to the ``research`` tag, and is compiled with no checkpointer so it nests
-cleanly under the (Stage 4) research graph.
+cleanly under the research graph.
 
 The graph is built once via :func:`build_research_worker` and reused across
 rounds; the per-run wall-clock deadline and the worker's display label ride the
