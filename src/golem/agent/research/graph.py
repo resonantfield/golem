@@ -1,8 +1,8 @@
 """The supervisor research graph for the research topology (golem-research).
 
-Stage 4 wires the supervisor end to end: decompose the query, dispatch a round
-of isolated workers, assess the findings over bounded rounds, then synthesize an
-(uncited) report. The structure is::
+The supervisor runs end to end: decompose the query, dispatch a round of
+isolated workers, assess the findings over bounded rounds, then synthesize a
+cited report. The structure is::
 
     START -> decompose
     decompose --answer--> finalize_direct -> END
@@ -17,9 +17,13 @@ closure that injects the LangGraph ``writer`` and the closed-over dependencies.
 Every supervisor LLM call routes through the :class:`AdmissionRouter` as the
 ``supervisor`` role and increments the run's ``budget_usage``.
 
-Stage 4 deliberately stops short of Stage 5: synthesis is uncited (no numbered
-source list, no inline citations, no used/referenced split, no integrity guard,
-no continuation caveat). The findings already carry their sources, untouched.
+Synthesis is cited and the run is continuable: synthesis builds a numbered
+citable set from the findings' sources, instructs inline ``[n]`` citation, guards
+citation integrity with one repair retry, splits used from referenced sources,
+and surfaces gaps. A hard-limit stop (the round cap, the deadline, or the
+supervisor budget) sets ``stopped_on_limit`` and ends the report with a
+deterministic continuation offer; :func:`parse_continuation` detects that offer
+on a follow-up request so the run carries the prior report forward.
 """
 
 import asyncio
@@ -34,6 +38,13 @@ from langgraph.types import StreamWriter
 from pydantic import TypeAdapter, ValidationError
 from uuid_utils import uuid7
 
+from golem.agent.research.citations import (
+    build_numbered_sources,
+    find_invalid_citations,
+    render_sources_section,
+    split_used_referenced,
+    strip_invalid_citations,
+)
 from golem.agent.research.models import (
     AssessDecision,
     ContinueResearch,
@@ -45,7 +56,12 @@ from golem.agent.research.models import (
     ResearchPlan,
     SubtaskSpec,
 )
-from golem.agent.research.prompts import assess_messages, decompose_messages, synthesize_messages
+from golem.agent.research.prompts import (
+    assess_messages,
+    decompose_messages,
+    synthesize_messages,
+    synthesize_repair_messages,
+)
 from golem.agent.research.state import ResearchState
 
 # These two parsers are shared with the worker boundary; reuse them so the
@@ -70,10 +86,26 @@ _RESEARCH_DECISION: TypeAdapter[DirectAnswer | ResearchPlan] = TypeAdapter(Resea
 _ASSESS_DECISION: TypeAdapter[ContinueResearch | FinishResearch] = TypeAdapter(AssessDecision)
 
 # Synthesis is the wrap-up, not part of the bounded research iteration, so its
-# single final call gets a fresh slot-wait window. A deadline stop routes to
-# synthesize with the run deadline already passed; reusing it would make the
-# admission slot wait raise DeadlineExceededError and lose the report.
-_SYNTHESIS_DEADLINE_GRACE: float = 60.0
+# single final call gets a fresh slot-wait window. A deadline or budget stop
+# routes to synthesize with the run deadline already passed; reusing it would
+# make the admission slot wait raise DeadlineExceededError and lose the report.
+# This names that knob; behavior is unchanged from the prior literal.
+SYNTHESIS_SLOT_WAIT_SECONDS: float = 60.0
+
+# The recognizable marker that ends a continuation offer. It is appended in
+# plain text (not by the model) to every limit-stopped report, and detected on
+# the prior assistant turn to seed a continuation (see _seed_research_state). It
+# is non-numeric, so it never collides with an inline [n] citation marker.
+CONTINUATION_MARKER = "[golem:continue]"
+
+# The deterministic continuation offer appended to a limit-stopped report. It is
+# constant (not model-generated) so it is always present on a limit stop.
+CONTINUATION_OFFER = (
+    f"{CONTINUATION_MARKER} This research run stopped at a limit (the round cap, "
+    "the time budget, or the call budget), so the findings above may be "
+    "incomplete. To pick up where this left off and close the remaining gaps, "
+    'reply with what you would like investigated next (or simply "continue").'
+)
 
 # Fed back to the supervisor on a parse failure so it can repair its decision.
 _SUPERVISOR_REPAIR_INSTRUCTION = (
@@ -103,6 +135,36 @@ def _supervisor_emitter(writer: StreamWriter, correlation_id: str) -> StatusEmit
         agent_role="supervisor",
         correlation_id=correlation_id,
     )
+
+
+def parse_continuation(messages: list[BaseMessage]) -> str | None:
+    """Return the prior report to carry forward, if this is a continuation.
+
+    A continuation is detected from the request's message history: the most
+    recent assistant turn carrying :data:`CONTINUATION_MARKER` is a limit-stopped
+    report the user chose to continue. Thread identity is per-request (the
+    ``thread_id`` is the correlation id), so no checkpoint persists across turns;
+    the resent history is the only signal. The carried-forward text is the report
+    with its trailing continuation offer stripped, so the boilerplate does not
+    accumulate across continuations.
+
+    Args:
+        messages: The converted request messages (full conversation history).
+
+    Returns:
+        The prior report to carry forward, or ``None`` when the latest assistant
+        turn is absent or carries no marker (a fresh research run).
+    """
+    for message in reversed(messages):
+        if isinstance(message, AIMessage):
+            text = _message_text(message)
+            if CONTINUATION_MARKER not in text:
+                return None
+            body = text[: text.rfind(CONTINUATION_MARKER)].rstrip()
+            if body.endswith("---"):
+                body = body[: -len("---")].rstrip()
+            return body
+    return None
 
 
 def _latest_query(messages: list[BaseMessage]) -> str:
@@ -240,7 +302,12 @@ async def decompose(
     """
     await emitter.emit("thinking", "Deciding whether to answer directly or plan research.")
     query = _latest_query(state["messages"])
-    messages = decompose_messages(query, state["golem_md"], max_workers=limits.max_workers)
+    messages = decompose_messages(
+        query,
+        state["golem_md"],
+        max_workers=limits.max_workers,
+        carry_forward=state["carry_forward"],
+    )
     decision, calls, tokens = await _decide(
         _RESEARCH_DECISION.validate_json, messages, admission=admission, deadline=state["deadline"]
     )
@@ -349,10 +416,11 @@ async def assess(
 
     The hard guards run first and give the model no vote past the bounds: the
     round cap, the wall-clock deadline, and the supervisor budget each route
-    straight to synthesize. The deadline and budget stops set ``stopped_on_budget``
-    (the round cap does not: it is a planned completion of the allowed rounds).
-    Otherwise the supervisor weighs the findings and either continues with a new
-    capped plan or finishes. An unparseable assess decision finishes (bias to done).
+    straight to synthesize. All three are hard-limit stops, so each sets
+    ``stopped_on_limit``, which drives the continuation offer at synthesis. Only a
+    model-chosen finish (FinishResearch) leaves the flag False. Otherwise the
+    supervisor weighs the findings and either continues with a new capped plan or
+    finishes. An unparseable assess decision finishes (bias to done).
 
     Args:
         state: The current research state.
@@ -361,18 +429,18 @@ async def assess(
         emitter: The supervisor status emitter.
 
     Returns:
-        A partial state update setting ``plan`` (and ``stopped_on_budget`` /
+        A partial state update setting ``plan`` (and ``stopped_on_limit`` /
         ``budget_usage`` as applicable).
     """
     if state["round"] >= limits.max_rounds:
         await emitter.emit("synthesizing", f"Round cap ({limits.max_rounds}) reached.")
-        return {"plan": None}
+        return {"plan": None, "stopped_on_limit": True}
     if asyncio.get_running_loop().time() >= state["deadline"]:
         await emitter.emit("synthesizing", "Wall-clock deadline reached; synthesizing.")
-        return {"plan": None, "stopped_on_budget": True}
+        return {"plan": None, "stopped_on_limit": True}
     if _supervisor_budget_spent(state["budget_usage"], limits.supervisor):
         await emitter.emit("synthesizing", "Supervisor budget spent; synthesizing.")
-        return {"plan": None, "stopped_on_budget": True}
+        return {"plan": None, "stopped_on_limit": True}
 
     await emitter.emit("thinking", "Assessing the findings gathered so far.")
     query = _latest_query(state["messages"])
@@ -400,12 +468,18 @@ async def synthesize(
     admission: AdmissionRouter,
     emitter: StatusEmitter,
 ) -> dict[str, Any]:  # noqa: ANN401 -- LangGraph partial-state update
-    """Write the (uncited) report from the findings and return it as the answer.
+    """Write the cited report from the findings and return it as the answer.
 
-    Stage 4: the report answers the query from the findings and notes gaps from
-    partial or errored findings, but carries no citations or source list. The
-    final call gets a fresh slot-wait window (the run deadline may have passed),
-    and it always runs (the supervisor budget guard lives in assess, not here).
+    Builds the numbered, deduped citable set from all findings' sources and
+    instructs inline ``[n]`` citation only from it. After the call, the integrity
+    guard checks every ``[n]`` resolves to the set; an unresolved citation gets
+    one repair retry of synthesis, and any marker still dangling after the repair
+    is stripped so the report never ships a citation that points nowhere. The
+    used/referenced split is then computed deterministically from the report
+    text, the sources section is appended, and on a hard-limit stop the
+    deterministic continuation offer is appended last. The final call gets a
+    fresh slot-wait window (the run deadline may have passed), and it always runs
+    (the supervisor budget guard lives in assess, not here).
 
     Args:
         state: The current research state.
@@ -418,11 +492,44 @@ async def synthesize(
     """
     await emitter.emit("synthesizing", "Writing the research report.")
     query = _latest_query(state["messages"])
-    messages = synthesize_messages(query, state["findings"], state["golem_md"])
-    deadline = asyncio.get_running_loop().time() + _SYNTHESIS_DEADLINE_GRACE
+    findings = state["findings"]
+    numbered = build_numbered_sources(findings)
+    valid = {ns.number for ns in numbered}
+
+    messages = synthesize_messages(query, findings, numbered, state["golem_md"])
+    deadline = asyncio.get_running_loop().time() + SYNTHESIS_SLOT_WAIT_SECONDS
     ai_message, token_usage = await admission.chat("supervisor", messages, deadline=deadline)
     report = _message_text(ai_message)
-    usage = _add_supervisor_usage(state["budget_usage"], 1, token_usage.total_tokens)
+    calls = 1
+    tokens = token_usage.total_tokens
+
+    # Integrity guard: one repair retry on an unresolved citation, then strip any
+    # marker that still dangles so the report never ships a dead citation.
+    invalid = find_invalid_citations(report, valid)
+    if invalid:
+        logger.warning(
+            "synthesis emitted unresolved citations; one repair retry",
+            extra={"invalid": sorted(invalid)},
+        )
+        repair_messages = synthesize_repair_messages(messages, report, invalid, valid)
+        repair_message, repair_usage = await admission.chat(
+            "supervisor", repair_messages, deadline=deadline, temperature=0.0
+        )
+        report = _message_text(repair_message)
+        calls += 1
+        tokens += repair_usage.total_tokens
+        if find_invalid_citations(report, valid):
+            logger.warning("citations still unresolved after repair; stripping dangling markers")
+            report = strip_invalid_citations(report, valid)
+
+    used, referenced = split_used_referenced(report, numbered)
+    sources_section = render_sources_section(used, referenced)
+    if sources_section:
+        report = f"{report}\n\n{sources_section}"
+    if state["stopped_on_limit"]:
+        report = f"{report}\n\n{CONTINUATION_OFFER}"
+
+    usage = _add_supervisor_usage(state["budget_usage"], calls, tokens)
     return {"report": report, "messages": [AIMessage(content=report)], "budget_usage": usage}
 
 

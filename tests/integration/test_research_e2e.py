@@ -3,8 +3,10 @@
 Drives the compiled research graph (real supervisor nodes and a real worker
 subgraph) over a scripted ``FakeAdmission``. The worker runs with an empty tool
 registry, so each worker makes exactly one LLM call (its WorkerResult) and the
-scripted sequence stays deterministic. Stage 4's report is uncited: the test
-asserts a report comes out, not citation structure.
+scripted sequence stays deterministic. Workers gather no sources here, so the
+report carries no citations; these tests assert the run shape and the
+continuation round trip, not citation formatting (that is covered in
+``test_research_graph.py`` and ``test_citations.py``).
 """
 
 import asyncio
@@ -12,8 +14,13 @@ from typing import Any
 
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage
 
-from golem.agent.research.graph import build_research_graph, research_recursion_limit
+from golem.agent.research.graph import (
+    CONTINUATION_MARKER,
+    build_research_graph,
+    research_recursion_limit,
+)
 from golem.agent.research.state import ResearchState
+from golem.api.app import _seed_research_state
 from golem.config import ResearchLimits, ResearchRoleBudget, TopologyConfig
 from golem.llm.models import TokenUsage
 from golem.status import StatusEvent
@@ -70,8 +77,9 @@ def _initial_state(query: str = "What is the state of X?") -> ResearchState:
         "round": 0,
         "deadline": asyncio.get_running_loop().time() + limits.max_wall_clock_seconds,
         "budget_usage": {"llm_calls": 0, "tool_calls": 0, "total_tokens": 0},
-        "stopped_on_budget": False,
+        "stopped_on_limit": False,
         "report": None,
+        "carry_forward": None,
         "correlation_id": "e2e",
         "golem_md": "",
         "status_updates": [],
@@ -132,6 +140,91 @@ async def test_direct_answer_dispatches_no_workers() -> None:
     # Exactly one supervisor call (decompose); no worker was ever dispatched.
     assert len(admission.calls) == 1
     assert admission.calls[0][0] == "supervisor"
+
+
+async def test_continuation_round_trip_seeds_from_a_limit_stopped_report() -> None:
+    # Phase 1: a one-round-capped run produces a limit-stopped report carrying the
+    # continuation offer. Phase 2: that report, resent as history, seeds a fresh
+    # bounded run whose decompose plans from the prior report's gaps plus the new
+    # instruction. A run with no marker carries nothing forward.
+    config = _config()
+    limits = config.limits
+    assert isinstance(limits, ResearchLimits)
+    one_round = limits.model_copy(update={"max_rounds": 1})
+    capped_config = config.model_copy(update={"limits": one_round})
+
+    # Phase 1: decompose -> one subtask; worker; round cap forces synthesize (no
+    # assess call). The worker flags an uncovered angle that becomes a stated gap.
+    phase1 = FakeAdmission(
+        [
+            AIMessage(content=_plan_one("alpha")),
+            AIMessage(content='{"content": "found X", "uncovered": ["the Y angle is open"]}'),
+            AIMessage(content="Partial report on X. The Y angle remains open."),
+        ]
+    )
+    graph1 = build_research_graph(ToolRegistry(), phase1, capped_config)  # type: ignore[arg-type]
+
+    state1 = _seed_research_state([HumanMessage(content="Research X.")], one_round, "run-1", "")
+    run1_config = {
+        "configurable": {"thread_id": "run-1"},
+        "recursion_limit": research_recursion_limit(one_round),
+    }
+    result1 = await graph1.ainvoke(state1, config=run1_config)
+    report1 = result1["report"]
+
+    assert CONTINUATION_MARKER in report1  # the limit stop appended the offer
+    assert result1["stopped_on_limit"] is True
+
+    # Phase 2: the prior report is resent as the assistant turn, with a new user
+    # instruction. The seed detects the marker and carries the report forward.
+    history = [
+        HumanMessage(content="Research X."),
+        AIMessage(content=report1),
+        HumanMessage(content="Now cover the Y angle."),
+    ]
+    state2 = _seed_research_state(history, limits, "run-2", "")
+
+    assert state2["carry_forward"] is not None
+    assert "Partial report on X." in state2["carry_forward"]
+    assert CONTINUATION_MARKER not in state2["carry_forward"]  # offer stripped
+    assert state2["budget_usage"] == {"llm_calls": 0, "tool_calls": 0, "total_tokens": 0}
+
+    phase2 = FakeAdmission(
+        [
+            AIMessage(content=_plan_one("beta")),
+            AIMessage(content='{"content": "covered Y", "uncovered": []}'),
+            AIMessage(content='{"kind": "done"}'),
+            AIMessage(content="Final report covering X and Y."),
+        ]
+    )
+    graph2 = build_research_graph(ToolRegistry(), phase2, _config())  # type: ignore[arg-type]
+    result2 = await graph2.ainvoke(
+        state2,
+        config={
+            "configurable": {"thread_id": "run-2"},
+            "recursion_limit": research_recursion_limit(limits),
+        },
+    )
+
+    # decompose (the first supervisor call) saw both the carried report and the
+    # new instruction, so it plans from the gaps rather than from scratch.
+    decompose_human = phase2.calls[0][1][-1].content
+    assert "The Y angle remains open." in decompose_human
+    assert "Now cover the Y angle." in decompose_human
+    assert result2["report"] == "Final report covering X and Y."
+
+    # A fresh, unrelated request with no marker carries nothing forward.
+    fresh = _seed_research_state(
+        [
+            HumanMessage(content="Research X."),
+            AIMessage(content="A completed report with no marker."),
+            HumanMessage(content="An unrelated new question."),
+        ],
+        limits,
+        "run-3",
+        "",
+    )
+    assert fresh["carry_forward"] is None
 
 
 async def test_supervisor_and_worker_status_reach_one_stream() -> None:

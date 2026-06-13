@@ -14,9 +14,11 @@ from typing import Any
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage
 
 from golem.agent.research.graph import (
+    CONTINUATION_MARKER,
     assess,
     decompose,
     finalize_direct,
+    parse_continuation,
     research_recursion_limit,
     route_after_assess,
     route_after_decompose,
@@ -27,6 +29,7 @@ from golem.agent.research.models import (
     Finding,
     FindingStatus,
     ResearchPlan,
+    Source,
     SubtaskSpec,
 )
 from golem.agent.research.state import ResearchState
@@ -101,8 +104,9 @@ def _state(**overrides: object) -> ResearchState:
         "round": 0,
         "deadline": asyncio.get_running_loop().time() + 100.0,
         "budget_usage": {"llm_calls": 0, "tool_calls": 0, "total_tokens": 0},
-        "stopped_on_budget": False,
+        "stopped_on_limit": False,
         "report": None,
+        "carry_forward": None,
         "correlation_id": "c",
         "golem_md": "",
         "status_updates": [],
@@ -138,6 +142,23 @@ def _worker_final(content: str = '{"content": "done", "uncovered": []}') -> Agen
         "budget_usage": {"llm_calls": 1, "tool_calls": 0, "total_tokens": 1},
         "sources": [],
     }
+
+
+def _finding_with_sources(
+    *urls: str,
+    content: str = "c",
+    status: FindingStatus = FindingStatus.OK,
+    subtask: str = "o",
+    uncovered: list[str] | None = None,
+) -> Finding:
+    return Finding(
+        subtask_id="s",
+        subtask=subtask,
+        content=content,
+        sources=[Source(url=url) for url in urls],  # type: ignore[arg-type]
+        status=status,
+        uncovered=uncovered or [],
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -185,6 +206,58 @@ async def test_decompose_unparseable_after_repair_degrades_to_direct() -> None:
     assert isinstance(result["report"], str) and result["report"]
     assert route_after_decompose(result) == "answer"
     assert result["budget_usage"]["llm_calls"] == 2  # the repair call is counted
+
+
+async def test_decompose_continuation_frames_prior_report() -> None:
+    admission = FakeAdmission([AIMessage(content=_plan_json("a"))])
+    state = _state(
+        messages=[HumanMessage(content="dig into the gaps")],
+        carry_forward="PRIOR REPORT: we found X but not Y.",
+    )
+    result = await decompose(state, admission=admission, limits=_limits(), emitter=_emitter())
+
+    assert route_after_decompose(result) == "plan"  # a continuation still plans
+    system, human = admission.calls[0][1]
+    assert "continues an earlier research run" in system.content  # the continuation note
+    assert "PRIOR REPORT: we found X but not Y." in human.content  # the carried report
+    assert "dig into the gaps" in human.content  # the new instruction
+
+
+# ---------------------------------------------------------------------------
+# parse_continuation
+# ---------------------------------------------------------------------------
+
+
+def test_parse_continuation_extracts_prior_report_stripped_of_offer() -> None:
+    report = (
+        "The findings so far.\n\n## Sources\n[1] https://a.test/\n\n---\n\n"
+        f"{CONTINUATION_MARKER} continue?"
+    )
+    history: list[BaseMessage] = [
+        HumanMessage(content="original query"),
+        AIMessage(content=report),
+        HumanMessage(content="continue please"),
+    ]
+    carry = parse_continuation(history)
+
+    assert carry is not None
+    assert CONTINUATION_MARKER not in carry  # the offer is stripped
+    assert not carry.endswith("---")  # the trailing separator is stripped too
+    assert "The findings so far." in carry
+    assert "[1] https://a.test/" in carry  # the sources are kept as context
+
+
+def test_parse_continuation_none_without_marker() -> None:
+    history: list[BaseMessage] = [
+        HumanMessage(content="q1"),
+        AIMessage(content="a completed report with no marker"),
+        HumanMessage(content="an unrelated new question"),
+    ]
+    assert parse_continuation(history) is None
+
+
+def test_parse_continuation_none_on_fresh_request() -> None:
+    assert parse_continuation([HumanMessage(content="a brand new query")]) is None
 
 
 # ---------------------------------------------------------------------------
@@ -259,7 +332,7 @@ async def test_assess_done_synthesizes() -> None:
 
     assert result["plan"] is None
     assert route_after_assess(result) == "done"
-    assert result.get("stopped_on_budget") is not True  # a model-chosen finish
+    assert result.get("stopped_on_limit") is not True  # a model-chosen finish
 
 
 async def test_assess_unparseable_decision_finishes() -> None:
@@ -277,7 +350,7 @@ async def test_assess_unparseable_decision_finishes() -> None:
 # ---------------------------------------------------------------------------
 
 
-async def test_assess_round_cap_forces_synthesize_without_budget_flag() -> None:
+async def test_assess_round_cap_forces_synthesize_and_sets_limit_flag() -> None:
     admission = FakeAdmission([])  # must not be consulted
     result = await assess(
         _state(round=4), admission=admission, limits=_limits(), emitter=_emitter()
@@ -285,12 +358,13 @@ async def test_assess_round_cap_forces_synthesize_without_budget_flag() -> None:
 
     assert result["plan"] is None
     assert route_after_assess(result) == "done"
-    # The round cap is a planned completion, not a budget stop.
-    assert "stopped_on_budget" not in result
+    # The round cap is a hard-limit stop and drives continuation, so the flag is
+    # set, unlike a model-chosen finish.
+    assert result["stopped_on_limit"] is True
     assert admission.calls == []
 
 
-async def test_assess_deadline_forces_synthesize_and_sets_budget_flag() -> None:
+async def test_assess_deadline_forces_synthesize_and_sets_limit_flag() -> None:
     admission = FakeAdmission([])
     past = asyncio.get_running_loop().time() - 1.0
     result = await assess(
@@ -298,11 +372,11 @@ async def test_assess_deadline_forces_synthesize_and_sets_budget_flag() -> None:
     )
 
     assert result["plan"] is None
-    assert result["stopped_on_budget"] is True
+    assert result["stopped_on_limit"] is True
     assert admission.calls == []
 
 
-async def test_assess_supervisor_budget_forces_synthesize_and_sets_budget_flag() -> None:
+async def test_assess_supervisor_budget_forces_synthesize_and_sets_limit_flag() -> None:
     admission = FakeAdmission([])
     spent = {"llm_calls": 20, "tool_calls": 0, "total_tokens": 0}  # at supervisor max_llm_calls
     result = await assess(
@@ -313,7 +387,7 @@ async def test_assess_supervisor_budget_forces_synthesize_and_sets_budget_flag()
     )
 
     assert result["plan"] is None
-    assert result["stopped_on_budget"] is True
+    assert result["stopped_on_limit"] is True
     assert admission.calls == []
 
 
@@ -322,14 +396,101 @@ async def test_assess_supervisor_budget_forces_synthesize_and_sets_budget_flag()
 # ---------------------------------------------------------------------------
 
 
-async def test_synthesize_returns_report_as_final_message() -> None:
-    admission = FakeAdmission([AIMessage(content="The uncited report.")])
+async def test_synthesize_returns_report_with_no_sources_unchanged() -> None:
+    # A finding with no sources yields an empty numbered set: no citations, no
+    # sources section, and (with no limit stop) no continuation offer.
+    admission = FakeAdmission([AIMessage(content="The report.")])
     finding = Finding(subtask_id="s", subtask="o", content="x", status=FindingStatus.OK)
     result = await synthesize(_state(findings=[finding]), admission=admission, emitter=_emitter())
 
-    assert result["report"] == "The uncited report."
-    assert result["messages"][-1].content == "The uncited report."
+    assert result["report"] == "The report."
+    assert result["messages"][-1].content == "The report."
     assert admission.calls[0][0] == "supervisor"
+
+
+async def test_synthesize_appends_sources_section_with_used_referenced_split() -> None:
+    # Two sources: the report cites only the first, so it is "used" and the
+    # second is "referenced" (gathered but not cited).
+    admission = FakeAdmission([AIMessage(content="Finding rests on [1].")])
+    finding = _finding_with_sources("https://a.test/", "https://b.test/")
+    result = await synthesize(_state(findings=[finding]), admission=admission, emitter=_emitter())
+
+    report = result["report"]
+    assert "## Sources" in report
+    assert "Sources cited:" in report
+    assert "[1] https://a.test/" in report
+    assert "Additional sources consulted:" in report
+    assert "[2] https://b.test/" in report
+
+
+async def test_synthesize_integrity_guard_repairs_once_on_out_of_range_citation() -> None:
+    # First draft cites [2] but only [1] exists; the one repair returns a draft
+    # citing the valid number, so no marker is stripped.
+    admission = FakeAdmission(
+        [
+            AIMessage(content="Claim grounded in [2]."),  # invalid: only [1] exists
+            AIMessage(content="Claim grounded in [1]."),  # repair: resolves
+        ]
+    )
+    finding = _finding_with_sources("https://a.test/")
+    result = await synthesize(_state(findings=[finding]), admission=admission, emitter=_emitter())
+
+    assert len(admission.calls) == 2  # the single repair retry happened
+    assert "[2]" not in result["report"]  # the invalid citation is gone
+    assert "Claim grounded in [1]." in result["report"]
+
+
+async def test_synthesize_strips_dangling_citation_when_repair_still_invalid() -> None:
+    # Both the draft and the repair cite an out-of-range [5]; after the capped
+    # repair the dangling marker is stripped, leaving no citation that points
+    # nowhere. The valid source [1] still appears in the appended sources list.
+    admission = FakeAdmission(
+        [
+            AIMessage(content="A claim [5]."),  # invalid
+            AIMessage(content="A claim [5]."),  # repair still invalid
+        ]
+    )
+    finding = _finding_with_sources("https://a.test/")
+    result = await synthesize(_state(findings=[finding]), admission=admission, emitter=_emitter())
+
+    assert len(admission.calls) == 2
+    assert "[5]" not in result["report"]  # the dangling marker is stripped
+    assert "A claim." in result["report"]  # the leading space was cleaned up too
+    assert "[1] https://a.test/" in result["report"]  # the real source is still listed
+
+
+async def test_synthesize_surfaces_gaps_in_the_prompt() -> None:
+    admission = FakeAdmission([AIMessage(content="report")])
+    findings = [
+        _finding_with_sources("https://a.test/", uncovered=["the 2025 figures"]),
+        _finding_with_sources(status=FindingStatus.ERRORED, subtask="reach the paywalled study"),
+    ]
+    await synthesize(_state(findings=findings), admission=admission, emitter=_emitter())
+
+    human = admission.calls[0][1][-1].content
+    assert "the 2025 figures" in human  # the uncovered angle is surfaced
+    assert "reach the paywalled study" in human  # the errored subtask is surfaced
+
+
+async def test_synthesize_appends_continuation_offer_on_limit_stop() -> None:
+    admission = FakeAdmission([AIMessage(content="A report citing [1].")])
+    finding = _finding_with_sources("https://a.test/")
+    result = await synthesize(
+        _state(findings=[finding], stopped_on_limit=True), admission=admission, emitter=_emitter()
+    )
+
+    assert CONTINUATION_MARKER in result["report"]
+    assert result["report"].rstrip().endswith('(or simply "continue").')  # the offer is the tail
+
+
+async def test_synthesize_no_continuation_offer_on_model_finish() -> None:
+    admission = FakeAdmission([AIMessage(content="A report citing [1].")])
+    finding = _finding_with_sources("https://a.test/")
+    result = await synthesize(
+        _state(findings=[finding], stopped_on_limit=False), admission=admission, emitter=_emitter()
+    )
+
+    assert CONTINUATION_MARKER not in result["report"]
 
 
 async def test_finalize_direct_returns_the_stored_answer() -> None:
