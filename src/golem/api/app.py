@@ -1,5 +1,6 @@
 """FastAPI application factory and endpoint definitions."""
 
+import asyncio
 import logging
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
@@ -11,6 +12,8 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import HTMLResponse, StreamingResponse
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, SystemMessage
 
+from golem.agent.prompts import resolve_golem_md
+from golem.agent.research.graph import research_recursion_limit
 from golem.agent.state import BudgetUsage
 from golem.api.dependencies import get_graph, setup_dependencies, teardown_dependencies
 from golem.api.models import (
@@ -22,7 +25,7 @@ from golem.api.models import (
 )
 from golem.api.status_page import render_status_page
 from golem.api.streaming import format_done, format_status_event, format_token
-from golem.config import GolemConfig
+from golem.config import GolemConfig, ResearchLimits
 from golem.health.monitor import HealthMonitor
 from golem.status import StatusEvent, current_correlation_id, new_correlation_id
 
@@ -250,6 +253,7 @@ def create_app(config: GolemConfig | None = None) -> FastAPI:
 
         # Resolve model name: try display_name first, then internal key.
         topology_key = _resolve_topology(cfg, body.model)
+        topology = cfg.topologies[topology_key]
         graph = get_graph(request.app, topology_key)
 
         # Reuse the ID the middleware bound for logging so logs, agent state,
@@ -259,26 +263,44 @@ def create_app(config: GolemConfig | None = None) -> FastAPI:
         if not messages:
             raise HTTPException(status_code=400, detail="No messages provided.")
 
-        initial_budget: BudgetUsage = {"llm_calls": 0, "tool_calls": 0, "total_tokens": 0}
-        initial_state = {
-            "messages": messages,
-            "status_updates": [],
-            "correlation_id": correlation_id,
-            "budget_usage": initial_budget,
-        }
+        # The research topology runs over ResearchState with a per-run golem.md
+        # snapshot, a wall-clock deadline, and a recursion limit sized to its
+        # round cap; every other (react) topology runs over the flat AgentState.
+        # Both read the final answer the same way: result["messages"][-1].
+        recursion_limit: int | None = None
+        if topology.builder == "research" and isinstance(topology.limits, ResearchLimits):
+            golem_md = resolve_golem_md(cfg.project_context_file)
+            initial_state = _seed_research_state(
+                messages, topology.limits, correlation_id, golem_md
+            )
+            recursion_limit = research_recursion_limit(topology.limits)
+        else:
+            initial_budget: BudgetUsage = {"llm_calls": 0, "tool_calls": 0, "total_tokens": 0}
+            initial_state = {
+                "messages": messages,
+                "status_updates": [],
+                "correlation_id": correlation_id,
+                "budget_usage": initial_budget,
+            }
         thread_id = correlation_id
 
         if body.stream:
             return StreamingResponse(
-                _stream_graph(graph, initial_state, thread_id, correlation_id),
+                _stream_graph(
+                    graph,
+                    initial_state,
+                    thread_id,
+                    correlation_id,
+                    recursion_limit=recursion_limit,
+                ),
                 media_type="text/event-stream",
             )
 
         # Blocking mode
-        result = await graph.ainvoke(
-            initial_state,
-            config={"configurable": {"thread_id": thread_id}},
-        )
+        config: dict[str, Any] = {"configurable": {"thread_id": thread_id}}
+        if recursion_limit is not None:
+            config["recursion_limit"] = recursion_limit
+        result = await graph.ainvoke(initial_state, config=config)
         final_message = result["messages"][-1]
         content = final_message.content if hasattr(final_message, "content") else ""
 
@@ -289,6 +311,44 @@ def create_app(config: GolemConfig | None = None) -> FastAPI:
         )
 
     return app
+
+
+def _seed_research_state(
+    messages: list[BaseMessage],
+    limits: ResearchLimits,
+    correlation_id: str,
+    golem_md: str,
+) -> dict[str, Any]:
+    """Seed the initial ``ResearchState`` for a research run.
+
+    Sets the wall-clock deadline on the running loop's clock (the same base the
+    admission layer waits against), zeroes the supervisor budget and round, and
+    carries the per-run golem.md snapshot so every node and worker reads one
+    consistent project context.
+
+    Args:
+        messages: The converted request messages (the query).
+        limits: The research topology's nested limits.
+        correlation_id: The request's correlation id.
+        golem_md: The resolved golem.md snapshot for this run.
+
+    Returns:
+        A fully populated ``ResearchState`` as a plain dict.
+    """
+    deadline = asyncio.get_running_loop().time() + limits.max_wall_clock_seconds
+    return {
+        "messages": messages,
+        "findings": [],
+        "plan": None,
+        "round": 0,
+        "deadline": deadline,
+        "budget_usage": {"llm_calls": 0, "tool_calls": 0, "total_tokens": 0},
+        "stopped_on_budget": False,
+        "report": None,
+        "correlation_id": correlation_id,
+        "golem_md": golem_md,
+        "status_updates": [],
+    }
 
 
 def _resolve_topology(config: GolemConfig, model_name: str) -> str:
@@ -319,6 +379,8 @@ async def _stream_graph(
     initial_state: dict[str, Any],  # noqa: ANN401
     thread_id: str,
     correlation_id: str,
+    *,
+    recursion_limit: int | None = None,
 ) -> AsyncIterator[str]:
     """Drive the graph and yield SSE chunks in real time.
 
@@ -333,11 +395,15 @@ async def _stream_graph(
         initial_state: Initial agent state dict.
         thread_id: LangGraph thread identifier.
         correlation_id: Request-scoped ID for log correlation.
+        recursion_limit: LangGraph supersteps budget for this run; ``None`` keeps
+            the default (the research topology sets one sized to its round cap).
 
     Yields:
         SSE-formatted strings.
     """
-    config = {"configurable": {"thread_id": thread_id}}
+    config: dict[str, Any] = {"configurable": {"thread_id": thread_id}}
+    if recursion_limit is not None:
+        config["recursion_limit"] = recursion_limit
     logger.debug(
         "Starting stream",
         extra={"correlation_id": correlation_id, "thread_id": thread_id},

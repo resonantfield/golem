@@ -13,14 +13,36 @@ from typing import Any
 from fastapi import FastAPI, HTTPException
 
 from golem.agent.graph import build_react_graph
-from golem.config import GolemConfig, load_config
+from golem.agent.research.graph import build_research_graph
+from golem.config import GolemConfig, ResearchLimits, load_config
+from golem.exceptions import ConfigurationError
 from golem.health.monitor import HealthMonitor
+from golem.llm.admission import AdmissionRouter
 from golem.llm.client import LLMClient
 from golem.llm.router import ModelRouter
 from golem.tools.external import ExternalTool
 from golem.tools.registry import ToolRegistry
 
 logger = logging.getLogger(__name__)
+
+
+def _resolve_role_backends(
+    role_backends: dict[str, str | list[str]],
+) -> dict[str, list[str]]:
+    """Normalize every role's backend reference to a list for the admission layer.
+
+    The config keeps ``supervisor`` as a single name and ``worker`` as a list;
+    the :class:`AdmissionRouter` wants every role as a (priority-ordered) list.
+
+    Args:
+        role_backends: A topology's role-to-backend mapping.
+
+    Returns:
+        The mapping with every value as a list of backend names.
+    """
+    return {
+        role: ([ref] if isinstance(ref, str) else list(ref)) for role, ref in role_backends.items()
+    }
 
 
 async def setup_dependencies(
@@ -56,21 +78,12 @@ async def setup_dependencies(
         extra={"count": len(registry.list_tools()), "tools": config.tools_manifest},
     )
 
-    graphs: dict[str, Any] = {}  # noqa: ANN401
-    for name, topology in config.topologies.items():
-        if topology.builder != "react":
-            logger.info(
-                "Skipping non-react topology",
-                extra={"topology": name, "builder": topology.builder},
-            )
-            continue
-        graphs[name] = build_react_graph(registry, router, topology, config)
-        logger.info("Built graph", extra={"topology": name})
-
-    # One health monitor covers backends and external tools. The initial probe
-    # is awaited (superseding the M1 one-shot backend check) so health is
-    # populated before serving; the periodic task keeps it fresh. The monitor
-    # never raises, so a down dependency does not block startup.
+    # One health monitor covers backends and external tools. It is built before
+    # the graphs so the research builder's admission layer can consult it for
+    # live placement. The initial probe is awaited (superseding the M1 one-shot
+    # backend check) so health is populated before serving; the periodic task
+    # keeps it fresh. The monitor never raises, so a down dependency does not
+    # block startup.
     external_tools = [t for t in registry.list_tools() if isinstance(t, ExternalTool)]
     monitor = HealthMonitor(
         router.backends(),
@@ -78,6 +91,36 @@ async def setup_dependencies(
         interval=config.health_interval,
         timeout=config.health_timeout,
     )
+
+    # Dispatch on the topology builder: react builds the M1 graph; research
+    # builds the supervisor graph over an AdmissionRouter sized from this
+    # topology's role backends and retry budget. Other builders are skipped and
+    # 400 at request time via get_graph.
+    graphs: dict[str, Any] = {}  # noqa: ANN401
+    for name, topology in config.topologies.items():
+        if topology.builder == "react":
+            graphs[name] = build_react_graph(registry, router, topology, config)
+            logger.info("Built graph", extra={"topology": name, "builder": "react"})
+        elif topology.builder == "research":
+            if not isinstance(topology.limits, ResearchLimits):
+                raise ConfigurationError(
+                    f"Topology '{name}' uses the 'research' builder but its limits are "
+                    f"not the nested research shape (ResearchLimits)."
+                )
+            admission = AdmissionRouter(
+                router,
+                monitor,
+                _resolve_role_backends(topology.role_backends),
+                max_call_retries=topology.limits.max_call_retries,
+            )
+            graphs[name] = build_research_graph(registry, admission, topology)
+            logger.info("Built graph", extra={"topology": name, "builder": "research"})
+        else:
+            logger.info(
+                "Skipping topology with unsupported builder",
+                extra={"topology": name, "builder": topology.builder},
+            )
+
     await monitor.check_all()
     health_task = asyncio.create_task(monitor.run_periodic())
 
@@ -127,6 +170,6 @@ def get_graph(app: FastAPI, model_name: str) -> Any:  # noqa: ANN401
     if model_name not in graphs:
         raise HTTPException(
             status_code=400,
-            detail=f"Topology '{model_name}' has no runnable graph in M1.",
+            detail=f"Topology '{model_name}' has no runnable graph (unsupported builder).",
         )
     return graphs[model_name]

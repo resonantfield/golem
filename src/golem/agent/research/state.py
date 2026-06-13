@@ -34,6 +34,9 @@ class ResearchState(TypedDict):
         report: The synthesized report, also the continuation carry-forward;
             ``None`` until synthesize runs.
         correlation_id: Request-scoped identifier for log correlation.
+        golem_md: The per-run golem.md snapshot, resolved once at run setup and
+            read by every supervisor node and worker so the whole run sees one
+            consistent project context. Empty string when no file is present.
         status_updates: Status events emitted during the run. Uses
             ``operator.add`` so each node's updates are concatenated.
     """
@@ -47,4 +50,5 @@ class ResearchState(TypedDict):
     stopped_on_budget: bool
     report: str | None
     correlation_id: str
+    golem_md: str
     status_updates: Annotated[list[StatusEvent], operator.add]

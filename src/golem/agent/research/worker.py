@@ -138,7 +138,8 @@ def _worker_emitter(
 
     Args:
         writer: The LangGraph stream writer injected into the node.
-        config: The invocation config carrying ``worker_label``.
+        config: The invocation config carrying ``worker_label`` and, when the
+            worker runs nested under the research graph, ``status_writer``.
         correlation_id: The run's correlation id.
 
     Returns:
@@ -146,8 +147,15 @@ def _worker_emitter(
     """
     configurable: dict[str, Any] = config.get("configurable") or {}
     label = configurable.get("worker_label", "worker")
+    # Prefer a writer threaded explicitly through config (the research graph's
+    # own writer). LangGraph does not propagate the custom StreamWriter across an
+    # imperative subgraph ainvoke boundary, so the injected ``writer`` is inert
+    # when the worker is nested; the config writer is how worker status reaches
+    # the run's stream. Fall back to the injected writer for a directly streamed
+    # worker (tests, standalone).
+    effective_writer: StreamWriter = configurable.get("status_writer") or writer
     return StreamingStatusEmitter(
-        writer=writer,
+        writer=effective_writer,
         agent_name=f"Researcher:{label}",
         agent_role="worker",
         correlation_id=correlation_id,
@@ -456,6 +464,7 @@ async def run_worker(
     deadline: float,
     correlation_id: str,
     project_context: str | None = None,
+    status_writer: StreamWriter | None = None,
 ) -> Finding:
     """Drive one worker end to end and assemble its Finding.
 
@@ -476,6 +485,9 @@ async def run_worker(
         deadline: The run's wall-clock deadline (loop-clock base).
         correlation_id: The run's correlation id, threaded into worker state.
         project_context: The resolved golem.md content for this run, if any.
+        status_writer: The research graph's status writer, threaded into the
+            worker config so worker status reaches the run's stream when nested.
+            ``None`` when the worker runs standalone (the injected writer is used).
 
     Returns:
         The assembled :class:`Finding`.
@@ -497,6 +509,7 @@ async def run_worker(
             "deadline": deadline,
             "worker_label": subtask.label,
             "subtask_id": subtask_id,
+            "status_writer": status_writer,
         }
     }
 
