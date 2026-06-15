@@ -53,8 +53,8 @@ async def setup_dependencies(
     """Create and store all shared resources on ``app.state``.
 
     Creates ``LLMClient`` instances, a ``ModelRouter``, a ``ToolRegistry``
-    from the tools manifest, and compiled graphs for every topology whose
-    builder is ``"react"``.
+    from the tools manifest, a ``HealthMonitor``, and compiled graphs for every
+    topology with a supported builder (``"react"`` or ``"research"``).
 
     Args:
         app: The FastAPI application instance.
@@ -96,7 +96,7 @@ async def setup_dependencies(
     # builds the supervisor graph over an AdmissionRouter sized from this
     # topology's role backends and retry budget. Other builders are skipped and
     # 400 at request time via get_graph.
-    graphs: dict[str, Any] = {}  # noqa: ANN401
+    graphs: dict[str, Any] = {}
     for name, topology in config.topologies.items():
         if topology.builder == "react":
             graphs[name] = build_react_graph(registry, router, topology, config)
@@ -151,7 +151,7 @@ async def teardown_dependencies(app: FastAPI) -> None:
         logger.info("Closed LLM client", extra={"backend": name})
 
 
-def get_graph(app: FastAPI, model_name: str) -> Any:  # noqa: ANN401
+def get_graph(app: FastAPI, model_name: str) -> Any:  # noqa: ANN401 -- compiled LangGraph type is not exported from the public API
     """Return the compiled graph for the requested topology.
 
     Args:
@@ -160,10 +160,10 @@ def get_graph(app: FastAPI, model_name: str) -> Any:  # noqa: ANN401
 
     Raises:
         HTTPException: 404 if the topology is not known; 400 if it exists
-            in config but has no compiled graph (non-react builder).
+            in config but has no compiled graph (unsupported builder).
     """
     config: GolemConfig = app.state.golem_config
-    graphs: dict[str, Any] = app.state.graphs  # noqa: ANN401
+    graphs: dict[str, Any] = app.state.graphs
 
     if model_name not in config.topologies:
         raise HTTPException(status_code=404, detail=f"Model '{model_name}' not found.")

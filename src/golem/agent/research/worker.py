@@ -66,11 +66,11 @@ WORKER_SYSTEM_PROMPT = (
     "fully before reporting. Do not pad the answer with unverified claims.\n\n"
     "When you are done, send ONE final message with NO tool call: a single JSON "
     "object matching this schema and nothing else.\n\n"
-    '{"content": "<your summarized findings for the subtask>", '
-    '"uncovered": ["<a genuine gap you could not close>", "..."]}\n\n'
+    '{"content": "<your summarized findings for the subtask>", "uncovered": []}\n\n'
     "- content: your answer to the subtask, grounded in the pages you read.\n"
-    "- uncovered: list only genuine gaps you tried and could not close. If you "
-    "covered the subtask, use an empty list. Do not invent gaps.\n\n"
+    "- uncovered: gaps you genuinely tried and could not close. Default to an "
+    "empty list; only add an entry for a real gap you attempted and failed to "
+    'reach, for example ["could not find 2025 figures"]. Do not invent gaps.\n\n'
     "Emit that JSON object as your final answer, once, with no surrounding prose "
     "and no tool call."
 )
@@ -79,7 +79,7 @@ WORKER_SYSTEM_PROMPT = (
 _REPAIR_INSTRUCTION = (
     "Your previous final answer could not be parsed as the required JSON object. "
     "Reply with ONLY a single corrected JSON object of the form "
-    '{"content": "...", "uncovered": ["..."]} and nothing else: no prose, no code '
+    '{"content": "...", "uncovered": []} and nothing else: no prose, no code '
     "fence, no tool call."
 )
 
@@ -508,7 +508,6 @@ async def run_worker(
         "configurable": {
             "deadline": deadline,
             "worker_label": subtask.label,
-            "subtask_id": subtask_id,
             "status_writer": status_writer,
         }
     }

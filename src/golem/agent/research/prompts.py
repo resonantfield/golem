@@ -53,12 +53,12 @@ _DECOMPOSE_PROMPT = (
 # stopped at a limit and its report is carried forward as context.
 _DECOMPOSE_CONTINUATION_NOTE = (
     "\n\nThis query continues an earlier research run that stopped at a limit "
-    "before finishing. You are given the report it produced so far, including the "
-    "gaps it noted. Plan the next round to close those stated gaps and address the "
-    "user's new instruction. Build on what is already covered; do not replan from "
-    "scratch and do not repeat subtasks the prior report already answered. If the "
-    "prior report plus the new instruction together need no further research, you "
-    "may answer directly."
+    "before finishing. You are given the report it produced so far, including any "
+    "gaps it noted. Plan the next round to close those gaps and address the user's "
+    "new instruction. Build on what is already covered; do not replan from scratch "
+    "and do not repeat subtasks the prior report already answered. If the prior "
+    "report plus the new instruction together need no further research, you may "
+    "answer directly."
 )
 
 _ASSESS_PROMPT = (
@@ -169,10 +169,10 @@ def decompose_messages(
         message carrying the query, plus the prior report on a continuation.
     """
     prompt = _DECOMPOSE_PROMPT.format(max_workers=max_workers)
-    if carry_forward is not None:
+    if carry_forward:
         prompt += _DECOMPOSE_CONTINUATION_NOTE
     system = assemble_system_prompt(prompt, golem_md or None)
-    if carry_forward is not None:
+    if carry_forward:
         human = (
             f"Prior research report (continue from its stated gaps):\n\n{carry_forward}"
             f"\n\nThe user now asks:\n\n{query}"

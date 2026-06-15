@@ -153,7 +153,8 @@ def parse_continuation(messages: list[BaseMessage]) -> str | None:
 
     Returns:
         The prior report to carry forward, or ``None`` when the latest assistant
-        turn is absent or carries no marker (a fresh research run).
+        turn is absent, carries no marker (a fresh research run), or leaves no
+        report body once the offer is stripped.
     """
     for message in reversed(messages):
         if isinstance(message, AIMessage):
@@ -163,7 +164,7 @@ def parse_continuation(messages: list[BaseMessage]) -> str | None:
             body = text[: text.rfind(CONTINUATION_MARKER)].rstrip()
             if body.endswith("---"):
                 body = body[: -len("---")].rstrip()
-            return body
+            return body or None
     return None
 
 
@@ -457,7 +458,10 @@ async def assess(
         await emitter.emit("delegating", f"Continuing research with {len(subtasks)} subtask(s).")
         return {"plan": ResearchPlan(plan=decision.plan, subtasks=subtasks), "budget_usage": usage}
 
-    # FinishResearch, or an unparseable decision: bias to done.
+    # FinishResearch, or an unparseable decision (after the one repair): bias to
+    # done. An unparseable decision is treated as a clean finish, not a hard-limit
+    # stop, so it does not set stopped_on_limit: the run completed its rounds and a
+    # garbled assess reply is not a reason to offer continuation.
     await emitter.emit("synthesizing", "Findings are sufficient; synthesizing.")
     return {"plan": None, "budget_usage": usage}
 

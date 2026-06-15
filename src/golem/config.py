@@ -36,7 +36,7 @@ class BackendConfig(BaseModel):
         slots: Number of concurrent in-flight LLM calls this backend can serve.
             One for an MTP llama-server (``--parallel 1``); higher for a backend
             that batches (e.g. vLLM). The research admission layer sizes its
-            per-backend semaphore from this.
+            per-backend slot pool from this.
     """
 
     url: str
@@ -58,6 +58,8 @@ class TopologyLimits(BaseModel):
         max_total_tokens: Maximum total tokens (prompt + completion) allowed.
         max_wall_clock_seconds: Maximum wall-clock time allowed in seconds.
     """
+
+    model_config = ConfigDict(extra="forbid")
 
     max_llm_calls: int = 10
     max_tool_calls: int = 20
