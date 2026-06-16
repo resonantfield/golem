@@ -6,7 +6,7 @@ with environment variables (``GOLEM_`` prefix) taking priority.
 
 import logging
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, field_validator
@@ -175,7 +175,13 @@ class GolemConfig(BaseSettings):
         personas_dir: Directory containing persona definition files.
         tools_manifest: Dotted import paths for tool classes to register.
         project_context_file: Path to the golem.md project context file.
-        log_level: Logging level (e.g. ``"INFO"``, ``"DEBUG"``).
+        log_level: Level for Golem's own loggers (e.g. ``"INFO"``, ``"DEBUG"``).
+        log_format: Log renderer: ``"auto"`` (console at DEBUG, JSON otherwise),
+            ``"json"``, or ``"console"`` (``GOLEM_LOG_FORMAT``).
+        log_third_party_level: Level for the chatty ``httpx``/``httpcore``/
+            ``uvicorn.access`` loggers, independent of ``log_level``. ``"WARNING"``
+            keeps them quiet; ``"DEBUG"`` includes the httpcore firehose
+            (``GOLEM_LOG_THIRD_PARTY_LEVEL``).
         server: FastAPI server settings.
         health_interval: Seconds between periodic health probes
             (``GOLEM_HEALTH_INTERVAL``).
@@ -189,6 +195,8 @@ class GolemConfig(BaseSettings):
     tools_manifest: list[str] = []
     project_context_file: Path | None = Path("golem.md")
     log_level: str = "INFO"
+    log_format: Literal["auto", "json", "console"] = "auto"
+    log_third_party_level: str = "WARNING"
     server: ServerConfig = ServerConfig()
     health_interval: float = 30.0
     health_timeout: float = 5.0

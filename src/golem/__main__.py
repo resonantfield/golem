@@ -9,7 +9,11 @@ from golem.logging_config import configure_logging
 def main() -> None:
     """Load config, configure logging, and start the uvicorn server."""
     config = load_config()
-    configure_logging(config.log_level)
+    configure_logging(
+        config.log_level,
+        log_format=config.log_format,
+        third_party_level=config.log_third_party_level,
+    )
 
     uvicorn.run(
         "golem.api.app:create_app",

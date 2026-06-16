@@ -75,7 +75,17 @@ tools_manifest:
 
 project_context_file: "golem.md"
 
+# Level for Golem's own loggers. Override with GOLEM_LOG_LEVEL.
 log_level: "INFO"
+# How logs are rendered (GOLEM_LOG_FORMAT):
+#   auto    -> console (human-readable) when log_level is DEBUG, JSON otherwise
+#   json    -> always structured JSON, one object per line
+#   console -> always colourised human-readable
+log_format: "auto"
+# Level for the chatty httpx/httpcore/uvicorn.access loggers, independent of
+# log_level (GOLEM_LOG_THIRD_PARTY_LEVEL). WARNING keeps them quiet; INFO adds
+# httpx request lines; DEBUG includes the full httpcore firehose.
+log_third_party_level: "WARNING"
 server:
   host: "0.0.0.0"
   port: 8100

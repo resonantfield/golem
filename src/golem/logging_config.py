@@ -13,21 +13,42 @@ import sys
 import structlog
 
 
-def configure_logging(log_level: str = "INFO") -> None:
+def configure_logging(
+    log_level: str = "INFO",
+    *,
+    log_format: str = "auto",
+    third_party_level: str = "WARNING",
+) -> None:
     """Configure structlog and stdlib logging for the process.
 
-    In production (log_level != "DEBUG"), emits structured JSON. In
-    development (DEBUG), emits colourised human-readable output.
+    Verbosity, output format, and third-party noise are three independent knobs:
 
-    Binds a ``correlation_id`` slot via ``structlog.contextvars`` so
-    middleware can populate it once per request and all downstream log
-    calls include it automatically.
+    - ``log_level`` sets the level for Golem's own loggers.
+    - ``log_format`` picks the renderer: ``"json"`` for structured one-object-per-line
+      output, ``"console"`` for colourised human-readable output, or ``"auto"`` to
+      pick console when ``log_level`` is ``DEBUG`` and JSON otherwise.
+    - ``third_party_level`` sets the level for the chatty HTTP/server loggers
+      (``httpx``, ``httpcore``, ``uvicorn.access``) independently of ``log_level``.
+      ``"WARNING"`` keeps them quiet, ``"INFO"`` surfaces httpx request lines, and
+      ``"DEBUG"`` includes the full httpcore firehose.
+
+    Binds a ``correlation_id`` slot via ``structlog.contextvars`` so middleware can
+    populate it once per request and all downstream log calls include it.
 
     Args:
-        log_level: Logging level string, e.g. ``"INFO"`` or ``"DEBUG"``.
+        log_level: Level for Golem's own loggers, e.g. ``"INFO"`` or ``"DEBUG"``.
+        log_format: ``"auto"``, ``"json"``, or ``"console"``. Unknown values fall
+            back to ``"auto"``.
+        third_party_level: Level for ``httpx``/``httpcore``/``uvicorn.access``,
+            e.g. ``"WARNING"`` (default), ``"INFO"``, or ``"DEBUG"``.
     """
     level = getattr(logging, log_level.upper(), logging.INFO)
-    is_dev = log_level.upper() == "DEBUG"
+    if log_format == "json":
+        use_console = False
+    elif log_format == "console":
+        use_console = True
+    else:  # "auto" (and any unknown value): console only at DEBUG, JSON otherwise.
+        use_console = log_level.upper() == "DEBUG"
 
     shared_processors: list[structlog.types.Processor] = [
         structlog.contextvars.merge_contextvars,
@@ -37,7 +58,7 @@ def configure_logging(log_level: str = "INFO") -> None:
         structlog.processors.StackInfoRenderer(),
     ]
 
-    if is_dev:
+    if use_console:
         renderer: structlog.types.Processor = structlog.dev.ConsoleRenderer()
     else:
         renderer = structlog.processors.JSONRenderer()
@@ -69,7 +90,9 @@ def configure_logging(log_level: str = "INFO") -> None:
     root.addHandler(handler)
     root.setLevel(level)
 
-    # Quiet noisy third-party loggers in production
-    if not is_dev:
-        for noisy in ("httpx", "httpcore", "uvicorn.access"):
-            logging.getLogger(noisy).setLevel(logging.WARNING)
+    # Pin the chatty third-party loggers to their own level, independent of the
+    # root level, so DEBUG for Golem does not drag in the httpcore firehose unless
+    # explicitly asked for.
+    tp_level = getattr(logging, third_party_level.upper(), logging.WARNING)
+    for noisy in ("httpx", "httpcore", "uvicorn.access"):
+        logging.getLogger(noisy).setLevel(tp_level)

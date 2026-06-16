@@ -25,8 +25,9 @@ from golem.api.models import (
 )
 from golem.api.status_page import render_status_page
 from golem.api.streaming import format_done, format_status_event, format_token
-from golem.config import GolemConfig, ResearchLimits
+from golem.config import GolemConfig, ResearchLimits, load_config
 from golem.health.monitor import HealthMonitor
+from golem.logging_config import configure_logging
 from golem.status import StatusEvent, current_correlation_id, new_correlation_id
 
 logger = logging.getLogger(__name__)
@@ -127,7 +128,13 @@ def _convert_messages(raw: list[dict[str, Any]]) -> list[Any]:  # noqa: ANN401
 
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
-    """Startup: load config, build clients and graphs. Shutdown: close clients.
+    """Startup: configure logging, build clients and graphs. Shutdown: close clients.
+
+    Config is loaded here so logging is configured from ``log_level`` before any
+    component logs. This is the entry point the container uses (uvicorn
+    ``--factory``); the ``python -m golem`` entry point also configures logging
+    before serving, and ``configure_logging`` is idempotent, so configuring twice
+    is harmless.
 
     Args:
         app: The FastAPI application instance.
@@ -135,7 +142,13 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     Yields:
         Control to the running application.
     """
-    await setup_dependencies(app)
+    config = load_config()
+    configure_logging(
+        config.log_level,
+        log_format=config.log_format,
+        third_party_level=config.log_third_party_level,
+    )
+    await setup_dependencies(app, config=config)
     logger.info("Golem startup complete")
     yield
     await teardown_dependencies(app)

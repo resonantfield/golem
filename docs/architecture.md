@@ -258,7 +258,7 @@ All configuration values can be overridden via environment variables with the `G
 
 ### Structured Logging
 
-All logging uses `structlog` with JSON output. Every log entry within a request includes a correlation ID (UUID7, time-ordered) that threads through all LLM calls, tool executions, and status events for that request. Filter by correlation ID to trace a single request through the entire system.
+All logging routes through `structlog`. Three independent knobs control output, all in `golem.yaml` (each with a `GOLEM_`-prefixed env override): `log_level` sets the verbosity of Golem's own loggers; `log_format` picks the renderer (`json` for one structured object per line, `console` for colourised human-readable, or `auto` = console at DEBUG and JSON otherwise); and `log_third_party_level` sets the level for the chatty `httpx`/`httpcore`/`uvicorn.access` loggers separately, so raising Golem to DEBUG does not pull in the httpcore firehose unless asked. Logging is configured at process startup on both entry points (`python -m golem` and the container's `uvicorn --factory`). Every log entry within a request includes a correlation ID (UUID7, time-ordered) that threads through all LLM calls, tool executions, and status events for that request. Filter by correlation ID to trace a single request through the entire system.
 
 ### Health Monitor and Status Page
 

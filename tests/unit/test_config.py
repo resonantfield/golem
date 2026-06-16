@@ -110,6 +110,42 @@ class TestLoadConfig:
         config = load_config(yaml_path)
         assert config.log_level == "DEBUG"
 
+    def test_log_format_and_third_party_defaults(self, tmp_path: Path) -> None:
+        """log_format defaults to auto and third-party level to WARNING."""
+        yaml_path = write_yaml(tmp_path, MINIMAL_VALID_YAML)
+        config = load_config(yaml_path)
+        assert config.log_format == "auto"
+        assert config.log_third_party_level == "WARNING"
+
+    def test_log_format_and_third_party_override(self, tmp_path: Path) -> None:
+        """log_format and log_third_party_level from YAML are applied."""
+        data = {
+            **MINIMAL_VALID_YAML,
+            "log_format": "json",
+            "log_third_party_level": "DEBUG",
+        }
+        yaml_path = write_yaml(tmp_path, data)
+        config = load_config(yaml_path)
+        assert config.log_format == "json"
+        assert config.log_third_party_level == "DEBUG"
+
+    def test_invalid_log_format_rejected(self, tmp_path: Path) -> None:
+        """An out-of-enum log_format fails validation at load time."""
+        data = {**MINIMAL_VALID_YAML, "log_format": "text"}
+        yaml_path = write_yaml(tmp_path, data)
+        with pytest.raises(ValidationError):
+            load_config(yaml_path)
+
+    def test_env_overrides_log_format(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """GOLEM_LOG_FORMAT overrides the YAML value (env wins)."""
+        data = {**MINIMAL_VALID_YAML, "log_format": "auto"}
+        yaml_path = write_yaml(tmp_path, data)
+        monkeypatch.setenv("GOLEM_LOG_FORMAT", "console")
+        config = load_config(yaml_path)
+        assert config.log_format == "console"
+
     def test_server_defaults(self, tmp_path: Path) -> None:
         """Server defaults to 0.0.0.0:8100 when not specified."""
         yaml_path = write_yaml(tmp_path, MINIMAL_VALID_YAML)
