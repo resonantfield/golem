@@ -217,9 +217,30 @@ class AdmissionRouter:
                 self._monitor.mark_unavailable(name, reason)
                 logger.warning(
                     "backend unreachable; failing over",
-                    extra={"backend": name, "attempt": attempts, "reason": reason.value},
+                    extra={
+                        "backend": name,
+                        "attempt": attempts,
+                        "reason": reason.value,
+                        "error_type": type(exc).__name__,
+                    },
                 )
                 if attempts >= self._max_call_retries:
+                    # Final give-up: log the underlying transport error (type,
+                    # message, traceback, and HTTP status if the wrapper carries
+                    # one) before wrapping it, so the cause survives even when the
+                    # caller only sees the BackendsExhaustedError. The raise chains
+                    # ``from exc`` so the chain is preserved for any handler too.
+                    logger.error(
+                        "all candidate backends exhausted; giving up on the call",
+                        extra={
+                            "role": role,
+                            "attempts": attempts,
+                            "last_backend": name,
+                            "error_type": type(exc).__name__,
+                            "status_code": getattr(exc, "status_code", None),
+                        },
+                        exc_info=exc,
+                    )
                     raise BackendsExhaustedError(
                         f"Exhausted {attempts} call attempts for role {role!r}; "
                         "no reachable backend."

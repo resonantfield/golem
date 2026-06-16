@@ -9,8 +9,10 @@ module-level DI form) so each contract is asserted in isolation.
 
 import asyncio
 import json
+import logging
 from typing import Any
 
+import pytest
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage
 
 from golem.agent.research.graph import (
@@ -289,6 +291,28 @@ async def test_run_round_gather_backstop_maps_a_raise_to_errored_finding() -> No
     assert len(result["findings"]) == 1
     assert result["findings"][0].status is FindingStatus.ERRORED
     assert result["round"] == 1  # the round still completes
+
+
+async def test_run_round_backstop_logs_the_uncontained_cause(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # An exception that escapes run_worker (here a RuntimeError standing in for an
+    # uncontained tool error) is logged with its type and traceback, not silently
+    # converted to an errored Finding.
+    plan = ResearchPlan(plan="p", subtasks=[_subtask("a")])
+    with caplog.at_level(logging.WARNING, logger="golem.agent.research.graph"):
+        await run_round(
+            _state(plan=plan, correlation_id="corr-7"),
+            worker=_RaisingWorker(),
+            admission=FakeAdmission([]),
+            writer=lambda _e: None,
+        )
+
+    record = next(r for r in caplog.records if "past run_worker containment" in r.getMessage())
+    assert record.exc_info is not None
+    assert record.exc_info[0] is RuntimeError  # the real cause survives
+    assert record.correlation_id == "corr-7"
+    assert record.error_type == "RuntimeError"
 
 
 async def test_run_round_supervisor_events_carry_supervisor_label() -> None:

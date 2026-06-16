@@ -518,10 +518,17 @@ async def run_worker(
         # One worker failing must never crash a dispatch round: an admission or
         # transport failure becomes an errored finding. LLMClientError (a
         # reachable backend's HTTP error) is included alongside the admission
-        # exceptions so a single bad worker call cannot propagate.
+        # exceptions so a single bad worker call cannot propagate. Log the actual
+        # cause (type, message, traceback, and any chained transport error) so the
+        # resulting errored Finding is diagnosable from the server logs.
         logger.warning(
             "worker raised; returning an errored finding",
-            extra={"subtask_id": subtask_id, "error": str(exc)},
+            extra={
+                "correlation_id": correlation_id,
+                "subtask_id": subtask_id,
+                "error_type": type(exc).__name__,
+            },
+            exc_info=exc,
         )
         return _errored_finding(subtask, subtask_id, sources=[])
 

@@ -7,9 +7,11 @@ failover), giving deterministic control over contention and health.
 """
 
 import asyncio
+import logging
 from datetime import UTC, datetime
 
 import httpx
+import pytest
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage
 
 from golem.config import BackendConfig
@@ -279,6 +281,31 @@ async def test_retry_cap_exhaustion_raises_backends_exhausted() -> None:
     assert clients["A"].calls == 1
     assert clients["B"].calls == 1
     assert clients["C"].calls == 0
+
+
+async def test_exhaustion_logs_underlying_transport_cause(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # The give-up records the underlying transport error (type and traceback) and
+    # a status_code field (None for a connection error), so a BackendsExhaustedError
+    # the caller catches is still traceable to its cause.
+    admission, clients, _ = _build(
+        {"sup": 1, "A": 1},
+        {"supervisor": ["sup"], "worker": ["A"]},
+        max_call_retries=1,
+    )
+    clients["A"].error = httpx.ConnectError("connection refused")
+    with (
+        caplog.at_level(logging.ERROR, logger="golem.llm.admission"),
+        pytest.raises(BackendsExhaustedError),
+    ):
+        await admission.chat("worker", _q(), deadline=_dl())
+
+    record = next(r for r in caplog.records if "candidate backends exhausted" in r.getMessage())
+    assert record.exc_info is not None
+    assert record.exc_info[0] is httpx.ConnectError  # the real transport cause
+    assert record.error_type == "ConnectError"
+    assert record.status_code is None  # no HTTP status on a connection error
 
 
 # ---------------------------------------------------------------------------

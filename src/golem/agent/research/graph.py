@@ -384,9 +384,18 @@ async def run_round(
         if isinstance(result, Finding):
             findings.append(result)
             continue
+        # An exception that escaped run_worker's own containment (e.g. an
+        # uncontained tool error, a programming error, or a cancellation) lands
+        # here. Log its type, message, and traceback so this errored Finding is
+        # diagnosable; the round still completes.
         logger.warning(
             "worker raised past run_worker containment; recording an errored finding",
-            extra={"subtask_id": subtask_id, "error": str(result)},
+            extra={
+                "correlation_id": state["correlation_id"],
+                "subtask_id": subtask_id,
+                "error_type": type(result).__name__,
+            },
+            exc_info=result,
         )
         findings.append(
             Finding(

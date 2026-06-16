@@ -6,8 +6,10 @@ service would otherwise be required.
 """
 
 import asyncio
+import logging
 from typing import Any
 
+import pytest
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, SystemMessage
 from pydantic import BaseModel
 
@@ -350,6 +352,29 @@ async def test_backends_exhausted_yields_errored_finding_not_raise() -> None:
     assert finding.status is FindingStatus.ERRORED
     assert finding.content == ""
     assert finding.subtask_id == "s1"
+
+
+async def test_worker_containment_logs_the_cause_with_traceback(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # The errored Finding must be diagnosable: the contained exception's type and
+    # traceback are recorded (exc_info), not flattened to a bare string.
+    with caplog.at_level(logging.WARNING, logger="golem.agent.research.worker"):
+        await run_worker(
+            SUBTASK,
+            "s1",
+            worker=_RaisingWorker(),
+            admission=FakeAdmission([]),
+            deadline=_dl(),
+            correlation_id="corr-9",
+        )
+
+    record = next(r for r in caplog.records if "returning an errored finding" in r.getMessage())
+    assert record.exc_info is not None
+    assert record.exc_info[0] is BackendsExhaustedError  # the actual cause
+    assert record.correlation_id == "corr-9"
+    assert record.subtask_id == "s1"
+    assert record.error_type == "BackendsExhaustedError"
 
 
 async def test_budget_stop_with_no_content_is_errored_but_keeps_sources() -> None:
