@@ -8,6 +8,7 @@ failover), giving deterministic control over contention and health.
 
 import asyncio
 import logging
+from collections.abc import Iterable
 from datetime import UTC, datetime
 
 import httpx
@@ -19,10 +20,9 @@ from golem.exceptions import (
     BackendsExhaustedError,
     DeadlineExceededError,
     LLMClientError,
-    LLMTimeoutError,
 )
 from golem.health.models import HealthReason, HealthState, HealthStatus
-from golem.health.monitor import HealthMonitor
+from golem.health.probes import BackendHealth
 from golem.llm.admission import AdmissionRouter
 from golem.llm.models import TokenUsage
 from golem.llm.router import ModelRouter
@@ -47,9 +47,6 @@ class FakeClient:
     @property
     def health(self) -> HealthStatus:
         return self._health
-
-    def set_health(self, status: HealthState, reason: HealthReason | None = None) -> None:
-        self._health = HealthStatus(status=status, reason=reason, checked_at=datetime.now(UTC))
 
     async def health_check(self, timeout: float | None = None) -> HealthStatus:
         return self._health
@@ -81,12 +78,41 @@ class FakeClient:
             self.in_flight -= 1
 
 
+class FakeMonitor:
+    """Minimal stand-in implementing the admission layer's monitor contract.
+
+    The admission layer reads only ``is_available`` and ``mark_unavailable`` for
+    placement, plus ``probe_now`` and ``is_stalled`` for the timeout
+    classification. This fake drives them directly, decoupling the admission
+    tests from the real monitor's probe machinery.
+    """
+
+    def __init__(self, names: Iterable[str]) -> None:
+        self._names = set(names)
+        self._down: set[str] = set()
+        self._stalled: set[str] = set()
+        self.probe_results: dict[str, BackendHealth] = {}
+
+    def is_available(self, name: str) -> bool:
+        return name in self._names and name not in self._down
+
+    def mark_unavailable(self, name: str, reason: HealthReason = HealthReason.UNREACHABLE) -> None:
+        self._down.add(name)
+
+    def is_stalled(self, name: str) -> bool:
+        return name in self._stalled
+
+    async def probe_now(self, name: str) -> BackendHealth:
+        return self.probe_results[name]
+
+
 def _config(slots: int) -> BackendConfig:
     return BackendConfig(
         url="http://localhost:9999/v1",
         model_name="fake",
         capabilities=frozenset({"text"}),
         slots=slots,
+        server_type="llama-server",
     )
 
 
@@ -95,13 +121,13 @@ def _build(
     role_backends: dict[str, list[str]],
     *,
     max_call_retries: int = 2,
-) -> tuple[AdmissionRouter, dict[str, FakeClient], HealthMonitor]:
-    """Build an AdmissionRouter over fake clients with a real router and monitor."""
+) -> tuple[AdmissionRouter, dict[str, FakeClient], FakeMonitor]:
+    """Build an AdmissionRouter over fake clients with a real router and a fake monitor."""
     clients = {name: FakeClient(name) for name in slots}
     configs = {name: _config(n) for name, n in slots.items()}
     router = ModelRouter(clients=clients, configs=configs)  # type: ignore[arg-type]
-    monitor = HealthMonitor(list(clients.values()), [], interval=1.0, timeout=1.0)
-    admission = AdmissionRouter(router, monitor, role_backends, max_call_retries=max_call_retries)
+    monitor = FakeMonitor(slots)
+    admission = AdmissionRouter(router, monitor, role_backends, max_call_retries=max_call_retries)  # type: ignore[arg-type]
     return admission, clients, monitor
 
 
@@ -145,11 +171,11 @@ async def test_capacity_is_sum_of_free_slots_over_available_backends() -> None:
 
 
 async def test_unavailable_backend_is_skipped_in_capacity() -> None:
-    admission, clients, _ = _build(
+    admission, clients, monitor = _build(
         {"sup": 1, "A": 2, "B": 3},
         {"supervisor": ["sup"], "worker": ["A", "B"]},
     )
-    clients["B"].set_health(HealthState.UNAVAILABLE, HealthReason.UNREACHABLE)
+    monitor.mark_unavailable("B")
     for client in clients.values():
         client.gate = asyncio.Event()
     deadline = _dl()
@@ -251,18 +277,6 @@ async def test_request_path_failure_marks_down_and_fails_over() -> None:
     assert monitor.is_available("B") is True
 
 
-async def test_timeout_marks_backend_with_timeout_reason() -> None:
-    admission, clients, _ = _build(
-        {"sup": 1, "A": 1, "B": 1},
-        {"supervisor": ["sup"], "worker": ["A", "B"]},
-        max_call_retries=3,
-    )
-    clients["A"].error = LLMTimeoutError("slow", backend_name="A")
-    await admission.chat("worker", _q(), deadline=_dl())
-    assert clients["A"].health.status is HealthState.UNAVAILABLE
-    assert clients["A"].health.reason is HealthReason.TIMEOUT
-
-
 async def test_retry_cap_exhaustion_raises_backends_exhausted() -> None:
     admission, clients, _ = _build(
         {"sup": 1, "A": 1, "B": 1, "C": 1},
@@ -314,11 +328,11 @@ async def test_exhaustion_logs_underlying_transport_cause(
 
 
 async def test_worker_floor_falls_back_to_supervisor() -> None:
-    admission, clients, _ = _build(
+    admission, clients, monitor = _build(
         {"sup": 1, "W": 1},
         {"supervisor": ["sup"], "worker": ["W"]},
     )
-    clients["W"].set_health(HealthState.UNAVAILABLE, HealthReason.UNREACHABLE)
+    monitor.mark_unavailable("W")
     msg, _ = await admission.chat("worker", _q(), deadline=_dl())
     assert msg.content == "ok:sup"  # ran on the supervisor backend
     assert clients["sup"].calls == 1

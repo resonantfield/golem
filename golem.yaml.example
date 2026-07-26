@@ -8,6 +8,11 @@ backends:
     url: "http://localhost:8080/v1"
     model_name: "your-primary-model-id"
     capabilities: [text, vision, reasoning]
+    # server_type selects the health-probe strategy. llama-server must be
+    # launched with --metrics for rich probing (occupancy, token progress);
+    # without it the probe degrades to liveness-only (state UNKNOWN).
+    # Allowed: llama-server, vllm, openai-generic.
+    server_type: llama-server
     mtp_enabled: true
     max_context_tokens: 131072
     max_predict_tokens: 32768
@@ -20,6 +25,7 @@ backends:
     url: "http://localhost:8000/v1"
     model_name: "your-worker-model-id"
     capabilities: [text, reasoning]
+    server_type: vllm
     max_context_tokens: 131072
     max_predict_tokens: 32768
     reasoning_format: "deepseek"
@@ -30,6 +36,7 @@ backends:
     url: "http://localhost:8081/v1"
     model_name: "your-worker-model-id"
     capabilities: [text, reasoning]
+    server_type: llama-server
     mtp_enabled: true
     max_context_tokens: 131072
     max_predict_tokens: 32768

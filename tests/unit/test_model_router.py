@@ -24,6 +24,7 @@ def make_config(capabilities: frozenset[str]) -> BackendConfig:
         url="http://localhost:8080/v1",
         model_name="test-model",
         capabilities=capabilities,
+        server_type="llama-server",
     )
 
 

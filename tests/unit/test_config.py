@@ -21,6 +21,7 @@ MINIMAL_VALID_YAML = {
             "url": "http://localhost:8080/v1",
             "model_name": "test-model",
             "capabilities": ["text"],
+            "server_type": "llama-server",
         }
     },
     "topologies": {
@@ -69,6 +70,7 @@ class TestLoadConfig:
                     "url": "http://localhost:8080/v1",
                     "model_name": "test-model",
                     "capabilities": ["text"],
+                    "server_type": "llama-server",
                 }
             },
             "topologies": {
@@ -169,6 +171,7 @@ class TestBackendConfig:
             url="http://localhost:8080/v1",
             model_name="test",
             capabilities=["text", "vision"],  # type: ignore[arg-type]
+            server_type="llama-server",
         )
         assert isinstance(backend.capabilities, frozenset)
 
@@ -178,6 +181,7 @@ class TestBackendConfig:
             url="http://localhost:8080/v1",
             model_name="test",
             capabilities=["text", "vision"],  # type: ignore[arg-type]
+            server_type="llama-server",
         )
         assert "text" in backend.capabilities
         assert "vision" in backend.capabilities
@@ -188,6 +192,7 @@ class TestBackendConfig:
             url="http://localhost:8080/v1",
             model_name="test",
             capabilities=frozenset(["text"]),
+            server_type="llama-server",
         )
         assert backend.mtp_enabled is False
 
@@ -197,8 +202,48 @@ class TestBackendConfig:
             url="http://localhost:8080/v1",
             model_name="test",
             capabilities=frozenset(["text"]),
+            server_type="llama-server",
         )
         assert backend.reasoning_format is None
+
+    @pytest.mark.parametrize("server_type", ["llama-server", "vllm", "openai-generic"])
+    def test_server_type_accepts_each_allowed_value(self, server_type: str) -> None:
+        """Each allowed server_type constructs a BackendConfig."""
+        backend = BackendConfig(
+            url="http://localhost:8080/v1",
+            model_name="test",
+            capabilities=frozenset(["text"]),
+            server_type=server_type,  # type: ignore[arg-type]
+        )
+        assert backend.server_type == server_type
+
+    def test_missing_server_type_fails_load_naming_the_backend(self, tmp_path: Path) -> None:
+        """A backend without server_type fails load, naming it and the allowed values."""
+        bad_yaml = {
+            "backends": {
+                "my-backend": {
+                    "url": "http://localhost:8080/v1",
+                    "model_name": "test-model",
+                    "capabilities": ["text"],
+                    # server_type deliberately omitted
+                }
+            },
+            "topologies": {
+                "default": {
+                    "display_name": "Default",
+                    "builder": "react",
+                    "role_backends": {"default": "my-backend"},
+                }
+            },
+        }
+        with pytest.raises(ConfigurationError) as exc_info:
+            load_config(write_yaml(tmp_path, bad_yaml))
+        message = str(exc_info.value)
+        assert "my-backend" in message
+        assert "server_type" in message
+        assert "llama-server" in message
+        assert "vllm" in message
+        assert "openai-generic" in message
 
 
 class TestTopologyLimits:
@@ -244,6 +289,7 @@ def _backend(slots: int | None = None) -> dict[str, object]:
         "url": "http://localhost:8080/v1",
         "model_name": "test-model",
         "capabilities": ["text"],
+        "server_type": "llama-server",
     }
     if slots is not None:
         cfg["slots"] = slots
@@ -330,6 +376,7 @@ class TestBackendSlots:
             url="http://localhost:8080/v1",
             model_name="test",
             capabilities=frozenset(["text"]),
+            server_type="llama-server",
         )
         assert backend.slots == 1
 

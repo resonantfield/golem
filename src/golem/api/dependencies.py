@@ -7,6 +7,7 @@ startup via ``setup_dependencies`` and stored on ``app.state``.
 import asyncio
 import contextlib
 import logging
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -17,6 +18,7 @@ from golem.agent.research.graph import build_research_graph
 from golem.config import GolemConfig, ResearchLimits, load_config
 from golem.exceptions import ConfigurationError
 from golem.health.monitor import HealthMonitor
+from golem.health.probes import BackendProbe, build_probe
 from golem.llm.admission import AdmissionRouter
 from golem.llm.client import LLMClient
 from golem.llm.router import ModelRouter
@@ -49,6 +51,8 @@ async def setup_dependencies(
     app: FastAPI,
     config: GolemConfig | None = None,
     yaml_path: Path = Path("golem.yaml"),
+    *,
+    probe_factory: Callable[[str], BackendProbe] = build_probe,
 ) -> None:
     """Create and store all shared resources on ``app.state``.
 
@@ -61,6 +65,9 @@ async def setup_dependencies(
         config: Pre-built config to use instead of loading from disk.
             Useful for tests.
         yaml_path: Path to ``golem.yaml``; ignored when ``config`` is given.
+        probe_factory: Builds the health-probe strategy for a backend's
+            ``server_type``; defaults to the real registry. Tests inject a
+            no-network strategy here.
     """
     if config is None:
         config = load_config(yaml_path)
@@ -90,6 +97,7 @@ async def setup_dependencies(
         external_tools,
         interval=config.health_interval,
         timeout=config.health_timeout,
+        probe_factory=probe_factory,
     )
 
     # Dispatch on the topology builder: react builds the M1 graph; research

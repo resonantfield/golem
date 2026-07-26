@@ -71,6 +71,7 @@ def test_config(tmp_path: Path) -> GolemConfig:
         url="http://localhost:9999/v1",
         model_name="mock-model",
         capabilities=frozenset({"text"}),
+        server_type="llama-server",
     )
     topology = TopologyConfig(
         display_name="Mock Topology",

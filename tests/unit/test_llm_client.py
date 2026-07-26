@@ -33,6 +33,7 @@ def config() -> BackendConfig:
         url=BASE_URL,
         model_name="test-model",
         capabilities=frozenset({"text"}),
+        server_type="llama-server",
     )
 
 
@@ -44,6 +45,7 @@ def deepseek_config() -> BackendConfig:
         model_name="test-model",
         capabilities=frozenset({"text", "reasoning"}),
         reasoning_format="deepseek",
+        server_type="llama-server",
     )
 
 

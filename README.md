@@ -58,6 +58,7 @@ backends:
     url: "http://localhost:8080/v1"
     model_name: "my-model-name"
     capabilities: [text]
+    server_type: llama-server   # required: llama-server | vllm | openai-generic
 
 topologies:
   quick:

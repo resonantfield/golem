@@ -79,6 +79,24 @@ class LLMClient:
         """Capability tags for this backend (e.g. ``{"text", "vision"}``)."""
         return self._config.capabilities
 
+    @property
+    def server_type(self) -> str:
+        """The backend's server type, selecting its health-probe strategy."""
+        return self._config.server_type
+
+    @property
+    def health_base_url(self) -> str:
+        """Base URL with any ``/v1`` suffix stripped.
+
+        The health monitor's probe strategies resolve ``{base}/health`` and
+        ``{base}/metrics`` from this, so it drops the OpenAI ``/v1`` path segment
+        (llama-server and vLLM serve their probe endpoints off the root).
+        """
+        base = self._config.url.rstrip("/")
+        if base.endswith("/v1"):
+            base = base[:-3]
+        return base
+
     # ------------------------------------------------------------------
     # Internal helpers
     # ------------------------------------------------------------------
@@ -333,10 +351,9 @@ class LLMClient:
         Returns:
             The freshly cached :class:`HealthStatus`.
         """
-        base = self._config.url.rstrip("/")
-        if base.endswith("/v1"):
-            base = base[:-3]
-        self._health = await probe_http_health(f"{base}/health", timeout or _HEALTH_TIMEOUT)
+        self._health = await probe_http_health(
+            f"{self.health_base_url}/health", timeout or _HEALTH_TIMEOUT
+        )
         return self._health
 
     def mark_unavailable(self, reason: HealthReason = HealthReason.UNREACHABLE) -> None:

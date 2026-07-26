@@ -27,7 +27,10 @@ def _backend() -> BackendConfig:
     # Port 9 (discard) refuses fast, so the monitor's initial probe returns
     # quickly without blocking startup.
     return BackendConfig(
-        url="http://localhost:9/v1", model_name="m", capabilities=frozenset({"text"})
+        url="http://localhost:9/v1",
+        model_name="m",
+        capabilities=frozenset({"text"}),
+        server_type="llama-server",
     )
 
 

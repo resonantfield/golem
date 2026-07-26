@@ -22,7 +22,27 @@ from golem.api.dependencies import setup_dependencies, teardown_dependencies
 from golem.config import BackendConfig, GolemConfig, TopologyConfig, TopologyLimits
 from golem.health.models import HealthState, HealthStatus
 from golem.health.monitor import HealthMonitor
+from golem.health.probes import BackendHealth, BackendState
 from tests.conftest import make_scripted_client
+
+
+def _idle(state: BackendState = BackendState.IDLE) -> BackendHealth:
+    return BackendHealth(state=state, probe_latency_ms=1.0, checked_at=0.0)
+
+
+class _ScriptedProbe:
+    """A probe strategy returning a fixed sample without any network."""
+
+    def __init__(self, sample: BackendHealth) -> None:
+        self._sample = sample
+
+    async def probe(self, client: object, base_url: str, previous: object) -> BackendHealth:
+        return self._sample
+
+
+def _idle_probe_factory() -> object:
+    """A probe_factory that reports every backend IDLE (available) with no network."""
+    return lambda _server_type: _ScriptedProbe(_idle())
 
 
 def _make_config() -> GolemConfig:
@@ -30,6 +50,7 @@ def _make_config() -> GolemConfig:
         url="http://mock/v1",
         model_name="mock-model",
         capabilities=frozenset({"text"}),
+        server_type="llama-server",
     )
     topology = TopologyConfig(
         display_name="Mock Topology",
@@ -56,7 +77,7 @@ async def app_client() -> AsyncIterator[AsyncClient]:
 
     app = create_app(config=config)
     with patch("golem.api.dependencies.LLMClient", return_value=mock_client):
-        await setup_dependencies(app, config=config)
+        await setup_dependencies(app, config=config, probe_factory=_idle_probe_factory())
 
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
         yield client
@@ -70,7 +91,7 @@ async def _build_app(responses: list[AIMessage]) -> Any:  # noqa: ANN401
     mock_client = make_scripted_client(responses)
     app = create_app(config=config)
     with patch("golem.api.dependencies.LLMClient", return_value=mock_client):
-        await setup_dependencies(app, config=config)
+        await setup_dependencies(app, config=config, probe_factory=_idle_probe_factory())
     return app
 
 
@@ -89,18 +110,33 @@ class _FakeComponent:
         return self._health
 
 
-def _app_with_monitor(
-    backends: list[_FakeComponent],
+class _FakeBackend:
+    """Minimal ProbeableBackend keyed by name for scripted probing."""
+
+    def __init__(self, name: str) -> None:
+        self.name = name
+        self.server_type = name  # keys the scripted probe_factory
+        self.health_base_url = "http://fake"
+
+
+async def _app_with_monitor(
+    backend_states: dict[str, BackendState],
     tools: list[_FakeComponent],
 ) -> Any:  # noqa: ANN401
     """Build an app whose /health monitor is in a fixed, fake state.
 
-    Sets ``app.state.health_monitor`` directly (ASGITransport does not run the
-    lifespan), so /health reports the given backend and tool health
-    deterministically without real probes.
+    Backends are probed by a scripted strategy (no network); tools keep their
+    ``health_check``. ``app.state.health_monitor`` is set directly since
+    ASGITransport does not run the lifespan.
     """
     app = create_app(config=_make_config())
-    app.state.health_monitor = HealthMonitor(backends, tools, interval=30.0, timeout=5.0)
+    backends = [_FakeBackend(name) for name in backend_states]
+    probes = {name: _ScriptedProbe(_idle(state)) for name, state in backend_states.items()}
+    monitor = HealthMonitor(
+        backends, tools, interval=30.0, timeout=5.0, probe_factory=lambda st: probes[st]
+    )
+    await monitor.check_all()
+    app.state.health_monitor = monitor
     return app
 
 
@@ -143,8 +179,8 @@ async def test_health_has_components_key(app_client: AsyncClient) -> None:
 
 
 async def test_health_endpoint_down_tool_does_not_degrade() -> None:
-    app = _app_with_monitor(
-        [_FakeComponent("qwen-27b", HealthState.AVAILABLE)],
+    app = await _app_with_monitor(
+        {"qwen-27b": BackendState.IDLE},
         [_FakeComponent("web_search", HealthState.UNAVAILABLE)],
     )
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
@@ -156,8 +192,8 @@ async def test_health_endpoint_down_tool_does_not_degrade() -> None:
 
 
 async def test_health_endpoint_down_backend_is_degraded() -> None:
-    app = _app_with_monitor(
-        [_FakeComponent("qwen-27b", HealthState.UNAVAILABLE)],
+    app = await _app_with_monitor(
+        {"qwen-27b": BackendState.DEAD},
         [],
     )
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:

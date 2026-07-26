@@ -19,7 +19,7 @@ acquire when a different backend frees first.
 import asyncio
 import logging
 from collections.abc import Mapping, Sequence
-from typing import Literal
+from typing import Literal, NoReturn
 
 import httpx
 from langchain_core.messages import AIMessage, BaseMessage
@@ -27,6 +27,7 @@ from langchain_core.messages import AIMessage, BaseMessage
 from golem.exceptions import BackendsExhaustedError, DeadlineExceededError, LLMTimeoutError
 from golem.health.models import HealthReason
 from golem.health.monitor import HealthMonitor
+from golem.health.probes import BackendState
 from golem.llm.models import TokenUsage, ToolSchema
 from golem.llm.router import ModelRouter
 
@@ -204,46 +205,93 @@ class AdmissionRouter:
                     temperature=temperature,
                     max_tokens=max_tokens,
                 )
-            except (LLMTimeoutError, httpx.RequestError) as exc:
-                # A reachability failure: the backend did not answer. Mark it
-                # down so placement skips it, then fail over to the next
-                # candidate. A non-reachability error (a reachable backend
-                # returning an HTTP error) is not caught here and propagates.
-                reason = (
-                    HealthReason.TIMEOUT
-                    if isinstance(exc, LLMTimeoutError | httpx.TimeoutException)
-                    else HealthReason.UNREACHABLE
-                )
-                self._monitor.mark_unavailable(name, reason)
+            except LLMTimeoutError as exc:
+                # A call timeout is ambiguous: the backend may be dead, stalled,
+                # or legitimately mid-generation (a multi-minute supervisor call
+                # is a design constant). Probe fresh and only punish DEAD or
+                # BUSY-and-stalled; otherwise leave it available and retry.
+                await self._classify_timeout(name, attempts)
+                if attempts >= self._max_call_retries:
+                    self._raise_exhausted(role, name, exc, attempts)
+            except httpx.RequestError as exc:
+                # A connect-class transport failure: the backend did not answer.
+                # Mark it down so placement skips it, then fail over to the next
+                # candidate. A reachable backend's HTTP error is not caught here.
+                self._monitor.mark_unavailable(name, HealthReason.UNREACHABLE)
                 logger.warning(
-                    "backend unreachable; failing over",
+                    "backend unreachable; marked unavailable",
                     extra={
                         "backend": name,
                         "attempt": attempts,
-                        "reason": reason.value,
+                        "reason": HealthReason.UNREACHABLE.value,
                         "error_type": type(exc).__name__,
                     },
                 )
                 if attempts >= self._max_call_retries:
-                    # Final give-up: log the underlying transport error (type,
-                    # message, traceback, and HTTP status if the wrapper carries
-                    # one) before wrapping it, so the cause survives even when the
-                    # caller only sees the BackendsExhaustedError. The raise chains
-                    # ``from exc`` so the chain is preserved for any handler too.
-                    logger.error(
-                        "all candidate backends exhausted; giving up on the call",
-                        extra={
-                            "role": role,
-                            "attempts": attempts,
-                            "last_backend": name,
-                            "error_type": type(exc).__name__,
-                            "status_code": getattr(exc, "status_code", None),
-                        },
-                        exc_info=exc,
-                    )
-                    raise BackendsExhaustedError(
-                        f"Exhausted {attempts} call attempts for role {role!r}; "
-                        "no reachable backend."
-                    ) from exc
+                    self._raise_exhausted(role, name, exc, attempts)
             finally:
                 await self._release(name)
+
+    async def _classify_timeout(self, name: str, attempt: int) -> None:
+        """Decide whether a timed-out backend should be marked down.
+
+        Probes the backend fresh (never cached) and applies the timeout rule:
+        DEAD or BUSY-and-stalled are marked unavailable; a BUSY backend still
+        generating (or whose progress is unknown) and an IDLE or UNKNOWN backend
+        are left available so the retry can reuse them. Every outcome is logged
+        with the probe details.
+
+        Args:
+            name: The backend whose call timed out.
+            attempt: The current attempt number, for the log.
+        """
+        health = await self._monitor.probe_now(name)
+        extra = {"backend": name, "attempt": attempt, "details": health.model_dump()}
+        if health.state is BackendState.DEAD:
+            self._monitor.mark_unavailable(name, HealthReason.UNREACHABLE)
+            logger.warning("backend dead after call timeout; marked unavailable", extra=extra)
+        elif health.state is BackendState.BUSY and self._monitor.is_stalled(name):
+            self._monitor.mark_unavailable(name, HealthReason.TIMEOUT)
+            logger.warning(
+                "backend stalled (busy, no token progress); marked unavailable", extra=extra
+            )
+        elif health.state is BackendState.BUSY:
+            logger.warning(
+                "call timed out while backend generating; backend remains available", extra=extra
+            )
+        else:
+            logger.warning(
+                "call timed out but backend is not busy; backend remains available", extra=extra
+            )
+
+    def _raise_exhausted(self, role: Role, name: str, exc: Exception, attempts: int) -> NoReturn:
+        """Log the underlying transport cause and raise BackendsExhaustedError.
+
+        The give-up records the underlying error (type, message, traceback, and
+        HTTP status if the wrapper carries one) before wrapping it, so the cause
+        survives even when the caller only sees the ``BackendsExhaustedError``;
+        the raise chains ``from exc`` so the chain is preserved too.
+
+        Args:
+            role: The call's role.
+            name: The last backend attempted.
+            exc: The underlying transport error.
+            attempts: The number of attempts made.
+
+        Raises:
+            BackendsExhaustedError: Always.
+        """
+        logger.error(
+            "all candidate backends exhausted; giving up on the call",
+            extra={
+                "role": role,
+                "attempts": attempts,
+                "last_backend": name,
+                "error_type": type(exc).__name__,
+                "status_code": getattr(exc, "status_code", None),
+            },
+            exc_info=exc,
+        )
+        raise BackendsExhaustedError(
+            f"Exhausted {attempts} call attempts for role {role!r}; no reachable backend."
+        ) from exc

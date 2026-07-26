@@ -28,6 +28,7 @@ def _make_golem_config(topology: TopologyConfig) -> GolemConfig:
         url="http://x/v1",
         model_name="m",
         capabilities=frozenset({"text"}),
+        server_type="llama-server",
     )
     return GolemConfig(
         backends={"mock": backend},

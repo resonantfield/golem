@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 from pydantic.fields import FieldInfo
 from pydantic_settings import (
     BaseSettings,
@@ -21,6 +21,11 @@ from golem.exceptions import ConfigurationError
 
 logger = logging.getLogger(__name__)
 
+# The allowed backend server types, kept as a constant so the loader's
+# missing-field message and the ``BackendConfig.server_type`` Literal stay in
+# sync. Keep this in lockstep with that Literal.
+SERVER_TYPES: tuple[str, ...] = ("llama-server", "vllm", "openai-generic")
+
 
 class BackendConfig(BaseModel):
     """A single llama-server endpoint.
@@ -29,6 +34,10 @@ class BackendConfig(BaseModel):
         url: Base URL for the llama-server instance (e.g. ``http://host:8080/v1``).
         model_name: Model identifier as reported by the server.
         capabilities: Set of capability tags (e.g. ``{"text", "vision", "reasoning"}``).
+        server_type: The backend's server implementation, which selects the
+            health-probe strategy: ``"llama-server"`` (launch with ``--metrics``
+            for rich probing), ``"vllm"``, or ``"openai-generic"`` (liveness
+            only). Required, with no default.
         mtp_enabled: Whether multi-token prediction is enabled on this backend.
         max_context_tokens: Maximum context window in tokens.
         max_predict_tokens: Maximum tokens the model will generate per request.
@@ -42,6 +51,7 @@ class BackendConfig(BaseModel):
     url: str
     model_name: str
     capabilities: frozenset[str]
+    server_type: Literal["llama-server", "vllm", "openai-generic"]
     mtp_enabled: bool = False
     max_context_tokens: int = 8192
     max_predict_tokens: int = 4096
@@ -256,6 +266,36 @@ class YamlSettingsSource(PydanticBaseSettingsSource):
         return data
 
 
+def _raise_for_missing_server_type(exc: ValidationError) -> None:
+    """Re-raise a missing/invalid ``server_type`` as a friendly ConfigurationError.
+
+    A backend without ``server_type`` (or with an unrecognized one) surfaces from
+    Pydantic as a terse ``missing``/``literal_error`` on
+    ``backends -> <name> -> server_type``. This turns that into a
+    ConfigurationError naming the offending backend and the allowed values, and
+    returns without raising for any other validation error so the original
+    ``ValidationError`` propagates unchanged.
+
+    Args:
+        exc: The validation error raised while building the config.
+
+    Raises:
+        ConfigurationError: If any error concerns a backend's ``server_type``.
+    """
+    offenders = [
+        str(error["loc"][1])
+        for error in exc.errors()
+        if len(error["loc"]) >= 3
+        and error["loc"][0] == "backends"
+        and error["loc"][2] == "server_type"
+    ]
+    if offenders:
+        allowed = ", ".join(repr(value) for value in SERVER_TYPES)
+        raise ConfigurationError(
+            f"Backend(s) {offenders} must set 'server_type' to one of: {allowed}."
+        ) from exc
+
+
 def load_config(yaml_path: Path = Path("golem.yaml")) -> GolemConfig:
     """Load and validate Golem configuration.
 
@@ -307,7 +347,11 @@ def load_config(yaml_path: Path = Path("golem.yaml")) -> GolemConfig:
                 YamlSettingsSource(settings_cls, yaml_path_captured),
             )
 
-    config = _ConfigWithYaml()
+    try:
+        config = _ConfigWithYaml()
+    except ValidationError as exc:
+        _raise_for_missing_server_type(exc)
+        raise
 
     # Validate that every role_backends value is a known backend key. A value
     # is a single name except for ``worker``, which is normalized to a list.

@@ -155,6 +155,32 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     logger.info("Golem shutdown complete")
 
 
+def _supervisor_backends(app: FastAPI) -> frozenset[str]:
+    """Return the backend names used in a ``supervisor`` role across topologies.
+
+    The status page flags a nonzero waiting count on these single-slot backends,
+    where a queue means double-dispatch. Returns an empty set if no config is
+    present yet.
+
+    Args:
+        app: The FastAPI application instance.
+
+    Returns:
+        The set of supervisor backend names.
+    """
+    config: GolemConfig | None = getattr(app.state, "golem_config", None)
+    if config is None:
+        return frozenset()
+    names: set[str] = set()
+    for topology in config.topologies.values():
+        ref = topology.role_backends.get("supervisor")
+        if isinstance(ref, str):
+            names.add(ref)
+        elif isinstance(ref, list):
+            names.update(ref)
+    return frozenset(names)
+
+
 def create_app(config: GolemConfig | None = None) -> FastAPI:
     """Factory function for the FastAPI application.
 
@@ -219,9 +245,10 @@ def create_app(config: GolemConfig | None = None) -> FastAPI:
         else:
             body = render_status_page(
                 degraded=monitor.is_degraded(),
-                backends=monitor.backend_components(),
+                backends=monitor.backend_rows(),
                 tools=monitor.tool_components(),
                 now=now,
+                supervisor_backends=_supervisor_backends(request.app),
             )
         return HTMLResponse(body)
 

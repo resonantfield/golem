@@ -1,18 +1,39 @@
 """Background health monitor covering backends and external tools.
 
-One monitor per process probes every registered backend and external tool,
-on a fixed interval, and records the latest :class:`HealthStatus` on each
-component. Its data is the source of truth for the ``/health`` endpoint.
+One monitor per process probes every backend and external tool on a fixed
+interval. Backends are probed through a server-type-aware strategy (see
+:mod:`golem.health.probes`) that yields a rich :class:`BackendHealth`
+distinguishing DEAD, IDLE, BUSY, and UNKNOWN and, across samples, whether a BUSY
+backend is making token progress; the monitor tracks the previous sample and a
+stall counter per backend. Tools keep the simpler liveness ``HealthStatus``.
+
+The monitor is the source of truth the ``/health`` endpoint, the status page, and
+the research admission layer read. Its probing methods never raise, mirroring the
+non-fatal startup check they supersede.
 """
 
 import asyncio
 import logging
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
+from datetime import UTC, datetime
 
-from golem.health.checkable import HealthCheckable, SupportsMarkUnavailable
+import httpx
+
+from golem.health.checkable import HealthCheckable
 from golem.health.models import HealthReason, HealthState, HealthStatus
+from golem.health.probes import (
+    BackendHealth,
+    BackendProbe,
+    BackendState,
+    BackendStatusRow,
+    ProbeableBackend,
+    build_probe,
+)
 
 logger = logging.getLogger(__name__)
+
+# Consecutive non-progressing BUSY samples before a backend is considered stalled.
+_STALL_THRESHOLD = 2
 
 
 class HealthMonitor:
@@ -20,42 +41,63 @@ class HealthMonitor:
 
     Backends are required dependencies and drive the degraded flag; tools are
     optional and never flip it. The monitor never raises from its probing
-    methods, mirroring the non-fatal startup check it supersedes.
+    methods.
 
     Args:
-        backends: Required remote dependencies (LLM backends).
-        tools: Optional remote dependencies (external tools).
+        backends: Required remote dependencies (LLM backends), probed via a
+            per-``server_type`` strategy.
+        tools: Optional remote dependencies (external tools), probed via their
+            own ``health_check``.
         interval: Seconds to sleep between periodic probe rounds.
         timeout: Per-probe timeout in seconds.
+        probe_factory: Builds a probe strategy for a backend's ``server_type``.
+            Defaults to :func:`golem.health.probes.build_probe`; overridable in
+            tests to supply a fake strategy.
     """
 
     def __init__(
         self,
-        backends: Sequence[HealthCheckable],
+        backends: Sequence[ProbeableBackend],
         tools: Sequence[HealthCheckable],
         *,
         interval: float,
         timeout: float,
+        probe_factory: Callable[[str], BackendProbe] = build_probe,
     ) -> None:
         self._backends = list(backends)
         self._tools = list(tools)
-        self._all = self._backends + self._tools
-        self._by_name = {c.name: c for c in self._all}
+        self._backend_by_name = {b.name: b for b in self._backends}
         self._interval = interval
         self._timeout = timeout
+        self._probe = {b.name: probe_factory(b.server_type) for b in self._backends}
+
+        # Per-backend probe state.
+        self._latest: dict[str, BackendHealth] = {}
+        self._previous: dict[str, BackendHealth] = {}
+        self._stall: dict[str, int] = {}
+        self._checked_at: dict[str, datetime] = {}
+        # Explicit request-path mark-down overrides, cleared by a later
+        # successful (non-DEAD) probe.
+        self._override: dict[str, HealthReason] = {}
+
+    # -- Probing --------------------------------------------------------------
 
     async def check_all(self) -> None:
         """Probe every backend and tool concurrently. Never raises.
 
-        Each ``health_check`` is expected not to raise, but results are
-        gathered with ``return_exceptions=True`` and any exception is logged
-        defensively so one bad component cannot break the round.
+        Backends are probed via their strategy over a shared client for the
+        round; tools via their own ``health_check``. Results are gathered with
+        ``return_exceptions=True`` and any exception is logged defensively so one
+        bad component cannot break the round.
         """
-        results = await asyncio.gather(
-            *(c.health_check(self._timeout) for c in self._all),
-            return_exceptions=True,
-        )
-        for component, result in zip(self._all, results, strict=True):
+        async with httpx.AsyncClient(timeout=self._timeout) as client:
+            results = await asyncio.gather(
+                *(self._probe_backend(backend, client) for backend in self._backends),
+                *(tool.health_check(self._timeout) for tool in self._tools),
+                return_exceptions=True,
+            )
+        components: list[ProbeableBackend | HealthCheckable] = [*self._backends, *self._tools]
+        for component, result in zip(components, results, strict=True):
             if isinstance(result, BaseException):
                 logger.error(
                     "health probe raised unexpectedly",
@@ -63,12 +105,205 @@ class HealthMonitor:
                     exc_info=result,
                 )
 
+    async def probe_now(self, name: str) -> BackendHealth:
+        """Probe one backend on demand, bypassing the periodic cache.
+
+        Used at decision points (the admission layer's timeout classification)
+        to get a fresh sample. The result is folded into the backend's sample
+        history and stall tracking exactly as a periodic probe would be.
+
+        Args:
+            name: The backend to probe.
+
+        Returns:
+            The fresh :class:`BackendHealth`.
+
+        Raises:
+            KeyError: If ``name`` is not a known backend.
+        """
+        backend = self._backend_by_name[name]
+        async with httpx.AsyncClient(timeout=self._timeout) as client:
+            return await self._probe_backend(backend, client)
+
+    async def _probe_backend(
+        self, backend: ProbeableBackend, client: httpx.AsyncClient
+    ) -> BackendHealth:
+        """Run one backend's strategy and record the sample. Never raises."""
+        health = await self._probe[backend.name].probe(
+            client, backend.health_base_url, self._latest.get(backend.name)
+        )
+        self._record(backend.name, health)
+        return health
+
+    def _record(self, name: str, health: BackendHealth) -> None:
+        """Store a new sample, update stall tracking, clear overrides, log transitions."""
+        previous = self._latest.get(name)
+        if previous is not None:
+            self._previous[name] = previous
+        self._latest[name] = health
+        self._checked_at[name] = datetime.now(UTC)
+
+        # Stall tracking: consecutive non-progressing BUSY samples accumulate; a
+        # progressing BUSY sample or any non-BUSY sample resets. A BUSY sample
+        # whose progress is unknown (progressing is None) holds the counter.
+        if health.state is BackendState.BUSY:
+            if health.progressing is False:
+                self._stall[name] = self._stall.get(name, 0) + 1
+            elif health.progressing is True:
+                self._stall[name] = 0
+        else:
+            self._stall[name] = 0
+
+        # A successful (non-DEAD) probe restores an explicitly marked-down backend.
+        if health.state is not BackendState.DEAD:
+            self._override.pop(name, None)
+
+        # Log state transitions only (never per-probe), with the full details.
+        if previous is None or previous.state is not health.state:
+            logger.info(
+                "backend health transition",
+                extra={
+                    "backend": name,
+                    "from": previous.state.value if previous is not None else None,
+                    "to": health.state.value,
+                    "details": health.model_dump(),
+                    "stalled": self.is_stalled(name),
+                },
+            )
+
+    # -- Read model -----------------------------------------------------------
+
+    def is_available(self, name: str) -> bool:
+        """Return whether a backend may currently receive calls.
+
+        Available iff the backend has been probed, its last state is not DEAD,
+        and no explicit mark-down override is active. IDLE, BUSY, and UNKNOWN are
+        all available; the admission layer's slot accounting bounds concurrency.
+
+        Args:
+            name: The backend name to check.
+
+        Returns:
+            ``True`` if the backend is known, not DEAD, and not marked down.
+        """
+        latest = self._latest.get(name)
+        if latest is None or name in self._override:
+            return False
+        return latest.state is not BackendState.DEAD
+
+    def is_stalled(self, name: str) -> bool:
+        """Return whether a backend's non-progress stall counter reached threshold."""
+        return self._stall.get(name, 0) >= _STALL_THRESHOLD
+
+    def backend_health(self, name: str) -> BackendHealth | None:
+        """Return a backend's latest :class:`BackendHealth`, or ``None`` if unprobed."""
+        return self._latest.get(name)
+
+    def mark_unavailable(
+        self,
+        name: str,
+        reason: HealthReason = HealthReason.UNREACHABLE,
+    ) -> None:
+        """Mark a backend unavailable from the request path until a later probe restores it.
+
+        The admission layer calls this when a live call reveals a backend is
+        unreachable. The override makes :meth:`is_available` return ``False``
+        until the next successful (non-DEAD) probe clears it. A name that is not a
+        known backend is logged and ignored.
+
+        Args:
+            name: The backend to mark unavailable.
+            reason: Why it is unavailable; defaults to ``UNREACHABLE``.
+        """
+        if name not in self._backend_by_name:
+            logger.warning("mark_unavailable for unknown backend", extra={"component": name})
+            return
+        self._override[name] = reason
+
+    def is_degraded(self) -> bool:
+        """Return whether any required backend is down.
+
+        A backend is down when it has not been probed, its last state is DEAD, or
+        an explicit mark-down override is active. IDLE/BUSY/UNKNOWN do not
+        degrade. Tool health never affects this.
+
+        Returns:
+            ``True`` if any backend is down.
+        """
+        for backend in self._backends:
+            latest = self._latest.get(backend.name)
+            down = latest is None or latest.state is BackendState.DEAD
+            if down or backend.name in self._override:
+                return True
+        return False
+
+    def _derived_status(self, name: str) -> HealthStatus:
+        """Map a backend's BackendHealth (plus any override) to a HealthStatus.
+
+        Keeps the ``/health`` JSON endpoint stable: backends report AVAILABLE or
+        UNAVAILABLE just as before, with the richer occupancy state reserved for
+        the status page.
+        """
+        checked_at = self._checked_at.get(name)
+        if name in self._override:
+            return HealthStatus(
+                status=HealthState.UNAVAILABLE, reason=self._override[name], checked_at=checked_at
+            )
+        latest = self._latest.get(name)
+        if latest is None:
+            return HealthStatus()
+        if latest.state is BackendState.DEAD:
+            return HealthStatus(
+                status=HealthState.UNAVAILABLE,
+                reason=HealthReason.UNREACHABLE,
+                checked_at=checked_at,
+            )
+        return HealthStatus(
+            status=HealthState.AVAILABLE,
+            checked_at=checked_at,
+            latency_ms=latest.probe_latency_ms,
+        )
+
+    def components(self) -> dict[str, HealthStatus]:
+        """Return a name-to-HealthStatus map of every backend and tool."""
+        return {**self.backend_components(), **self.tool_components()}
+
+    def backend_components(self) -> dict[str, HealthStatus]:
+        """Return a name-to-HealthStatus map of the backends (derived from probes)."""
+        return {backend.name: self._derived_status(backend.name) for backend in self._backends}
+
+    def tool_components(self) -> dict[str, HealthStatus]:
+        """Return a name-to-HealthStatus map of the external tools."""
+        return {tool.name: tool.health for tool in self._tools}
+
+    def backend_rows(self) -> dict[str, BackendStatusRow]:
+        """Return the rich per-backend view the status page renders.
+
+        Returns:
+            A name-to-:class:`BackendStatusRow` map for backends probed at least
+            once (bundling the latest health, stall flag, mark-down flag, and
+            wall-clock probe time).
+        """
+        rows: dict[str, BackendStatusRow] = {}
+        for backend in self._backends:
+            latest = self._latest.get(backend.name)
+            if latest is None:
+                continue
+            rows[backend.name] = BackendStatusRow(
+                health=latest,
+                stalled=self.is_stalled(backend.name),
+                marked_down=backend.name in self._override,
+                checked_at=self._checked_at.get(backend.name),
+            )
+        return rows
+
+    # -- Lifecycle ------------------------------------------------------------
+
     async def run_periodic(self) -> None:
         """Run :meth:`check_all` on a loop until cancelled.
 
         The per-iteration guard is a documented broad except so a single failed
-        round cannot kill the long-lived task (the relocation of the M1
-        startup-check non-fatal behavior). Exits cleanly on cancellation.
+        round cannot kill the long-lived task. Exits cleanly on cancellation.
         """
         try:
             while True:
@@ -80,83 +315,3 @@ class HealthMonitor:
         except asyncio.CancelledError:
             logger.info("health monitor stopped")
             raise
-
-    def components(self) -> dict[str, HealthStatus]:
-        """Return a name-to-health map of every backend and tool.
-
-        Returns:
-            Mapping of component name to its latest :class:`HealthStatus`.
-        """
-        return {c.name: c.health for c in self._all}
-
-    def backend_components(self) -> dict[str, HealthStatus]:
-        """Return a name-to-health map of the backends only.
-
-        Returns:
-            Mapping of backend name to its latest :class:`HealthStatus`.
-        """
-        return {c.name: c.health for c in self._backends}
-
-    def tool_components(self) -> dict[str, HealthStatus]:
-        """Return a name-to-health map of the external tools only.
-
-        Returns:
-            Mapping of tool name to its latest :class:`HealthStatus`.
-        """
-        return {c.name: c.health for c in self._tools}
-
-    def is_available(self, name: str) -> bool:
-        """Return whether a named component's last probe reported AVAILABLE.
-
-        Used by the admission layer to filter placement candidates to the
-        backends currently answering.
-
-        Args:
-            name: The component name to check.
-
-        Returns:
-            ``True`` if the component is known and ``AVAILABLE``; ``False`` if
-            it is unknown to the monitor, unavailable, or not yet probed.
-        """
-        component = self._by_name.get(name)
-        return component is not None and component.health.status is HealthState.AVAILABLE
-
-    def mark_unavailable(
-        self,
-        name: str,
-        reason: HealthReason = HealthReason.UNREACHABLE,
-    ) -> None:
-        """Invalidate a component's cached health from the request path.
-
-        The admission layer calls this when a live call reveals a backend is
-        unreachable, so placement skips it before the next periodic probe. The
-        periodic probe restores the component when it answers again. A name the
-        monitor does not track, or a component that cannot be marked out of band,
-        is logged and ignored.
-
-        Args:
-            name: The component to mark unavailable.
-            reason: Why it is unavailable; defaults to ``UNREACHABLE``.
-        """
-        component = self._by_name.get(name)
-        if component is None:
-            logger.warning("mark_unavailable for unknown component", extra={"component": name})
-            return
-        if not isinstance(component, SupportsMarkUnavailable):
-            logger.warning(
-                "component does not support request-path mark-down",
-                extra={"component": name},
-            )
-            return
-        component.mark_unavailable(reason)
-
-    def is_degraded(self) -> bool:
-        """Return whether any required backend is not available.
-
-        Tool health does not affect this; only backends are required.
-
-        Returns:
-            ``True`` if any backend is not ``AVAILABLE`` (unavailable or
-            unknown), ``False`` otherwise.
-        """
-        return any(b.health.status is not HealthState.AVAILABLE for b in self._backends)
