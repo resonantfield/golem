@@ -9,7 +9,10 @@ graph-assigned (UUID7) at dispatch time and are never produced by these models.
 from enum import StrEnum
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, HttpUrl
+from pydantic import BaseModel, ConfigDict, Field, HttpUrl, TypeAdapter, field_validator
+
+# Reused to validate url inputs as HTTP(S) without constructing a per-call adapter.
+_HTTP_URL_ADAPTER: TypeAdapter[HttpUrl] = TypeAdapter(HttpUrl)
 
 
 class Source(BaseModel):
@@ -19,14 +22,34 @@ class Source(BaseModel):
     This is the citable set that feeds the synthesis used/referenced split.
 
     Args:
-        url: The fetched page URL.
+        url: The fetched page URL, validated as HTTP(S) and stored as a string.
         title: The page title, if one was extracted.
     """
 
     model_config = ConfigDict(frozen=True)
 
-    url: HttpUrl
+    url: str
     title: str | None = None
+
+    @field_validator("url", mode="before")
+    @classmethod
+    def _validate_http_url(cls, value: str | HttpUrl) -> str:
+        """Validate url as an HTTP(S) URL and store it as a plain string.
+
+        The input (a ``str`` or an ``HttpUrl``) is validated through Pydantic's
+        ``HttpUrl`` so malformed or non-HTTP(S) URLs raise ``ValidationError``
+        exactly as a bare ``HttpUrl`` field would, then the value is stored as
+        ``str``.
+
+        It is stored as a string rather than an ``HttpUrl`` because ``Source``
+        rides in the graph checkpoint: langgraph's ``JsonPlusSerializer``
+        encodes Pydantic models via ``model_dump()`` in python mode, and a
+        nested ``pydantic_core.Url`` matches no msgpack encoder branch, so the
+        checkpoint write raises ``TypeError`` and the finished report is lost.
+        Keeping the leaf msgpack-native (a ``str``) avoids that without a pickle
+        fallback. See recon-serde-supervisor.md A5.
+        """
+        return str(_HTTP_URL_ADAPTER.validate_python(value))
 
 
 class FindingStatus(StrEnum):
