@@ -278,6 +278,42 @@ async def test_run_worker_repairs_a_malformed_final_message() -> None:
     assert len(admission.calls) == 1  # exactly one repair attempt
 
 
+class _CapturingWorker:
+    """A worker stand-in that records the config passed to each ainvoke."""
+
+    def __init__(self) -> None:
+        self.configs: list[object] = []
+
+    async def ainvoke(self, state: AgentState, config: object = None) -> AgentState:
+        self.configs.append(config)
+        return _final_state(
+            last=AIMessage(content='{"content": "done", "uncovered": []}'), sources=[]
+        )
+
+
+async def test_run_worker_sets_worker_sized_recursion_limit() -> None:
+    """The worker gets its own top-level recursion_limit sized to its call budget,
+    2 * max_llm_calls + 3, rather than inheriting the supervisor graph's limit."""
+    # Representative worker budget: the shipped research worker role budget.
+    worker_budget = ResearchRoleBudget(max_llm_calls=12, max_tool_calls=20, max_total_tokens=32000)
+    worker = _CapturingWorker()
+
+    await run_worker(
+        SUBTASK,
+        "s1",
+        worker=worker,
+        admission=FakeAdmission([]),
+        deadline=_dl(),
+        correlation_id="c",
+    )
+
+    config = worker.configs[-1]
+    assert isinstance(config, dict)
+    assert config.get("recursion_limit") == 2 * worker_budget.max_llm_calls + 3  # 27
+    # Top level, not nested under "configurable".
+    assert "recursion_limit" not in (config.get("configurable") or {})
+
+
 # ---------------------------------------------------------------------------
 # Status derivation
 # ---------------------------------------------------------------------------

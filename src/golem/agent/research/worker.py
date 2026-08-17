@@ -83,6 +83,11 @@ _REPAIR_INSTRUCTION = (
     "fence, no tool call."
 )
 
+# Fallback worker call budget used to size a worker's recursion_limit when the
+# caller does not pass its own. Mirrors the shipped research worker role budget
+# (golem.yaml); callers that hold the live budget should pass worker_max_llm_calls.
+_DEFAULT_WORKER_MAX_LLM_CALLS = 12
+
 
 def _frame_subtask(subtask: SubtaskSpec) -> str:
     """Render a subtask spec as the worker's opening human turn.
@@ -465,6 +470,7 @@ async def run_worker(
     correlation_id: str,
     project_context: str | None = None,
     status_writer: StreamWriter | None = None,
+    worker_max_llm_calls: int = _DEFAULT_WORKER_MAX_LLM_CALLS,
 ) -> Finding:
     """Drive one worker end to end and assemble its Finding.
 
@@ -488,6 +494,10 @@ async def run_worker(
         status_writer: The research graph's status writer, threaded into the
             worker config so worker status reaches the run's stream when nested.
             ``None`` when the worker runs standalone (the injected writer is used).
+        worker_max_llm_calls: The worker's own LLM-call budget, used to size the
+            worker graph's ``recursion_limit`` (``2 * max_llm_calls + 3``) so it is
+            not strangled by the supervisor graph's inherited limit. Defaults to
+            the shipped research worker budget.
 
     Returns:
         The assembled :class:`Finding`.
@@ -509,7 +519,12 @@ async def run_worker(
             "deadline": deadline,
             "worker_label": subtask.label,
             "status_writer": status_writer,
-        }
+        },
+        # A child graph inherits the parent's recursion_limit unless it sets its
+        # own. The research (supervisor) graph's limit is research_recursion_limit
+        # (2 * max_rounds + 5), sized for the supervisor loop, which strangles a
+        # worker at ~6 turns. Give the worker a limit sized to its own call budget.
+        "recursion_limit": 2 * worker_max_llm_calls + 3,
     }
 
     try:
