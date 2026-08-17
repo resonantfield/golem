@@ -246,7 +246,10 @@ class AdmissionRouter:
             attempt: The current attempt number, for the log.
         """
         health = await self._monitor.probe_now(name)
-        extra = {"backend": name, "attempt": attempt, "details": health.model_dump()}
+        # Explicit backend + state so the timeout-classification lines carry a
+        # payload the same way the monitor's transition events do (both render
+        # via the logging config's ExtraAdder).
+        extra = {"backend": name, "attempt": attempt, "state": health.state.value}
         if health.state is BackendState.DEAD:
             self._monitor.mark_unavailable(name, HealthReason.UNREACHABLE)
             logger.warning("backend dead after call timeout; marked unavailable", extra=extra)

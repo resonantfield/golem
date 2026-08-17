@@ -58,12 +58,17 @@ class BackendHealth(BaseModel):
 
     Args:
         state: The derived occupancy state.
-        progressing: For a BUSY backend, whether the generation counter advanced
+        progressing: For a BUSY backend, whether the progress counter advanced
             since the previous sample; ``None`` when not BUSY or not determinable.
         requests_running: Requests in flight, or ``None`` when metrics are absent.
         requests_waiting: Requests queued, or ``None`` when metrics are absent.
-        generation_tokens_total: The raw cumulative generation-token counter used
-            for progress deltas, or ``None`` when metrics are absent.
+        progress_counter: The monotonic engine-activity counter used for
+            progressing/stall deltas, or ``None`` when metrics are absent. Which
+            metric this is is server-type-specific (llama-server: decode calls;
+            vLLM: generation tokens), so it is not comparable across server types.
+        generation_tokens_total: The raw cumulative generation-token counter,
+            informational only, or ``None`` when metrics are absent. On
+            llama-server this freezes mid-generation and must not drive progress.
         throughput_tokens_per_s: Informational decode throughput, or ``None``.
         kv_cache_usage: KV-cache utilization in ``0..1`` (vLLM only), or ``None``.
         probe_latency_ms: Round-trip of the liveness probe in milliseconds.
@@ -76,6 +81,7 @@ class BackendHealth(BaseModel):
     progressing: bool | None = None
     requests_running: int | None = None
     requests_waiting: int | None = None
+    progress_counter: float | None = None
     generation_tokens_total: float | None = None
     throughput_tokens_per_s: float | None = None
     kv_cache_usage: float | None = None
@@ -169,14 +175,17 @@ class _MetricNames:
 
     running: str
     waiting: str
-    generation_tokens: str
+    progress_counter: str
+    generation_tokens: str | None = None
     throughput: str | None = None
     kv_cache: str | None = None
 
     def all(self) -> list[str]:
         """Return every configured metric name (dropping unset optionals)."""
-        names = [self.running, self.waiting, self.generation_tokens]
-        names += [n for n in (self.throughput, self.kv_cache) if n is not None]
+        names = [self.running, self.waiting, self.progress_counter]
+        names += [
+            n for n in (self.generation_tokens, self.throughput, self.kv_cache) if n is not None
+        ]
         return names
 
 
@@ -186,10 +195,10 @@ def _as_int(value: float | None) -> int | None:
 
 
 def _progress(current: float | None, previous: "BackendHealth | None") -> bool | None:
-    """Return whether the generation counter advanced since the previous sample.
+    """Return whether the progress counter advanced since the previous sample.
 
     Args:
-        current: This sample's ``generation_tokens_total``.
+        current: This sample's ``progress_counter``.
         previous: The prior sample, or ``None`` on the first probe.
 
     Returns:
@@ -198,9 +207,9 @@ def _progress(current: float | None, previous: "BackendHealth | None") -> bool |
         decrease (a server restart resets counters, so a drop is unknown, not
         stalled).
     """
-    if previous is None or previous.generation_tokens_total is None or current is None:
+    if previous is None or previous.progress_counter is None or current is None:
         return None
-    prior = previous.generation_tokens_total
+    prior = previous.progress_counter
     if current > prior:
         return True
     if current < prior:
@@ -277,7 +286,10 @@ class _MetricsProbe:
         parsed = parse_metrics(metrics.text, self._names.all())
         running = _as_int(parsed[self._names.running])
         waiting = _as_int(parsed[self._names.waiting])
-        generation = parsed[self._names.generation_tokens]
+        progress = parsed[self._names.progress_counter]
+        generation = (
+            parsed[self._names.generation_tokens] if self._names.generation_tokens else None
+        )
         throughput = parsed[self._names.throughput] if self._names.throughput else None
         kv_cache = parsed[self._names.kv_cache] if self._names.kv_cache else None
 
@@ -289,13 +301,14 @@ class _MetricsProbe:
             progressing = None
         else:
             state = BackendState.BUSY
-            progressing = _progress(generation, previous)
+            progressing = _progress(progress, previous)
 
         return BackendHealth(
             state=state,
             progressing=progressing,
             requests_running=running,
             requests_waiting=waiting,
+            progress_counter=progress,
             generation_tokens_total=generation,
             throughput_tokens_per_s=throughput,
             kv_cache_usage=kv_cache,
@@ -310,19 +323,31 @@ class _MetricsProbe:
 # llama-server /metrics names, pinned from a live capture 2026-07-24. Requires
 # the server to be launched with --metrics; without it /metrics 404s and the
 # backend reads UNKNOWN.
+#
+# Progress is read from n_decode_total, not the token aggregates: llama-server
+# updates tokens_predicted_total (and the throughput gauges) only at request
+# completion, so they read static during an active generation. A two-read
+# experiment on 2026-07-28 confirmed tokens_predicted_total frozen at 5108 while
+# n_decode_total advanced 1963 -> 2020 mid-generation. n_decode_total advances
+# every decode step, so it is the true engine-activity counter for stall deltas;
+# tokens_predicted_total is kept as generation_tokens_total (informational).
 _LLAMA_NAMES = _MetricNames(
     running="llamacpp:requests_processing",
     waiting="llamacpp:requests_deferred",
+    progress_counter="llamacpp:n_decode_total",
     generation_tokens="llamacpp:tokens_predicted_total",
     throughput="llamacpp:predicted_tokens_seconds",
 )
 
 # vLLM 0.22.1 /metrics names, pinned from a live capture 2026-07-24. Names drift
 # across versions (0.22.1 uses kv_cache_usage_perc, not the older
-# gpu_cache_usage_perc); keep them here with the capture date.
+# gpu_cache_usage_perc); keep them here with the capture date. vLLM updates
+# generation_tokens_total continuously, so it doubles as the progress counter
+# and the informational token total.
 _VLLM_NAMES = _MetricNames(
     running="vllm:num_requests_running",
     waiting="vllm:num_requests_waiting",
+    progress_counter="vllm:generation_tokens_total",
     generation_tokens="vllm:generation_tokens_total",
     kv_cache="vllm:kv_cache_usage_perc",
 )

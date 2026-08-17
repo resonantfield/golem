@@ -6,12 +6,34 @@ is_degraded. The scripted probe lets each test drive the exact BackendHealth the
 monitor records without any network.
 """
 
+import io
+import logging
+import sys
+from collections.abc import Iterator
+
 import httpx
 import pytest
+import structlog
 
 from golem.health.models import HealthReason
 from golem.health.monitor import HealthMonitor
 from golem.health.probes import BackendHealth, BackendState
+from golem.logging_config import configure_logging
+
+
+@pytest.fixture
+def restore_logging() -> Iterator[None]:
+    """Save and restore global logging and structlog state around a test."""
+    root = logging.getLogger()
+    saved_handlers = root.handlers[:]
+    saved_level = root.level
+    try:
+        yield
+    finally:
+        structlog.contextvars.clear_contextvars()
+        root.handlers = saved_handlers
+        root.setLevel(saved_level)
+        structlog.reset_defaults()
 
 
 def _health(
@@ -185,6 +207,30 @@ async def test_is_degraded_true_under_override() -> None:
     await monitor.check_all()
     monitor.mark_unavailable("b")
     assert monitor.is_degraded() is True
+
+
+async def test_transition_log_renders_backend_and_states(
+    restore_logging: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Defect 2 regression (2026-07-28): the transition line rendered through the
+    real formatter chain must contain the backend name and both state values.
+    Fails on current code, where stdlib ``extra=`` fields are dropped because the
+    foreign_pre_chain lacks structlog.stdlib.ExtraAdder.
+    """
+    buffer = io.StringIO()
+    monkeypatch.setattr(sys, "stdout", buffer)
+    configure_logging("INFO", log_format="json")
+
+    monitor = _monitor([_health(BackendState.IDLE), _health(BackendState.BUSY)])
+    await monitor.check_all()  # None -> IDLE (transition)
+    await monitor.check_all()  # IDLE -> BUSY (transition)
+
+    output = buffer.getvalue()
+    assert "backend health transition" in output
+    assert '"backend"' in output  # the backend name field renders
+    assert '"b"' in output  # the backend name value
+    assert "idle" in output  # the previous/new state value
+    assert "busy" in output  # the new state value
 
 
 async def test_transition_logs_only_on_state_change(caplog: pytest.LogCaptureFixture) -> None:

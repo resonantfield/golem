@@ -44,6 +44,7 @@ VLLM_BUSY = VLLM_IDLE.replace(_VLLM_RUNNING_LINE, _VLLM_RUNNING_LINE.replace(" 0
 
 # Known values read straight from the captures.
 _LLAMA_GEN_TOKENS = 39825.0
+_LLAMA_DECODE = 14973.0  # llamacpp:n_decode_total in the 27b idle capture
 _LLAMA_THROUGHPUT = 16.7704
 _VLLM_GEN_TOKENS = 54789.0
 
@@ -118,6 +119,14 @@ def test_label_variant_summing() -> None:
     text = f"{VLLM_IDLE}\n{second_engine}\n"
     parsed = parse_metrics(text, ["vllm:num_requests_running"])
     assert parsed["vllm:num_requests_running"] == 2.0  # 0.0 + 2.0
+
+
+def test_parses_n_decode_total_from_llama_fixtures() -> None:
+    """The n_decode_total progress counter extracts from both real llama captures."""
+    idle = parse_metrics(LLAMA_IDLE, ["llamacpp:n_decode_total"])
+    zero = parse_metrics(LLAMA_ZERO, ["llamacpp:n_decode_total"])
+    assert idle["llamacpp:n_decode_total"] == _LLAMA_DECODE
+    assert zero["llamacpp:n_decode_total"] == 0.0
 
 
 def test_missing_name_is_none() -> None:
@@ -225,34 +234,21 @@ async def test_vllm_absent_gauge_tolerated() -> None:
     assert health.kv_cache_usage is None
 
 
-def _busy_previous(gen_tokens: float) -> BackendHealth:
-    """A prior BUSY sample carrying a generation counter, for progress deltas."""
+def _busy_previous(progress: float) -> BackendHealth:
+    """A prior BUSY sample carrying a progress counter, for progress deltas."""
     return BackendHealth(
         state=BackendState.BUSY,
-        generation_tokens_total=gen_tokens,
+        progress_counter=progress,
         probe_latency_ms=1.0,
         checked_at=0.0,
     )
 
 
-async def test_progressing_true_when_counter_advances() -> None:
-    # Derived: bump the token counter above the previous sample's value.
-    text = LLAMA_BUSY.replace(
-        f"llamacpp:tokens_predicted_total {int(_LLAMA_GEN_TOKENS)}",
-        "llamacpp:tokens_predicted_total 40000",
-    )
-    async with _routed_client(metrics=text) as client:
-        health = await LlamaServerProbe().probe(
-            client, "http://spark:8080", _busy_previous(_LLAMA_GEN_TOKENS)
-        )
-    assert health.state is BackendState.BUSY
-    assert health.progressing is True
-
-
 async def test_progressing_false_when_counter_unchanged() -> None:
+    # n_decode_total holds at its capture value against a same-valued previous.
     async with _routed_client(metrics=LLAMA_BUSY) as client:
         health = await LlamaServerProbe().probe(
-            client, "http://spark:8080", _busy_previous(_LLAMA_GEN_TOKENS)
+            client, "http://spark:8080", _busy_previous(_LLAMA_DECODE)
         )
     assert health.progressing is False
 
@@ -261,9 +257,41 @@ async def test_progressing_none_when_counter_decreases() -> None:
     # A restart resets counters: a decrease is unknown, not stalled.
     async with _routed_client(metrics=LLAMA_BUSY) as client:
         health = await LlamaServerProbe().probe(
-            client, "http://spark:8080", _busy_previous(_LLAMA_GEN_TOKENS + 1000)
+            client, "http://spark:8080", _busy_previous(_LLAMA_DECODE + 1000)
         )
     assert health.progressing is None
+
+
+async def test_stall_signal_when_both_counters_static() -> None:
+    """A genuine stall: both n_decode_total and tokens_predicted_total static
+    while busy across two reads -> progressing False (the real stall signal that
+    survives the defect-1 fix)."""
+    async with _routed_client(metrics=LLAMA_BUSY) as client:
+        first = await LlamaServerProbe().probe(client, "http://spark:8080", None)
+    async with _routed_client(metrics=LLAMA_BUSY) as client:
+        second = await LlamaServerProbe().probe(client, "http://spark:8080", first)
+    assert second.state is BackendState.BUSY
+    assert second.progressing is False
+
+
+async def test_progressing_true_when_decode_advances_despite_frozen_tokens() -> None:
+    """Defect 1 regression (2026-07-28): llama-server freezes its token aggregates
+    mid-generation but advances n_decode_total every decode step. A two-read
+    sequence with tokens_predicted_total static and n_decode_total advancing must
+    read progressing=True, not a false stall. Fails on current code, which derives
+    progress from the frozen token counter.
+    """
+    async with _routed_client(metrics=LLAMA_BUSY) as client:
+        first = await LlamaServerProbe().probe(client, "http://spark:8080", None)
+    # Second read during the same generation: n_decode_total advanced, the token
+    # aggregate still frozen (edit only the decode line of the real capture).
+    second_text = LLAMA_BUSY.replace(
+        "llamacpp:n_decode_total 14973", "llamacpp:n_decode_total 15040"
+    )
+    async with _routed_client(metrics=second_text) as client:
+        second = await LlamaServerProbe().probe(client, "http://spark:8080", first)
+    assert second.state is BackendState.BUSY
+    assert second.progressing is True
 
 
 async def test_generic_probe_is_unknown_and_never_fetches_metrics() -> None:

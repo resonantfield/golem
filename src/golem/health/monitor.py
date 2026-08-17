@@ -158,16 +158,20 @@ class HealthMonitor:
         if health.state is not BackendState.DEAD:
             self._override.pop(name, None)
 
-        # Log state transitions only (never per-probe), with the full details.
+        # Log state transitions only (never per-probe), with an explicit payload
+        # (rendered globally via the logging config's ExtraAdder).
         if previous is None or previous.state is not health.state:
             logger.info(
                 "backend health transition",
                 extra={
                     "backend": name,
-                    "from": previous.state.value if previous is not None else None,
-                    "to": health.state.value,
-                    "details": health.model_dump(),
+                    "from_state": previous.state.value if previous is not None else None,
+                    "to_state": health.state.value,
+                    "progressing": health.progressing,
                     "stalled": self.is_stalled(name),
+                    "requests_running": health.requests_running,
+                    "requests_waiting": health.requests_waiting,
+                    "probe_latency_ms": health.probe_latency_ms,
                 },
             )
 

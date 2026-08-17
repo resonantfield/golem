@@ -123,7 +123,10 @@ async def test_timeout_dead_marks_down(caplog: pytest.LogCaptureFixture) -> None
     with caplog.at_level("WARNING", logger="golem.llm.admission"):
         await _run(admission)
     assert [name for name, _ in monitor.marked] == ["A"]
-    assert any("dead after call timeout" in r.getMessage() for r in caplog.records)
+    record = next(r for r in caplog.records if "dead after call timeout" in r.getMessage())
+    # The classification line carries backend name and the fresh probe's state.
+    assert record.backend == "A"
+    assert record.state == "dead"
 
 
 async def test_timeout_busy_stalled_marks_down(caplog: pytest.LogCaptureFixture) -> None:

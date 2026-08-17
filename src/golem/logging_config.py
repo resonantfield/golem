@@ -79,7 +79,13 @@ def configure_logging(
             structlog.stdlib.ProcessorFormatter.remove_processors_meta,
             renderer,
         ],
-        foreign_pre_chain=shared_processors,
+        # ExtraAdder pulls stdlib ``extra=`` fields into the event dict so records
+        # from modules using ``logging.getLogger(...).info(msg, extra={...})`` (the
+        # health monitor's transition events, the admission layer's timeout
+        # classification) render their payload instead of the bare message. It
+        # belongs in the foreign chain only; native structlog calls carry their
+        # kwargs directly.
+        foreign_pre_chain=[*shared_processors, structlog.stdlib.ExtraAdder()],
     )
 
     handler = logging.StreamHandler(sys.stdout)
