@@ -46,6 +46,10 @@ class BackendConfig(BaseModel):
             One for an MTP llama-server (``--parallel 1``); higher for a backend
             that batches (e.g. vLLM). The research admission layer sizes its
             per-backend slot pool from this.
+        llm_request_timeout_seconds: Per-request HTTP timeout for chat calls to
+            this backend, in seconds. Sized for long local generations; raise it
+            for slow backends. Superseded by stall-based timeouts in a future
+            change.
     """
 
     url: str
@@ -57,6 +61,7 @@ class BackendConfig(BaseModel):
     max_predict_tokens: int = 4096
     reasoning_format: str | None = None
     slots: int = 1
+    llm_request_timeout_seconds: float = 900.0
 
 
 class TopologyLimits(BaseModel):

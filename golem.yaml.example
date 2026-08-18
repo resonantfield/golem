@@ -18,6 +18,9 @@ backends:
     max_predict_tokens: 32768
     reasoning_format: "deepseek"
     slots: 1                 # concurrent in-flight LLM calls this backend serves
+    # per-request HTTP timeout (s); raise for slow backends. Superseded by
+    # stall-based timeouts in a future change.
+    llm_request_timeout_seconds: 900.0
 
   worker-fast:
     # High-throughput research worker, e.g. a batching server (vLLM). A larger

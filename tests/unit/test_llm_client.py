@@ -49,6 +49,19 @@ def deepseek_config() -> BackendConfig:
     )
 
 
+def test_client_timeout_reflects_config_value() -> None:
+    """The client's httpx timeout comes from the backend config, not a constant."""
+    config = BackendConfig(
+        url=BASE_URL,
+        model_name="test-model",
+        capabilities=frozenset({"text"}),
+        server_type="llama-server",
+        llm_request_timeout_seconds=123.0,
+    )
+    client = LLMClient(name="test-backend", config=config)
+    assert client._http.timeout.read == 123.0  # noqa: SLF001 -- assert the wired timeout
+
+
 @pytest.fixture
 def client(config: BackendConfig) -> LLMClient:
     return LLMClient(name="test-backend", config=config, timeout=5.0)

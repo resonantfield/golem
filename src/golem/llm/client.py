@@ -44,19 +44,21 @@ class LLMClient:
     Args:
         name: Backend key as defined in ``golem.yaml`` (e.g. ``"qwen-27b"``).
         config: Backend configuration.
-        timeout: HTTP request timeout in seconds. Defaults to 300 because
-            local models can be slow on long generations.
+        timeout: Optional per-request HTTP timeout override in seconds. When
+            ``None`` (the default), the timeout comes from
+            ``config.llm_request_timeout_seconds``.
     """
 
     def __init__(
         self,
         name: str,
         config: BackendConfig,
-        timeout: float = 300.0,
+        timeout: float | None = None,
     ) -> None:
         self._name = name
         self._config = config
-        self._http = httpx.AsyncClient(timeout=httpx.Timeout(timeout))
+        resolved_timeout = timeout if timeout is not None else config.llm_request_timeout_seconds
+        self._http = httpx.AsyncClient(timeout=httpx.Timeout(resolved_timeout))
         self._health = HealthStatus()  # UNKNOWN until first probe
 
     @property
