@@ -271,7 +271,11 @@ async def test_run_round_appends_one_finding_per_subtask() -> None:
     plan = ResearchPlan(plan="p", subtasks=[_subtask("a"), _subtask("b")])
     worker = _StubWorker(_worker_final())
     result = await run_round(
-        _state(plan=plan), worker=worker, admission=FakeAdmission([]), writer=lambda _e: None
+        _state(plan=plan),
+        worker=worker,
+        admission=FakeAdmission([]),
+        writer=lambda _e: None,
+        limits=_limits(),
     )
 
     assert len(result["findings"]) == 2
@@ -286,6 +290,7 @@ async def test_run_round_gather_backstop_maps_a_raise_to_errored_finding() -> No
         worker=_RaisingWorker(),
         admission=FakeAdmission([]),
         writer=lambda _e: None,
+        limits=_limits(),
     )
 
     assert len(result["findings"]) == 1
@@ -306,6 +311,7 @@ async def test_run_round_backstop_logs_the_uncontained_cause(
             worker=_RaisingWorker(),
             admission=FakeAdmission([]),
             writer=lambda _e: None,
+            limits=_limits(),
         )
 
     record = next(r for r in caplog.records if "past run_worker containment" in r.getMessage())
@@ -323,6 +329,7 @@ async def test_run_round_supervisor_events_carry_supervisor_label() -> None:
         worker=_StubWorker(_worker_final()),
         admission=FakeAdmission([]),
         writer=events.append,
+        limits=_limits(),
     )
 
     supervisor_events = [e for e in events if e.agent_role == "supervisor"]

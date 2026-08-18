@@ -12,6 +12,7 @@ continuation round trip, not citation formatting (that is covered in
 import asyncio
 from typing import Any
 
+import pytest
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage
 
 from golem.agent.research.graph import (
@@ -20,6 +21,7 @@ from golem.agent.research.graph import (
     research_recursion_limit,
 )
 from golem.agent.research.state import ResearchState
+from golem.agent.state import AgentState
 from golem.api.app import _seed_research_state
 from golem.config import ResearchLimits, ResearchRoleBudget, TopologyConfig
 from golem.llm.models import TokenUsage
@@ -225,6 +227,65 @@ async def test_continuation_round_trip_seeds_from_a_limit_stopped_report() -> No
         "",
     )
     assert fresh["carry_forward"] is None
+
+
+async def test_worker_recursion_limit_tracks_config_worker_budget(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The worker subgraph's recursion_limit is sized from the live config worker
+    budget (2 * max_llm_calls + 3), not run_worker's shipped default. Drives the
+    graph-side path (run_round_node -> run_round -> run_worker) with worker
+    max_llm_calls set to a non-default 40 and captures the config handed to
+    worker.ainvoke. Reads 27 (the default) today; 83 after the wiring."""
+    captured: list[object] = []
+
+    class _CapturingWorker:
+        async def ainvoke(self, state: AgentState, config: object = None) -> AgentState:
+            captured.append(config)
+            return {
+                "messages": [
+                    HumanMessage(content="q"),
+                    AIMessage(content='{"content": "done", "uncovered": []}'),
+                ],
+                "status_updates": [],
+                "correlation_id": "e2e",
+                "budget_usage": {"llm_calls": 1, "tool_calls": 0, "total_tokens": 10},
+                "sources": [],
+            }
+
+    monkeypatch.setattr(
+        "golem.agent.research.graph.build_research_worker",
+        lambda registry, admission, config: _CapturingWorker(),
+    )
+
+    # A research config whose worker call budget is a non-default 40.
+    base = _config()
+    limits = base.limits
+    assert isinstance(limits, ResearchLimits)
+    limits40 = limits.model_copy(
+        update={"worker": limits.worker.model_copy(update={"max_llm_calls": 40})}
+    )
+    config = base.model_copy(update={"limits": limits40})
+
+    admission = FakeAdmission(
+        [
+            AIMessage(content=_plan_one()),  # decompose -> plan (one subtask)
+            AIMessage(content='{"kind": "done"}'),  # assess -> done
+            AIMessage(content="report"),  # synthesize
+        ]
+    )
+    graph = build_research_graph(ToolRegistry(), admission, config)  # type: ignore[arg-type]
+
+    run_config = {
+        "configurable": {"thread_id": "e2e"},
+        "recursion_limit": research_recursion_limit(limits40),
+    }
+    await graph.ainvoke(_initial_state(), config=run_config)
+
+    assert len(captured) == 1
+    worker_config = captured[0]
+    assert isinstance(worker_config, dict)
+    assert worker_config.get("recursion_limit") == 2 * 40 + 3  # 83
 
 
 async def test_supervisor_and_worker_status_reach_one_stream() -> None:

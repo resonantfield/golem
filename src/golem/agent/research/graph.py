@@ -333,6 +333,7 @@ async def run_round(
     worker: Any,  # noqa: ANN401 -- the compiled worker graph from build_research_worker
     admission: AdmissionRouter,
     writer: StreamWriter,
+    limits: ResearchLimits,
 ) -> dict[str, Any]:  # noqa: ANN401 -- LangGraph partial-state update
     """Dispatch one round of workers and barrier on their findings.
 
@@ -348,6 +349,8 @@ async def run_round(
         worker: The compiled worker graph reused across rounds.
         admission: The admission router (passed to workers for repair calls).
         writer: The run's status writer, threaded to each worker.
+        limits: The research topology's nested limits; the worker call budget
+            sizes each worker's recursion_limit.
 
     Returns:
         A partial state update appending ``findings`` and incrementing ``round``.
@@ -374,6 +377,7 @@ async def run_round(
             correlation_id=state["correlation_id"],
             project_context=state["golem_md"] or None,
             status_writer=writer,
+            worker_max_llm_calls=limits.worker.max_llm_calls,
         )
         for subtask, subtask_id in dispatched
     ]
@@ -629,7 +633,9 @@ def build_research_graph(
         return await decompose(state, admission=admission, limits=limits, emitter=emitter)
 
     async def run_round_node(state: ResearchState, writer: StreamWriter) -> dict[str, Any]:  # noqa: ANN401
-        return await run_round(state, worker=worker, admission=admission, writer=writer)
+        return await run_round(
+            state, worker=worker, admission=admission, writer=writer, limits=limits
+        )
 
     async def assess_node(state: ResearchState, writer: StreamWriter) -> dict[str, Any]:  # noqa: ANN401
         emitter = _supervisor_emitter(writer, state["correlation_id"])
