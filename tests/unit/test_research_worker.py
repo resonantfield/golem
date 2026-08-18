@@ -14,8 +14,10 @@ from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, System
 from pydantic import BaseModel
 
 from golem.agent.nodes import _BUDGET_EXHAUSTED_KEY
+from golem.agent.prompts import assemble_system_prompt
 from golem.agent.research.models import Finding, FindingStatus, Source, SubtaskSpec
 from golem.agent.research.worker import (
+    WORKER_SYSTEM_PROMPT,
     _derive_status,
     _parse_worker_result,
     build_research_worker,
@@ -170,6 +172,25 @@ def _final_state(*, last: AIMessage, sources: list[Source]) -> AgentState:
         "budget_usage": {"llm_calls": 1, "tool_calls": 0, "total_tokens": 10},
         "sources": sources,
     }
+
+
+# ---------------------------------------------------------------------------
+# Worker system prompt contract
+# ---------------------------------------------------------------------------
+
+
+def test_worker_prompt_carries_conclude_when_ready_contract() -> None:
+    """The assembled worker prompt carries the conclude-when-ready contract and
+    the budget-awareness line, and no longer tells the worker to attempt fully."""
+    prompt = assemble_system_prompt(WORKER_SYSTEM_PROMPT, project_context=None)
+    assert "Conclude and report as soon as you can usefully address" in prompt
+    assert "diminishing returns" in prompt
+    assert "beats exhaustive coverage" in prompt
+    assert "List anything you did not cover in the `uncovered` field" in prompt
+    assert "Your tool and token budget is limited" in prompt
+    assert "favor concluding over marginal additional searches" in prompt
+    # The suppress-conclusion instruction is gone.
+    assert "Attempt the subtask fully before reporting" not in prompt
 
 
 # ---------------------------------------------------------------------------
