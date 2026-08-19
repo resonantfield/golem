@@ -49,6 +49,40 @@ def deepseek_config() -> BackendConfig:
     )
 
 
+def test_build_payload_carries_structured_output_when_supported() -> None:
+    """The request carries the schema only when the backend declares support."""
+    schema = {"type": "object", "properties": {"content": {"type": "string"}}}
+    supported = LLMClient(
+        name="tr",
+        config=BackendConfig(
+            url=BASE_URL,
+            model_name="m",
+            capabilities=frozenset({"text"}),
+            server_type="vllm",
+            supports_structured_output=True,
+        ),
+    )
+    payload = supported._build_payload(  # noqa: SLF001 -- assert the wired request body
+        [HumanMessage(content="q")], None, 0.2, 3000, schema
+    )
+    assert payload["structured_outputs"] == {"json": schema}
+
+    unsupported = LLMClient(
+        name="spark",
+        config=BackendConfig(
+            url=BASE_URL,
+            model_name="m",
+            capabilities=frozenset({"text"}),
+            server_type="llama-server",
+            supports_structured_output=False,
+        ),
+    )
+    payload_omitted = unsupported._build_payload(  # noqa: SLF001
+        [HumanMessage(content="q")], None, 0.2, 3000, schema
+    )
+    assert "structured_outputs" not in payload_omitted
+
+
 def test_client_timeout_reflects_config_value() -> None:
     """The client's httpx timeout comes from the backend config, not a constant."""
     config = BackendConfig(

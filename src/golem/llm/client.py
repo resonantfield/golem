@@ -158,6 +158,7 @@ class LLMClient:
         tools: list[ToolSchema] | None,
         temperature: float,
         max_tokens: int | None,
+        structured_output: dict[str, Any] | None = None,
         stream: bool = False,
     ) -> _JsonDict:
         """Assemble the OpenAI-compatible chat completion request body.
@@ -167,6 +168,9 @@ class LLMClient:
             tools: Optional tool schemas to bind.
             temperature: Sampling temperature.
             max_tokens: Optional cap on generated tokens.
+            structured_output: Optional JSON schema; carried as the vLLM
+                ``structured_outputs`` request parameter only when this backend
+                declares ``supports_structured_output``.
             stream: Whether to request a streaming response.
 
         Returns:
@@ -182,6 +186,8 @@ class LLMClient:
             payload["max_tokens"] = max_tokens
         if tools:
             payload["tools"] = [t.model_dump() for t in tools]
+        if structured_output is not None and self._config.supports_structured_output:
+            payload["structured_outputs"] = {"json": structured_output}
         return payload
 
     def _extract_reasoning(self, content: str) -> tuple[str, str | None]:
@@ -255,6 +261,7 @@ class LLMClient:
         tools: list[ToolSchema] | None = None,
         temperature: float = 0.7,
         max_tokens: int | None = None,
+        structured_output: dict[str, Any] | None = None,
     ) -> tuple[AIMessage, TokenUsage]:
         """Send a chat completion request and return the full response.
 
@@ -263,6 +270,9 @@ class LLMClient:
             tools: Optional tools to make available to the model.
             temperature: Sampling temperature.
             max_tokens: Optional cap on generated tokens.
+            structured_output: Optional JSON schema constraining the response.
+                Applied to the request only when this backend declares
+                ``supports_structured_output``; otherwise ignored.
 
         Returns:
             Tuple of ``(AIMessage, TokenUsage)``.
@@ -272,7 +282,7 @@ class LLMClient:
             LLMClientError: If the server returns an HTTP error.
         """
         url = f"{self._config.url}/chat/completions"
-        payload = self._build_payload(messages, tools, temperature, max_tokens)
+        payload = self._build_payload(messages, tools, temperature, max_tokens, structured_output)
         logger.debug("chat request", extra={"backend": self._name})
 
         try:

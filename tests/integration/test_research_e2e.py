@@ -45,6 +45,7 @@ class FakeAdmission:
         deadline: float,
         temperature: float = 0.7,
         max_tokens: int | None = None,
+        structured_output: object = None,
     ) -> tuple[AIMessage, TokenUsage]:
         self.calls.append((role, list(messages)))
         return self._responses.pop(0), TokenUsage(total_tokens=5)
@@ -114,7 +115,8 @@ async def test_research_run_produces_a_report() -> None:
     admission = FakeAdmission(
         [
             AIMessage(content=_plan_one()),  # decompose -> plan, one subtask
-            AIMessage(content='{"content": "found some X", "uncovered": []}'),  # worker
+            AIMessage(content="draft loop message"),  # worker loop call (natural end)
+            AIMessage(content='{"content": "found some X", "uncovered": []}'),  # worker finalize
             AIMessage(content='{"kind": "done"}'),  # assess -> done
             AIMessage(content="Here is the final report on X."),  # synthesize
         ]
@@ -126,8 +128,8 @@ async def test_research_run_produces_a_report() -> None:
     assert result["messages"][-1].content == "Here is the final report on X."
     assert result["report"] == "Here is the final report on X."
     assert len(result["findings"]) == 1
-    # Supervisor calls: decompose, assess, synthesize. The worker call is the
-    # fourth scripted response, so all four were consumed.
+    # Supervisor: decompose, assess, synthesize; worker: one loop call + one
+    # finalize call. All five scripted responses were consumed.
     assert admission._responses == []  # noqa: SLF001 -- assert the script was exhausted
 
 
@@ -160,6 +162,7 @@ async def test_continuation_round_trip_seeds_from_a_limit_stopped_report() -> No
     phase1 = FakeAdmission(
         [
             AIMessage(content=_plan_one("alpha")),
+            AIMessage(content="draft"),  # worker loop call
             AIMessage(content='{"content": "found X", "uncovered": ["the Y angle is open"]}'),
             AIMessage(content="Partial report on X. The Y angle remains open."),
         ]
@@ -194,7 +197,8 @@ async def test_continuation_round_trip_seeds_from_a_limit_stopped_report() -> No
     phase2 = FakeAdmission(
         [
             AIMessage(content=_plan_one("beta")),
-            AIMessage(content='{"content": "covered Y", "uncovered": []}'),
+            AIMessage(content="draft"),  # worker loop call
+            AIMessage(content='{"content": "covered Y", "uncovered": []}'),  # worker finalize
             AIMessage(content='{"kind": "done"}'),
             AIMessage(content="Final report covering X and Y."),
         ]
@@ -270,6 +274,7 @@ async def test_worker_recursion_limit_tracks_config_worker_budget(
     admission = FakeAdmission(
         [
             AIMessage(content=_plan_one()),  # decompose -> plan (one subtask)
+            AIMessage(content='{"content": "x", "uncovered": []}'),  # worker finalize call
             AIMessage(content='{"kind": "done"}'),  # assess -> done
             AIMessage(content="report"),  # synthesize
         ]
@@ -292,7 +297,8 @@ async def test_supervisor_and_worker_status_reach_one_stream() -> None:
     admission = FakeAdmission(
         [
             AIMessage(content=_plan_one("alpha")),
-            AIMessage(content='{"content": "found some X", "uncovered": []}'),
+            AIMessage(content="draft"),  # worker loop call
+            AIMessage(content='{"content": "found some X", "uncovered": []}'),  # worker finalize
             AIMessage(content='{"kind": "done"}'),
             AIMessage(content="The report."),
         ]

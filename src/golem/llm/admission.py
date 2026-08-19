@@ -19,7 +19,7 @@ acquire when a different backend frees first.
 import asyncio
 import logging
 from collections.abc import Mapping, Sequence
-from typing import Literal, NoReturn
+from typing import Any, Literal, NoReturn
 
 import httpx
 from langchain_core.messages import AIMessage, BaseMessage
@@ -166,6 +166,7 @@ class AdmissionRouter:
         deadline: float,
         temperature: float = 0.7,
         max_tokens: int | None = None,
+        structured_output: dict[str, Any] | None = None,
     ) -> tuple[AIMessage, TokenUsage]:
         """Run one LLM call for a role through placement, admission, and failover.
 
@@ -184,6 +185,9 @@ class AdmissionRouter:
                 bounded by. The call itself is not interrupted once admitted.
             temperature: Sampling temperature.
             max_tokens: Optional cap on generated tokens.
+            structured_output: Optional JSON schema forwarded to the client as a
+                structured-output constraint; the client applies it only on a
+                backend that declares support.
 
         Returns:
             Tuple of ``(AIMessage, TokenUsage)`` from the chosen backend.
@@ -204,6 +208,7 @@ class AdmissionRouter:
                     tools,
                     temperature=temperature,
                     max_tokens=max_tokens,
+                    structured_output=structured_output,
                 )
             except LLMTimeoutError as exc:
                 # A call timeout is ambiguous: the backend may be dead, stalled,

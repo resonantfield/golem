@@ -29,6 +29,9 @@ backends:
     model_name: "your-worker-model-id"
     capabilities: [text, reasoning]
     server_type: vllm
+    # vLLM honors a JSON-schema structured-output constraint (worker finalize);
+    # llama-server does not, so it relies on the tolerant parser.
+    supports_structured_output: true
     max_context_tokens: 131072
     max_predict_tokens: 32768
     reasoning_format: "deepseek"

@@ -50,6 +50,11 @@ class BackendConfig(BaseModel):
             this backend, in seconds. Sized for long local generations; raise it
             for slow backends. Superseded by stall-based timeouts in a future
             change.
+        supports_structured_output: Whether this backend honors a JSON-schema
+            structured-output constraint on the request (e.g. vLLM's
+            ``structured_outputs`` parameter). When false, structured-output
+            requests are issued without the constraint and callers rely on
+            tolerant parsing.
     """
 
     url: str
@@ -62,6 +67,7 @@ class BackendConfig(BaseModel):
     reasoning_format: str | None = None
     slots: int = 1
     llm_request_timeout_seconds: float = 900.0
+    supports_structured_output: bool = False
 
 
 class TopologyLimits(BaseModel):

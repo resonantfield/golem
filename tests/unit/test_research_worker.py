@@ -13,18 +13,20 @@ import pytest
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, SystemMessage
 from pydantic import BaseModel
 
-from golem.agent.nodes import _BUDGET_EXHAUSTED_KEY
 from golem.agent.prompts import assemble_system_prompt
-from golem.agent.research.models import Finding, FindingStatus, Source, SubtaskSpec
+from golem.agent.research.models import Finding, FindingStatus, Source, SubtaskSpec, WorkerResult
 from golem.agent.research.worker import (
+    _NUDGE_TEXT,
     WORKER_SYSTEM_PROMPT,
     _derive_status,
+    _nudge_for,
     _parse_worker_result,
+    _trim_transcript,
     build_research_worker,
     run_worker,
 )
 from golem.agent.state import AgentState
-from golem.config import ResearchLimits, ResearchRoleBudget, TopologyConfig
+from golem.config import ResearchLimits, ResearchRoleBudget, TopologyConfig, TopologyLimits
 from golem.exceptions import BackendsExhaustedError
 from golem.llm.models import TokenUsage
 from golem.status import StatusEvent
@@ -64,6 +66,7 @@ class FakeAdmission:
         deadline: float,
         temperature: float = 0.7,
         max_tokens: int | None = None,
+        structured_output: object = None,
     ) -> tuple[AIMessage, TokenUsage]:
         self.calls.append((role, list(messages)))
         return self._responses.pop(0), TokenUsage()
@@ -109,6 +112,27 @@ class _FakeFetch(BaseTool[_NoArgs]):
         )
 
 
+class _CountingFetch(BaseTool[_NoArgs]):
+    """A fetch_webpage stand-in that counts how many times it is executed."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.calls = 0
+
+    @property
+    def metadata(self) -> ToolMetadata:
+        return ToolMetadata(
+            name="fetch_webpage",
+            description="counting fetch",
+            args_schema=_NoArgs,
+            tags=frozenset({"research"}),
+        )
+
+    async def execute(self, args: _NoArgs, emitter: Any) -> ToolResult:  # noqa: ANN401
+        self.calls += 1
+        return ToolResult(success=True, data="page content", sources=[])
+
+
 class _StubWorker:
     """A compiled-graph stand-in whose ainvoke returns a fixed final state."""
 
@@ -131,7 +155,13 @@ class _RaisingWorker:
 # ---------------------------------------------------------------------------
 
 
-def _research_config(*, stream_thinking: bool = False) -> TopologyConfig:
+def _research_config(
+    *,
+    stream_thinking: bool = False,
+    worker_max_llm_calls: int = 12,
+    worker_max_tool_calls: int = 20,
+    worker_max_total_tokens: int = 32000,
+) -> TopologyConfig:
     return TopologyConfig(
         display_name="Research",
         builder="research",
@@ -141,7 +171,11 @@ def _research_config(*, stream_thinking: bool = False) -> TopologyConfig:
             supervisor=ResearchRoleBudget(
                 max_llm_calls=20, max_tool_calls=0, max_total_tokens=120000
             ),
-            worker=ResearchRoleBudget(max_llm_calls=12, max_tool_calls=20, max_total_tokens=32000),
+            worker=ResearchRoleBudget(
+                max_llm_calls=worker_max_llm_calls,
+                max_tool_calls=worker_max_tool_calls,
+                max_total_tokens=worker_max_total_tokens,
+            ),
             max_workers=9,
             max_rounds=4,
             max_wall_clock_seconds=600,
@@ -281,22 +315,49 @@ def test_parse_worker_result_tolerates_fence_and_prose() -> None:
     assert prosed.content == "b"
 
 
-async def test_run_worker_repairs_a_malformed_final_message() -> None:
+def test_parse_worker_result_contains_json_errors_and_prose_wraps() -> None:
+    """Red-first: today the parser raises on brace-y non-JSON (a JSONDecodeError
+    the strict path lets escape); the tolerant parser must contain every parse
+    error and prose-wrap, never raising."""
+    # An unterminated object: json.loads/model_validate_json raise on this.
+    result = _parse_worker_result("Findings: the value is { unterminated and no close")
+    assert isinstance(result, WorkerResult)
+    assert "unterminated" in result.content  # prose preserved, not lost to a raise
+
+
+def test_parse_worker_result_first_brace_to_matching_brace() -> None:
+    """Brace extraction takes the first object, not first-brace-to-last-brace."""
+    text = 'noise {"content": "x", "uncovered": []} trailing {ignored} more'
+    result = _parse_worker_result(text)
+    assert result.content == "x"
+
+
+def test_parse_worker_result_prose_fallback_and_empty() -> None:
+    prose = _parse_worker_result("just a plain-language finding, no json at all")
+    assert prose.content == "just a plain-language finding, no json at all"
+    assert prose.uncovered == []
+    empty = _parse_worker_result("   ")
+    assert empty.content == ""
+
+
+async def test_run_worker_finalize_output_prose_wraps() -> None:
+    # If finalize returns prose (not JSON), the tolerant parser wraps it as content
+    # (no separate repair call). A prose finding is a finding.
     stub = _StubWorker(
         _final_state(
-            last=AIMessage(content="sorry, no JSON here"),
+            last=AIMessage(content="draft notes"),
             sources=[Source(url=SOURCE_URL, title="Article")],
         )
     )
-    admission = FakeAdmission([AIMessage(content='{"content": "repaired", "uncovered": []}')])
+    admission = FakeAdmission([AIMessage(content="Here is my finding in plain prose.")])
 
     finding = await run_worker(
         SUBTASK, "s1", worker=stub, admission=admission, deadline=_dl(), correlation_id="c"
     )
 
-    assert finding.content == "repaired"
+    assert finding.content == "Here is my finding in plain prose."
     assert finding.status is FindingStatus.OK  # content + a source, no uncovered
-    assert len(admission.calls) == 1  # exactly one repair attempt
+    assert len(admission.calls) == 1  # one finalize call, no repair
 
 
 class _CapturingWorker:
@@ -323,7 +384,8 @@ async def test_run_worker_sets_worker_sized_recursion_limit() -> None:
         SUBTASK,
         "s1",
         worker=worker,
-        admission=FakeAdmission([]),
+        # One response for the finalize call every worker now makes.
+        admission=FakeAdmission([AIMessage(content='{"content": "x", "uncovered": []}')]),
         deadline=_dl(),
         correlation_id="c",
     )
@@ -342,50 +404,64 @@ async def test_run_worker_sets_worker_sized_recursion_limit() -> None:
 
 def test_derive_status_ok() -> None:
     src = [Source(url=SOURCE_URL)]
-    assert _derive_status("answer", src, [], errored=False) is FindingStatus.OK
+    assert _derive_status("answer", src, [], errored=False, stopped=False) is FindingStatus.OK
 
 
 def test_derive_status_partial_on_uncovered() -> None:
     src = [Source(url=SOURCE_URL)]
-    assert _derive_status("answer", src, ["a gap"], errored=False) is FindingStatus.PARTIAL
+    got = _derive_status("answer", src, ["a gap"], errored=False, stopped=False)
+    assert got is FindingStatus.PARTIAL
+
+
+def test_derive_status_partial_on_stopped() -> None:
+    # A budget/deadline/headroom-stopped worker with content and sources is PARTIAL.
+    src = [Source(url=SOURCE_URL)]
+    assert _derive_status("answer", src, [], errored=False, stopped=True) is FindingStatus.PARTIAL
 
 
 def test_derive_status_empty_without_content_or_sources() -> None:
     src = [Source(url=SOURCE_URL)]
-    assert _derive_status("", src, [], errored=False) is FindingStatus.EMPTY
-    assert _derive_status("answer", [], [], errored=False) is FindingStatus.EMPTY
+    assert _derive_status("", src, [], errored=False, stopped=False) is FindingStatus.EMPTY
+    assert _derive_status("answer", [], [], errored=False, stopped=False) is FindingStatus.EMPTY
 
 
-def test_derive_status_errored_takes_precedence() -> None:
+def test_derive_status_errored_only_when_no_content_recovered() -> None:
     src = [Source(url=SOURCE_URL)]
-    assert _derive_status("answer", src, [], errored=True) is FindingStatus.ERRORED
+    # A failure that still recovered content is not ERRORED (content wins).
+    assert _derive_status("answer", src, [], errored=True, stopped=True) is FindingStatus.PARTIAL
+    # A failure with nothing recovered is ERRORED.
+    assert _derive_status("", src, [], errored=True, stopped=True) is FindingStatus.ERRORED
 
 
 async def test_run_worker_ok_finding_end_to_end() -> None:
+    # Natural end (a final message with no tool calls) then finalize: the finalize
+    # call produces the content; content + sources + no uncovered + not stopped -> OK.
     stub = _StubWorker(
         _final_state(
-            last=AIMessage(content='{"content": "the answer", "uncovered": []}'),
+            last=AIMessage(content="draft: I believe the answer is X"),
             sources=[Source(url=SOURCE_URL, title="Article")],
         )
     )
+    admission = FakeAdmission([AIMessage(content='{"content": "the answer", "uncovered": []}')])
     finding = await run_worker(
-        SUBTASK, "s1", worker=stub, admission=FakeAdmission([]), deadline=_dl(), correlation_id="c"
+        SUBTASK, "s1", worker=stub, admission=admission, deadline=_dl(), correlation_id="c"
     )
     assert finding.status is FindingStatus.OK
-    assert finding.content == "the answer"
+    assert finding.content == "the answer"  # from the finalize consolidation
     assert finding.subtask_id == "s1"
     assert finding.subtask == SUBTASK.objective
+    assert len(admission.calls) == 1  # exactly one finalize call, no repair
 
 
 async def test_run_worker_partial_finding_end_to_end() -> None:
     stub = _StubWorker(
-        _final_state(
-            last=AIMessage(content='{"content": "partial", "uncovered": ["a gap"]}'),
-            sources=[Source(url=SOURCE_URL)],
-        )
+        _final_state(last=AIMessage(content="draft"), sources=[Source(url=SOURCE_URL)])
+    )
+    admission = FakeAdmission(
+        [AIMessage(content='{"content": "partial", "uncovered": ["a gap"]}')]
     )
     finding = await run_worker(
-        SUBTASK, "s1", worker=stub, admission=FakeAdmission([]), deadline=_dl(), correlation_id="c"
+        SUBTASK, "s1", worker=stub, admission=admission, deadline=_dl(), correlation_id="c"
     )
     assert finding.status is FindingStatus.PARTIAL
     assert finding.uncovered == ["a gap"]
@@ -434,17 +510,183 @@ async def test_worker_containment_logs_the_cause_with_traceback(
     assert record.error_type == "BackendsExhaustedError"
 
 
-async def test_budget_stop_with_no_content_is_errored_but_keeps_sources() -> None:
-    budget_msg = AIMessage(
-        content="I have reached the maximum number of LLM calls for this request.",
-        additional_kwargs={_BUDGET_EXHAUSTED_KEY: True},
+async def test_budget_stopped_worker_is_partial_with_content_and_sources() -> None:
+    # A worker cut short mid-turn (the loop's last message still has pending tool
+    # calls) is stopped, not naturally ended. Finalize consolidates what it read;
+    # the finding is PARTIAL with content and sources, not ERRORED with content
+    # dropped (the restored M2 intent).
+    cut_off = AIMessage(content="", tool_calls=[{"name": "fetch_webpage", "args": {}, "id": "t9"}])
+    stub = _StubWorker(_final_state(last=cut_off, sources=[Source(url=SOURCE_URL)]))
+    admission = FakeAdmission(
+        [AIMessage(content='{"content": "what I found so far", "uncovered": ["the rest"]}')]
     )
-    stub = _StubWorker(_final_state(last=budget_msg, sources=[Source(url=SOURCE_URL)]))
 
     finding = await run_worker(
-        SUBTASK, "s1", worker=stub, admission=FakeAdmission([]), deadline=_dl(), correlation_id="c"
+        SUBTASK, "s1", worker=stub, admission=admission, deadline=_dl(), correlation_id="c"
     )
 
-    assert finding.status is FindingStatus.ERRORED
-    assert finding.content == ""
+    assert finding.status is FindingStatus.PARTIAL
+    assert finding.content == "what I found so far"
     assert [str(s.url) for s in finding.sources] == [SOURCE_URL]
+
+
+class _RaisingAdmission:
+    """Returns scripted messages, then raises BackendsExhaustedError on every call."""
+
+    def __init__(self, responses: list[AIMessage]) -> None:
+        self._responses = list(responses)
+        self.calls: list[str] = []
+
+    async def chat(
+        self,
+        role: str,
+        messages: list[BaseMessage],
+        *,
+        tools: object = None,
+        deadline: float,
+        temperature: float = 0.7,
+        max_tokens: int | None = None,
+        structured_output: object = None,
+    ) -> tuple[AIMessage, TokenUsage]:
+        self.calls.append(role)
+        if self._responses:
+            return self._responses.pop(0), TokenUsage()
+        raise BackendsExhaustedError("backend down")
+
+
+def _tool_call_message(tool: str = "fetch_webpage", n: int = 1) -> AIMessage:
+    return AIMessage(
+        content="",
+        tool_calls=[{"name": tool, "args": {}, "id": f"t{i}"} for i in range(n)],
+    )
+
+
+async def test_sources_preserved_when_loop_and_finalize_fail() -> None:
+    """Red-first: today a loop-call raise drops gathered sources; the contained
+    loop + salvage keeps them, and a total finalize failure with no content is
+    ERRORED but still carries the sources it read."""
+    registry = ToolRegistry()
+    registry.register(_FakeFetch())
+    # call 1 -> a fetch (accumulates a source); call 2 and the finalize call raise.
+    admission = _RaisingAdmission([_tool_call_message()])
+    worker = build_research_worker(registry, admission, _research_config())
+
+    finding = await run_worker(
+        SUBTASK, "s1", worker=worker, admission=admission, deadline=_dl(), correlation_id="c"
+    )
+
+    assert finding.status is FindingStatus.ERRORED  # nothing usable recovered
+    assert [str(s.url) for s in finding.sources] == [SOURCE_URL]  # sources survived the raise
+
+
+async def test_tool_budget_routes_to_finalize() -> None:
+    """Red-first: today the tool-call budget does not stop the worker (it loops to
+    a recursion error); the router terminates at the tool budget and finalizes."""
+    registry = ToolRegistry()
+    registry.register(_FakeFetch())
+    # A model that only ever calls tools, never volunteering a final message.
+    admission = FakeAdmission([_tool_call_message() for _ in range(30)])
+    worker = build_research_worker(registry, admission, _research_config(worker_max_tool_calls=1))
+
+    finding = await run_worker(
+        SUBTASK, "s1", worker=worker, admission=admission, deadline=_dl(), correlation_id="c"
+    )
+
+    assert isinstance(finding, Finding)  # a finding, not a runaway loop / recursion error
+    assert len(admission.calls) <= 3  # one tool batch then finalize, not a loop
+
+
+async def test_remaining_steps_floor_routes_to_finalize() -> None:
+    """Red-first: today a worker at the recursion ceiling raises GraphRecursionError;
+    the RemainingSteps floor routes to finalize first so it still yields a finding."""
+    registry = ToolRegistry()
+    registry.register(_FakeFetch())
+    admission = FakeAdmission([_tool_call_message() for _ in range(30)])
+    worker = build_research_worker(registry, admission, _research_config())
+
+    # A small recursion budget (2 * 2 + 3 = 7): the floor must fire before it.
+    finding = await run_worker(
+        SUBTASK,
+        "s1",
+        worker=worker,
+        admission=admission,
+        deadline=_dl(),
+        correlation_id="c",
+        worker_max_llm_calls=2,
+    )
+
+    assert isinstance(finding, Finding)  # a finding at the ceiling, not a raise
+
+
+async def test_batch_aware_tool_budget_does_not_overshoot() -> None:
+    """Red-first: today a 4-call tool batch near the limit executes and overshoots;
+    the batch-aware router finalizes instead of running the batch."""
+    registry = ToolRegistry()
+    counter = _CountingFetch()
+    registry.register(counter)
+    # First model turn requests a batch of 4 tool calls; tool budget is 3.
+    admission = FakeAdmission(
+        [
+            _tool_call_message(n=4),
+            AIMessage(content='{"content": "done", "uncovered": []}'),
+        ]
+    )
+    worker = build_research_worker(registry, admission, _research_config(worker_max_tool_calls=3))
+
+    await run_worker(
+        SUBTASK, "s1", worker=worker, admission=admission, deadline=_dl(), correlation_id="c"
+    )
+
+    assert counter.calls == 0  # the overshooting batch was never executed
+
+
+# ---------------------------------------------------------------------------
+# Finalize call: transcript trim, nudge, status event
+# ---------------------------------------------------------------------------
+
+
+def test_trim_transcript_keeps_seed_and_newest() -> None:
+    seed = [SystemMessage(content="SYSTEM-SEED"), HumanMessage(content="SUBTASK-SEED")]
+    middle = [AIMessage(content="x" * 50) for _ in range(4)]
+    newest = AIMessage(content="NEWEST-RESULT")
+    transcript: list[BaseMessage] = [*seed, *middle, newest]
+
+    trimmed = _trim_transcript(transcript, char_budget=60)
+
+    texts = [m.content for m in trimmed]
+    assert "SYSTEM-SEED" in texts and "SUBTASK-SEED" in texts  # seed preserved
+    assert "NEWEST-RESULT" in texts  # newest preserved
+    assert len(trimmed) < len(transcript)  # middle dropped
+    # An under-budget transcript is returned unchanged.
+    assert _trim_transcript(seed, char_budget=10_000) == seed
+
+
+def test_nudge_fires_at_headroom_thresholds() -> None:
+    limits = TopologyLimits(max_llm_calls=12, max_tool_calls=20, max_total_tokens=32000)
+    one_left = {"llm_calls": 11, "tool_calls": 0, "total_tokens": 0}
+    tokens_low = {"llm_calls": 0, "tool_calls": 0, "total_tokens": 21000}  # 11000 < 12000 floor
+    ample = {"llm_calls": 0, "tool_calls": 0, "total_tokens": 0}
+    assert _nudge_for(one_left, limits) == _NUDGE_TEXT
+    assert _nudge_for(tokens_low, limits) == _NUDGE_TEXT
+    assert _nudge_for(ample, limits) is None
+
+
+async def test_finalize_emits_writing_up_findings_under_worker_label() -> None:
+    events: list[StatusEvent] = []
+    stub = _StubWorker(
+        _final_state(last=AIMessage(content="draft"), sources=[Source(url=SOURCE_URL)])
+    )
+    admission = FakeAdmission([AIMessage(content='{"content": "c", "uncovered": []}')])
+
+    await run_worker(
+        SUBTASK,
+        "s1",
+        worker=stub,
+        admission=admission,
+        deadline=_dl(),
+        correlation_id="c",
+        status_writer=events.append,
+    )
+
+    assert any("Writing up findings" in e.summary for e in events)
+    assert all(e.agent_name == "Researcher:climate" for e in events)

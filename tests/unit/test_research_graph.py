@@ -61,6 +61,7 @@ class FakeAdmission:
         deadline: float,
         temperature: float = 0.7,
         max_tokens: int | None = None,
+        structured_output: object = None,
     ) -> tuple[AIMessage, TokenUsage]:
         self.calls.append((role, list(messages)))
         return self._responses.pop(0), TokenUsage(total_tokens=7)
