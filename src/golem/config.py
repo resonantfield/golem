@@ -119,6 +119,13 @@ class ResearchLimits(BaseModel):
         max_rounds: Iteration depth cap.
         max_wall_clock_seconds: Master wall-clock stop for the whole run.
         max_call_retries: Failover attempts per failed LLM call.
+        supervisor_stall_timeout_seconds: Liveness bound for a streaming
+            supervisor call: the maximum silence (seconds since the last token
+            event) tolerated before the stream is aborted as stalled. Healthy
+            Spark decode is ~16.8 tok/s, so 90s of silence is far beyond any
+            healthy inter-token gap while legitimate generations run 5+ minutes.
+            This is a liveness bound, not a duration cap: a call that keeps
+            emitting tokens never trips it.
     """
 
     model_config = ConfigDict(extra="forbid")
@@ -129,6 +136,7 @@ class ResearchLimits(BaseModel):
     max_rounds: int
     max_wall_clock_seconds: int
     max_call_retries: int
+    supervisor_stall_timeout_seconds: float = 90.0
 
 
 class TopologyConfig(BaseModel):

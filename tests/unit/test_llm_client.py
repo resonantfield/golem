@@ -3,8 +3,10 @@
 HTTP responses are mocked with respx so no real server is needed.
 """
 
+import asyncio
 import json
 import logging
+from collections.abc import AsyncIterator
 from typing import Any
 
 import httpx
@@ -13,7 +15,7 @@ import respx
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
 
 from golem.config import BackendConfig
-from golem.exceptions import LLMClientError, LLMTimeoutError
+from golem.exceptions import LLMClientError, LLMStallError, LLMTimeoutError
 from golem.health.models import HealthReason, HealthState
 from golem.llm.client import LLMClient
 from golem.llm.models import ToolSchema
@@ -480,3 +482,313 @@ def test_mark_unavailable_sets_health_without_network(client: LLMClient) -> None
 def test_mark_unavailable_defaults_to_unreachable(client: LLMClient) -> None:
     client.mark_unavailable()
     assert client.health.reason is HealthReason.UNREACHABLE
+
+
+# ---------------------------------------------------------------------------
+# Streaming supervisor path (stall-bounded aggregation) -- section 1
+# ---------------------------------------------------------------------------
+
+
+def _sse(obj: dict[str, Any]) -> bytes:
+    """Encode one OpenAI-style streaming chunk as an SSE ``data:`` frame."""
+    return f"data: {json.dumps(obj)}\n\n".encode()
+
+
+_SSE_DONE = b"data: [DONE]\n\n"
+
+
+class _DelayedSSEStream(httpx.AsyncByteStream):
+    """An async byte stream that yields SSE frames with per-frame delays.
+
+    The delay before a frame lets a test open a silence gap the client's stall
+    clock must catch; ``asyncio.sleep`` is cancelled cleanly when the client
+    aborts the stall.
+    """
+
+    def __init__(self, frames: list[bytes], gaps: list[float]) -> None:
+        self._frames = frames
+        self._gaps = gaps
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        for gap, frame in zip(self._gaps, self._frames, strict=True):
+            if gap:
+                await asyncio.sleep(gap)
+            yield frame
+
+    async def aclose(self) -> None:
+        return None
+
+
+def _stream_response(frames: list[bytes], gaps: list[float] | None = None) -> httpx.Response:
+    """Build a streaming SSE response, optionally pacing frames with gaps."""
+    gaps = gaps if gaps is not None else [0.0] * len(frames)
+    return httpx.Response(
+        200,
+        headers={"content-type": "text/event-stream"},
+        stream=_DelayedSSEStream(frames, gaps),
+    )
+
+
+@respx.mock
+async def test_streaming_aggregates_content_only(deepseek_client: LLMClient) -> None:
+    frames = [
+        _sse({"choices": [{"delta": {"content": "Hel"}, "finish_reason": None}]}),
+        _sse({"choices": [{"delta": {"content": "lo"}, "finish_reason": "stop"}]}),
+        _sse(
+            {
+                "choices": [],
+                "usage": {"prompt_tokens": 3, "completion_tokens": 2, "total_tokens": 5},
+            }
+        ),
+        _SSE_DONE,
+    ]
+    respx.post(COMPLETIONS_URL).mock(return_value=_stream_response(frames))
+
+    msg, usage = await deepseek_client.chat(
+        [HumanMessage(content="hi")], stall_timeout_seconds=5.0
+    )
+
+    assert msg.content == "Hello"
+    assert "reasoning_content" not in msg.additional_kwargs
+    assert msg.tool_calls == []
+    assert (usage.prompt_tokens, usage.completion_tokens, usage.total_tokens) == (3, 2, 5)
+
+
+@respx.mock
+async def test_streaming_aggregates_reasoning_and_content(deepseek_client: LLMClient) -> None:
+    frames = [
+        _sse({"choices": [{"delta": {"reasoning_content": "let me "}}]}),
+        _sse({"choices": [{"delta": {"reasoning_content": "think"}}]}),
+        _sse({"choices": [{"delta": {"content": "The answer."}, "finish_reason": "stop"}]}),
+        _sse({"choices": [], "usage": {"total_tokens": 9}}),
+        _SSE_DONE,
+    ]
+    respx.post(COMPLETIONS_URL).mock(return_value=_stream_response(frames))
+
+    msg, usage = await deepseek_client.chat([HumanMessage(content="q")], stall_timeout_seconds=5.0)
+
+    assert msg.content == "The answer."
+    assert msg.additional_kwargs["reasoning_content"] == "let me think"
+    assert usage.total_tokens == 9
+
+
+@respx.mock
+async def test_streaming_aggregates_multichunk_tool_calls(deepseek_client: LLMClient) -> None:
+    frames = [
+        _sse(
+            {
+                "choices": [
+                    {
+                        "delta": {
+                            "tool_calls": [
+                                {
+                                    "index": 0,
+                                    "id": "call_1",
+                                    "function": {"name": "web_search", "arguments": '{"q": '},
+                                }
+                            ]
+                        }
+                    }
+                ]
+            }
+        ),
+        _sse(
+            {
+                "choices": [
+                    {
+                        "delta": {"tool_calls": [{"index": 0, "function": {"arguments": '"x"}'}}]},
+                        "finish_reason": "tool_calls",
+                    }
+                ]
+            }
+        ),
+        _sse({"choices": [], "usage": {"total_tokens": 4}}),
+        _SSE_DONE,
+    ]
+    respx.post(COMPLETIONS_URL).mock(return_value=_stream_response(frames))
+
+    msg, _ = await deepseek_client.chat([HumanMessage(content="q")], stall_timeout_seconds=5.0)
+
+    assert len(msg.tool_calls) == 1
+    assert msg.tool_calls[0]["id"] == "call_1"
+    assert msg.tool_calls[0]["name"] == "web_search"
+    assert msg.tool_calls[0]["args"] == {"q": "x"}
+
+
+@respx.mock
+async def test_streaming_shape_equals_non_streaming_field_for_field(
+    deepseek_client: LLMClient,
+) -> None:
+    """The streamed result matches the non-streaming parse of the same logical
+    response field for field: text, reasoning, tool_calls, and usage."""
+    tool_call = {
+        "id": "call_1",
+        "type": "function",
+        "function": {"name": "web_search", "arguments": '{"q": "x"}'},
+    }
+    # Non-streaming: one response with inline reasoning and a tool call.
+    respx.post(COMPLETIONS_URL).mock(
+        return_value=httpx.Response(
+            200,
+            json=make_completion_response(
+                "<think>reason</think>Final",
+                tool_calls=[tool_call],
+                prompt_tokens=10,
+                completion_tokens=20,
+            ),
+        )
+    )
+    ns_msg, ns_usage = await deepseek_client.chat([HumanMessage(content="q")])
+
+    # Streaming: the same content split into deltas, reasoning on its own channel.
+    frames = [
+        _sse({"choices": [{"delta": {"reasoning_content": "reason"}}]}),
+        _sse({"choices": [{"delta": {"content": "Final"}}]}),
+        _sse(
+            {
+                "choices": [
+                    {
+                        "delta": {
+                            "tool_calls": [
+                                {
+                                    "index": 0,
+                                    "id": "call_1",
+                                    "function": {"name": "web_search", "arguments": '{"q": "x"}'},
+                                }
+                            ]
+                        },
+                        "finish_reason": "tool_calls",
+                    }
+                ]
+            }
+        ),
+        _sse(
+            {
+                "choices": [],
+                "usage": {"prompt_tokens": 10, "completion_tokens": 20, "total_tokens": 30},
+            }
+        ),
+        _SSE_DONE,
+    ]
+    respx.post(COMPLETIONS_URL).mock(return_value=_stream_response(frames))
+    s_msg, s_usage = await deepseek_client.chat(
+        [HumanMessage(content="q")], stall_timeout_seconds=5.0
+    )
+
+    assert s_msg.content == ns_msg.content
+    assert s_msg.additional_kwargs.get("reasoning_content") == ns_msg.additional_kwargs.get(
+        "reasoning_content"
+    )
+    assert s_msg.tool_calls == ns_msg.tool_calls
+    assert s_usage == ns_usage
+
+
+@respx.mock
+async def test_streaming_stall_raises_with_progress_payload(deepseek_client: LLMClient) -> None:
+    """A stream silent past the threshold raises LLMStallError carrying the gap
+    and the progress aggregated before the silence."""
+    frames = [
+        _sse({"choices": [{"delta": {"content": "partial"}}]}),
+        _sse({"choices": [{"delta": {"content": "never arrives"}}]}),
+    ]
+    # The second frame is delayed far past the stall threshold.
+    respx.post(COMPLETIONS_URL).mock(return_value=_stream_response(frames, gaps=[0.0, 5.0]))
+
+    with pytest.raises(LLMStallError) as exc_info:
+        await deepseek_client.chat([HumanMessage(content="q")], stall_timeout_seconds=0.2)
+
+    err = exc_info.value
+    assert err.backend_name == "test-backend"
+    assert err.events_received == 1
+    assert err.chars_aggregated == len("partial")
+    assert err.seconds_since_last_event >= 0.2
+
+
+@respx.mock
+async def test_streaming_slow_but_ticking_completes(deepseek_client: LLMClient) -> None:
+    """A stream whose events keep ticking under the threshold completes, even
+    though its total duration exceeds the per-event threshold: the bound is
+    liveness, not duration."""
+    frames = [_sse({"choices": [{"delta": {"content": str(i)}}]}) for i in range(6)]
+    frames.append(_sse({"choices": [], "usage": {"total_tokens": 6}}))
+    frames.append(_SSE_DONE)
+    # Six 0.03s gaps sum to ~0.18s, well over the 0.1s per-event threshold, yet
+    # no single gap trips it.
+    gaps = [0.03] * len(frames)
+    respx.post(COMPLETIONS_URL).mock(return_value=_stream_response(frames, gaps=gaps))
+
+    msg, usage = await deepseek_client.chat([HumanMessage(content="q")], stall_timeout_seconds=0.1)
+
+    assert msg.content == "012345"
+    assert usage.total_tokens == 6
+
+
+# ---------------------------------------------------------------------------
+# Reasoning-strip hardening at the client seam -- section 4
+# ---------------------------------------------------------------------------
+
+
+def test_extract_reasoning_strips_stray_leading_close_tag(deepseek_client: LLMClient) -> None:
+    """Red-first: a template-pre-opened reasoning block leaves a stray leading
+    </think> with no opening <think>. Today the closed-pair regex misses it and
+    the contamination (with a JSON decoy inside) flows into brace extraction; the
+    real object after </think> must survive as clean content."""
+    text = (
+        'weigh {"kind": "answer"} versus a plan, decide to plan.'
+        '</think>{"kind": "plan", "plan": "p", "subtasks": []}'
+    )
+    cleaned, reasoning = deepseek_client._extract_reasoning(text)  # noqa: SLF001
+
+    assert cleaned == '{"kind": "plan", "plan": "p", "subtasks": []}'
+    assert reasoning is not None
+    assert "decide to plan" in reasoning
+
+
+def test_extract_reasoning_strips_unterminated_open_tag(deepseek_client: LLMClient) -> None:
+    """An unterminated <think> (opened, never closed) strips from the tag to the
+    end of text into reasoning."""
+    text = "prefix<think>reasoning that runs to the very end with no close"
+    cleaned, reasoning = deepseek_client._extract_reasoning(text)  # noqa: SLF001
+
+    assert cleaned == "prefix"
+    assert reasoning == "reasoning that runs to the very end with no close"
+
+
+def test_extract_reasoning_wellformed_pair_unchanged(deepseek_client: LLMClient) -> None:
+    """A well-formed pair strips exactly as before."""
+    cleaned, reasoning = deepseek_client._extract_reasoning(  # noqa: SLF001
+        "<think>the reasoning</think>the answer"
+    )
+    assert cleaned == "the answer"
+    assert reasoning == "the reasoning"
+
+
+def test_extract_reasoning_idempotent_on_clean_text(deepseek_client: LLMClient) -> None:
+    """Stripping already-clean text is a no-op, and stays a no-op when repeated."""
+    clean = "a normal answer with no tags at all"
+    once = deepseek_client._extract_reasoning(clean)  # noqa: SLF001
+    assert once == (clean, None)
+    twice = deepseek_client._extract_reasoning(once[0])  # noqa: SLF001
+    assert twice == (clean, None)
+
+
+@respx.mock
+async def test_streaming_strips_contaminated_reasoning_at_the_seam(
+    deepseek_client: LLMClient,
+) -> None:
+    """The streaming aggregator normalizes the assembled text after completion, so
+    contaminated model output (a stray leading close-tag with a JSON decoy) is
+    stripped at the seam. Whatever the graph resends downstream (the repair turn)
+    is therefore already clean."""
+    frames = [
+        _sse({"choices": [{"delta": {"content": 'musing {"decoy": 1} then decide.</think>'}}]}),
+        _sse({"choices": [{"delta": {"content": '{"kind": "plan"}'}}]}),
+        _sse({"choices": [], "usage": {"total_tokens": 3}}),
+        _SSE_DONE,
+    ]
+    respx.post(COMPLETIONS_URL).mock(return_value=_stream_response(frames))
+
+    msg, _ = await deepseek_client.chat([HumanMessage(content="q")], stall_timeout_seconds=5.0)
+
+    assert msg.content == '{"kind": "plan"}'  # clean, ready for brace extraction
+    assert "decoy" in msg.additional_kwargs["reasoning_content"]  # decoy quarantined in reasoning

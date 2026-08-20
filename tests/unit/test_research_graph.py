@@ -37,6 +37,7 @@ from golem.agent.research.models import (
 from golem.agent.research.state import ResearchState
 from golem.agent.state import AgentState
 from golem.config import ResearchLimits, ResearchRoleBudget
+from golem.exceptions import BackendsExhaustedError, LLMClientError
 from golem.llm.models import TokenUsage
 from golem.status import CollectingStatusEmitter, StatusEvent
 
@@ -58,7 +59,7 @@ class FakeAdmission:
         messages: list[BaseMessage],
         *,
         tools: object = None,
-        deadline: float,
+        deadline: float | None,
         temperature: float = 0.7,
         max_tokens: int | None = None,
         structured_output: object = None,
@@ -82,6 +83,59 @@ class _RaisingWorker:
 
     async def ainvoke(self, state: AgentState, config: object = None) -> AgentState:
         raise RuntimeError("unexpected worker failure")
+
+
+class _RaisingAdmission:
+    """An admission stand-in whose chat always raises, counting attempts.
+
+    Optionally records the ``deadline`` each call was given, for the
+    deadline-exempt (``deadline=None``) synthesize assertion.
+    """
+
+    def __init__(self, error: Exception | None = None) -> None:
+        self._error = error or BackendsExhaustedError("no reachable backend")
+        self.calls = 0
+        self.deadlines: list[float | None] = []
+
+    async def chat(
+        self,
+        role: str,
+        messages: list[BaseMessage],
+        *,
+        tools: object = None,
+        deadline: float | None,
+        temperature: float = 0.7,
+        max_tokens: int | None = None,
+        structured_output: object = None,
+    ) -> tuple[AIMessage, TokenUsage]:
+        self.calls += 1
+        self.deadlines.append(deadline)
+        raise self._error
+
+
+class _SleepingAdmission:
+    """An admission stand-in that sleeps before returning, to exercise the
+    synthesize heartbeat, and records the deadline it was given."""
+
+    def __init__(self, response: AIMessage, sleep: float) -> None:
+        self._response = response
+        self._sleep = sleep
+        self.deadlines: list[float | None] = []
+
+    async def chat(
+        self,
+        role: str,
+        messages: list[BaseMessage],
+        *,
+        tools: object = None,
+        deadline: float | None,
+        temperature: float = 0.7,
+        max_tokens: int | None = None,
+        structured_output: object = None,
+    ) -> tuple[AIMessage, TokenUsage]:
+        self.deadlines.append(deadline)
+        await asyncio.sleep(self._sleep)
+        return self._response, TokenUsage(total_tokens=7)
 
 
 def _limits() -> ResearchLimits:
@@ -209,6 +263,29 @@ async def test_decompose_unparseable_after_repair_degrades_to_direct() -> None:
     assert isinstance(result["report"], str) and result["report"]
     assert route_after_decompose(result) == "answer"
     assert result["budget_usage"]["llm_calls"] == 2  # the repair call is counted
+
+
+async def test_decompose_transport_failure_degrades_to_direct(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A transport/admission failure in decompose degrades to a direct fallback
+    answer (today only parse failures degrade; transport failures propagate), and
+    logs the degraded-step event with step='decompose'."""
+    admission = _RaisingAdmission()
+    with caplog.at_level(logging.INFO, logger="golem.agent.research.graph"):
+        result = await decompose(
+            _state(),
+            admission=admission,  # type: ignore[arg-type]
+            limits=_limits(),
+            emitter=_emitter(),
+        )
+
+    assert result["plan"] is None
+    assert isinstance(result["report"], str) and result["report"]  # a fallback answer
+    assert route_after_decompose(result) == "answer"
+    record = next(r for r in caplog.records if r.getMessage() == "supervisor step degraded")
+    assert record.step == "decompose"
+    assert record.error_type == "BackendsExhaustedError"
 
 
 async def test_decompose_continuation_frames_prior_report() -> None:
@@ -408,6 +485,43 @@ async def test_assess_unparseable_decision_finishes() -> None:
     assert route_after_assess(result) == "done"
 
 
+async def test_assess_admission_failure_is_contained_and_routes_to_synthesize(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Red-first (run A): an injected admission failure kills the graph today.
+    After: assess contains it, routes to synthesize with stopped_on_limit set, and
+    logs one 'supervisor step degraded' event with step, error type, and round."""
+    admission = _RaisingAdmission()
+    with caplog.at_level(logging.INFO, logger="golem.agent.research.graph"):
+        result = await assess(
+            _state(round=1),
+            admission=admission,  # type: ignore[arg-type]
+            limits=_limits(),
+            emitter=_emitter(),
+        )
+
+    assert result["plan"] is None
+    assert route_after_assess(result) == "done"  # a failed assess routes to synthesize
+    assert result["stopped_on_limit"] is True  # so continuation is offered
+    record = next(r for r in caplog.records if r.getMessage() == "supervisor step degraded")
+    assert record.step == "assess"
+    assert record.error_type == "BackendsExhaustedError"
+    assert record.round == 1
+
+
+async def test_assess_client_error_is_contained_too() -> None:
+    """A reachable-backend LLMClientError from assess is contained the same way."""
+    admission = _RaisingAdmission(LLMClientError("boom", backend_name="sup", status_code=500))
+    result = await assess(
+        _state(round=2),
+        admission=admission,  # type: ignore[arg-type]
+        limits=_limits(),
+        emitter=_emitter(),
+    )
+    assert result["plan"] is None
+    assert result["stopped_on_limit"] is True
+
+
 # ---------------------------------------------------------------------------
 # assess: hard guards force synthesize past the bounds (no model vote)
 # ---------------------------------------------------------------------------
@@ -554,6 +668,77 @@ async def test_synthesize_no_continuation_offer_on_model_finish() -> None:
     )
 
     assert CONTINUATION_MARKER not in result["report"]
+
+
+# ---------------------------------------------------------------------------
+# synthesize resilience ladder (section 2)
+# ---------------------------------------------------------------------------
+
+
+async def test_synthesize_raise_through_is_contained_with_modelless_report() -> None:
+    """Red-first (run-A class): an admission failure propagates out of synthesize
+    today. After: one retry, then a modelless report built from the findings, and
+    the node never raises."""
+    findings = [
+        _finding_with_sources(
+            "https://ex.test/a", content="finding one content", subtask="the alpha subtask"
+        )
+    ]
+    admission = _RaisingAdmission()
+
+    result = await synthesize(
+        _state(findings=findings, stopped_on_limit=False),
+        admission=admission,  # type: ignore[arg-type]
+        emitter=_emitter(),
+    )
+
+    report = result["report"]
+    assert "finding one content" in report  # the findings' content is compiled in
+    assert "https://ex.test/a" in report  # numbered sources listed
+    assert "could not be generated" in report  # honest degradation preamble
+    assert "unreachable after a retry" in report  # names the degradation cause
+    assert CONTINUATION_MARKER in report  # continuation offer present
+    assert admission.calls == 2  # one retry: two attempts before degrading
+    # The node returned a report and a final message; it never raised.
+    assert result["messages"][-1].content == report
+
+
+async def test_synthesize_passes_no_run_deadline() -> None:
+    """Synthesize is deadline-exempt: it must hand admission deadline=None so slot
+    acquisition uses the fixed window, not an already-expired run remainder."""
+    admission = _SleepingAdmission(AIMessage(content="A report."), sleep=0.0)
+    finding = _finding_with_sources("https://a.test/")
+
+    await synthesize(
+        _state(findings=[finding]),
+        admission=admission,  # type: ignore[arg-type]
+        emitter=_emitter(),
+    )
+
+    assert admission.deadlines == [None]  # the single synthesis call carried no deadline
+
+
+async def test_synthesize_emits_heartbeats_under_throttle(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """While the (slow) synthesis call runs, a throttled heartbeat re-emits the
+    'writing the research report' status so the stream is never silent."""
+    import golem.agent.research.graph as graph_mod
+
+    monkeypatch.setattr(graph_mod, "_SYNTHESIS_HEARTBEAT_SECONDS", 0.02)
+    admission = _SleepingAdmission(AIMessage(content="A report."), sleep=0.12)
+    emitter = _emitter()
+    finding = _finding_with_sources("https://a.test/")
+
+    await synthesize(
+        _state(findings=[finding]),
+        admission=admission,  # type: ignore[arg-type]
+        emitter=emitter,
+    )
+
+    beats = [e for e in emitter.events if "research report" in e.summary.lower()]
+    # The opening status plus at least one heartbeat fired during the ~0.12s call.
+    assert len(beats) >= 2
 
 
 async def test_finalize_direct_returns_the_stored_answer() -> None:

@@ -42,7 +42,7 @@ class FakeAdmission:
         messages: list[BaseMessage],
         *,
         tools: object = None,
-        deadline: float,
+        deadline: float | None,
         temperature: float = 0.7,
         max_tokens: int | None = None,
         structured_output: object = None,

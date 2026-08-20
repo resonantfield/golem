@@ -120,6 +120,7 @@ async def setup_dependencies(
                 monitor,
                 _resolve_role_backends(topology.role_backends),
                 max_call_retries=topology.limits.max_call_retries,
+                supervisor_stall_timeout_seconds=topology.limits.supervisor_stall_timeout_seconds,
             )
             graphs[name] = build_research_graph(registry, admission, topology)
             logger.info("Built graph", extra={"topology": name, "builder": "research"})

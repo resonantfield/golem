@@ -17,7 +17,7 @@ import pytest
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage
 
 from golem.config import BackendConfig
-from golem.exceptions import BackendsExhaustedError, LLMTimeoutError
+from golem.exceptions import BackendsExhaustedError, LLMStallError, LLMTimeoutError
 from golem.health.models import HealthReason
 from golem.health.probes import BackendHealth, BackendState
 from golem.llm.admission import AdmissionRouter
@@ -56,6 +56,7 @@ class _RaisingClient:
         temperature: float = 0.7,
         max_tokens: int | None = None,
         structured_output: object = None,
+        stall_timeout_seconds: float | None = None,
     ) -> tuple[AIMessage, TokenUsage]:
         self.calls += 1
         raise self._error
@@ -176,6 +177,45 @@ async def test_timeout_unknown_not_marked() -> None:
     )
     await _run(admission)
     assert monitor.marked == []
+
+
+# -- stall branch (section 1): LLMStallError joins the classification ----------
+
+
+def _stall() -> LLMStallError:
+    return LLMStallError(
+        "silent",
+        backend_name="A",
+        seconds_since_last_event=90.0,
+        events_received=3,
+        chars_aggregated=100,
+    )
+
+
+async def test_stall_dead_marks_down() -> None:
+    admission, monitor = _build(_stall(), _bh(BackendState.DEAD))
+    await _run(admission)
+    assert [name for name, _ in monitor.marked] == ["A"]
+
+
+async def test_stall_busy_stalled_marks_down() -> None:
+    admission, monitor = _build(_stall(), _bh(BackendState.BUSY, progressing=False), stalled=True)
+    await _run(admission)
+    assert [name for name, _ in monitor.marked] == ["A"]
+
+
+async def test_stall_busy_progressing_not_marked_and_logs_contradiction(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    admission, monitor = _build(_stall(), _bh(BackendState.BUSY, progressing=True), stalled=False)
+    with caplog.at_level("WARNING", logger="golem.llm.admission"):
+        await _run(admission)
+    # A stall whose fresh probe shows progress is contradictory on a single-slot
+    # backend: leave it available and retry, logging the contradiction loudly.
+    assert monitor.marked == []
+    record = next(r for r in caplog.records if "contradictory" in r.getMessage())
+    assert record.contradiction is True
+    assert record.trigger == "stall"
 
 
 # -- connect-class branch (unchanged) ----------------------------------------

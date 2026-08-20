@@ -65,6 +65,7 @@ class FakeClient:
         temperature: float = 0.7,
         max_tokens: int | None = None,
         structured_output: object = None,
+        stall_timeout_seconds: float | None = None,
     ) -> tuple[AIMessage, TokenUsage]:
         self.calls += 1
         self.in_flight += 1

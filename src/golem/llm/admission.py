@@ -24,7 +24,12 @@ from typing import Any, Literal, NoReturn
 import httpx
 from langchain_core.messages import AIMessage, BaseMessage
 
-from golem.exceptions import BackendsExhaustedError, DeadlineExceededError, LLMTimeoutError
+from golem.exceptions import (
+    BackendsExhaustedError,
+    DeadlineExceededError,
+    LLMStallError,
+    LLMTimeoutError,
+)
 from golem.health.models import HealthReason
 from golem.health.monitor import HealthMonitor
 from golem.health.probes import BackendState
@@ -34,6 +39,12 @@ from golem.llm.router import ModelRouter
 logger = logging.getLogger(__name__)
 
 Role = Literal["supervisor", "worker"]
+
+# Slot-wait window used when a call passes no run deadline (synthesize is
+# deadline-exempt: it must produce a report even after the run deadline passed).
+# A generous fixed constant so acquisition never waits out an already-expired
+# run remainder, and never blocks forever either.
+_NONE_DEADLINE_SLOT_WAIT_SECONDS: float = 120.0
 
 
 class AdmissionRouter:
@@ -55,6 +66,9 @@ class AdmissionRouter:
             must be known to ``router``.
         max_call_retries: Total call attempts a single :meth:`chat` makes before
             raising :class:`BackendsExhaustedError` on repeated reachability failures.
+        supervisor_stall_timeout_seconds: Liveness bound passed to the client on
+            supervisor-role calls so they stream and abort on silence; worker-role
+            calls pass ``None`` and stay non-streaming.
     """
 
     def __init__(
@@ -64,12 +78,14 @@ class AdmissionRouter:
         role_backends: Mapping[str, Sequence[str]],
         *,
         max_call_retries: int,
+        supervisor_stall_timeout_seconds: float = 90.0,
     ) -> None:
         self._router = router
         self._monitor = monitor
         self._supervisor_backend = role_backends["supervisor"][0]
         self._worker_backends = list(role_backends["worker"])
         self._max_call_retries = max_call_retries
+        self._supervisor_stall_timeout_seconds = supervisor_stall_timeout_seconds
 
         # One free-slot counter per distinct backend across both roles, sized
         # from config. dict.fromkeys dedupes while preserving first-seen order.
@@ -163,7 +179,7 @@ class AdmissionRouter:
         messages: list[BaseMessage],
         *,
         tools: list[ToolSchema] | None = None,
-        deadline: float,
+        deadline: float | None,
         temperature: float = 0.7,
         max_tokens: int | None = None,
         structured_output: dict[str, Any] | None = None,
@@ -182,7 +198,10 @@ class AdmissionRouter:
             messages: Conversation history in langchain-core format.
             tools: Optional tool schemas to bind for this call.
             deadline: Loop-clock time (``loop.time()`` base) the slot wait is
-                bounded by. The call itself is not interrupted once admitted.
+                bounded by, or ``None`` for a deadline-exempt call (synthesize),
+                which waits under a fixed generous window instead of an
+                already-expired run remainder. The call itself is not interrupted
+                once admitted.
             temperature: Sampling temperature.
             max_tokens: Optional cap on generated tokens.
             structured_output: Optional JSON schema forwarded to the client as a
@@ -198,9 +217,17 @@ class AdmissionRouter:
             LLMClientError: If a reachable backend returns an error; this is the
                 caller's concern and is not retried.
         """
+        # A supervisor call streams and is bounded by liveness (the stall clock);
+        # a worker call stays non-streaming.
+        stall_timeout = self._supervisor_stall_timeout_seconds if role == "supervisor" else None
+        # A deadline-exempt call waits under the fixed window, never an expired
+        # run remainder.
+        effective_deadline = (
+            deadline if deadline is not None else self._now() + _NONE_DEADLINE_SLOT_WAIT_SECONDS
+        )
         attempts = 0
         while True:
-            name = await self._acquire(role, deadline)
+            name = await self._acquire(role, effective_deadline)
             attempts += 1
             try:
                 return await self._router.get(name).chat(
@@ -209,13 +236,18 @@ class AdmissionRouter:
                     temperature=temperature,
                     max_tokens=max_tokens,
                     structured_output=structured_output,
+                    stall_timeout_seconds=stall_timeout,
                 )
-            except LLMTimeoutError as exc:
-                # A call timeout is ambiguous: the backend may be dead, stalled,
-                # or legitimately mid-generation (a multi-minute supervisor call
-                # is a design constant). Probe fresh and only punish DEAD or
-                # BUSY-and-stalled; otherwise leave it available and retry.
-                await self._classify_timeout(name, attempts)
+            except (LLMTimeoutError, LLMStallError) as exc:
+                # A call timeout or a stream stall is ambiguous: the backend may
+                # be dead, stalled, or legitimately mid-generation (a multi-minute
+                # supervisor call is a design constant). Probe fresh and only
+                # punish DEAD or BUSY-and-stalled; otherwise leave it available
+                # and retry. A stall whose probe shows progress is contradictory
+                # on a single-slot backend, logged loudly.
+                await self._classify_timeout(
+                    name, attempts, stalled_call=isinstance(exc, LLMStallError)
+                )
                 if attempts >= self._max_call_retries:
                     self._raise_exhausted(role, name, exc, attempts)
             except httpx.RequestError as exc:
@@ -237,31 +269,50 @@ class AdmissionRouter:
             finally:
                 await self._release(name)
 
-    async def _classify_timeout(self, name: str, attempt: int) -> None:
-        """Decide whether a timed-out backend should be marked down.
+    async def _classify_timeout(
+        self, name: str, attempt: int, *, stalled_call: bool = False
+    ) -> None:
+        """Decide whether a timed-out or stalled backend should be marked down.
 
         Probes the backend fresh (never cached) and applies the timeout rule:
         DEAD or BUSY-and-stalled are marked unavailable; a BUSY backend still
         generating (or whose progress is unknown) and an IDLE or UNKNOWN backend
         are left available so the retry can reuse them. Every outcome is logged
-        with the probe details.
+        with the probe details. When the trigger was a stream stall rather than a
+        transport timeout, a BUSY-progressing probe is a contradiction on a
+        single-slot backend (the stream went silent yet the probe reports token
+        progress); that fact is logged loudly and the backend is still left
+        available to retry.
 
         Args:
-            name: The backend whose call timed out.
+            name: The backend whose call timed out or stalled.
             attempt: The current attempt number, for the log.
+            stalled_call: Whether the trigger was a stream stall (vs. a transport
+                timeout), which changes only the BUSY-progressing wording.
         """
         health = await self._monitor.probe_now(name)
         # Explicit backend + state so the timeout-classification lines carry a
         # payload the same way the monitor's transition events do (both render
         # via the logging config's ExtraAdder).
         extra = {"backend": name, "attempt": attempt, "state": health.state.value}
+        trigger = "stall" if stalled_call else "timeout"
         if health.state is BackendState.DEAD:
             self._monitor.mark_unavailable(name, HealthReason.UNREACHABLE)
-            logger.warning("backend dead after call timeout; marked unavailable", extra=extra)
+            logger.warning(
+                "backend dead after call timeout; marked unavailable",
+                extra={**extra, "trigger": trigger},
+            )
         elif health.state is BackendState.BUSY and self._monitor.is_stalled(name):
             self._monitor.mark_unavailable(name, HealthReason.TIMEOUT)
             logger.warning(
-                "backend stalled (busy, no token progress); marked unavailable", extra=extra
+                "backend stalled (busy, no token progress); marked unavailable",
+                extra={**extra, "trigger": trigger},
+            )
+        elif health.state is BackendState.BUSY and stalled_call:
+            logger.warning(
+                "stream stalled but backend probe shows token progress; contradictory on a "
+                "single-slot backend, leaving available and retrying",
+                extra={**extra, "trigger": trigger, "contradiction": True},
             )
         elif health.state is BackendState.BUSY:
             logger.warning(
@@ -269,7 +320,8 @@ class AdmissionRouter:
             )
         else:
             logger.warning(
-                "call timed out but backend is not busy; backend remains available", extra=extra
+                "call timed out but backend is not busy; backend remains available",
+                extra={**extra, "trigger": trigger},
             )
 
     def _raise_exhausted(self, role: Role, name: str, exc: Exception, attempts: int) -> NoReturn:

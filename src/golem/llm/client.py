@@ -1,5 +1,6 @@
 """Async HTTP client for a single llama-server backend."""
 
+import asyncio
 import json
 import logging
 import re
@@ -17,7 +18,7 @@ from langchain_core.messages import (
 )
 
 from golem.config import BackendConfig
-from golem.exceptions import LLMClientError, LLMTimeoutError
+from golem.exceptions import LLMClientError, LLMStallError, LLMTimeoutError
 from golem.health.checkable import probe_http_health
 from golem.health.models import HealthReason, HealthState, HealthStatus
 from golem.llm.models import TokenUsage, ToolSchema
@@ -196,21 +197,69 @@ class LLMClient:
         return payload
 
     def _extract_reasoning(self, content: str) -> tuple[str, str | None]:
-        """Strip ``<think>...</think>`` blocks from content and return them separately.
+        """Strip deepseek reasoning from content regardless of tag well-formedness.
+
+        Handles three shapes, so contaminated output never reaches a parser:
+        a well-formed ``<think>...</think>`` pair (as before); an unterminated
+        ``<think>`` with no close, which strips from the tag to end-of-text into
+        reasoning; and a stray leading ``</think>`` (the chat template pre-opened
+        the block, so the body has a close with no open), which strips everything
+        up to and including it into reasoning. Idempotent on already-clean text:
+        text with no think tags is returned unchanged with ``None`` reasoning.
 
         Args:
             content: Raw model output string.
 
         Returns:
             Tuple of ``(cleaned_content, reasoning_content)``. ``reasoning_content``
-            is ``None`` if no ``<think>`` block was present.
+            is ``None`` when there was no reasoning to extract.
         """
-        match = _THINK_RE.search(content)
-        if not match:
+        text = content
+        reasoning_parts: list[str] = []
+
+        # Stray leading </think>: a close with no preceding open (template
+        # pre-opened the block). Everything up to and including it is reasoning.
+        open_idx = text.find("<think>")
+        close_idx = text.find("</think>")
+        if close_idx != -1 and (open_idx == -1 or close_idx < open_idx):
+            reasoning_parts.append(text[:close_idx])
+            text = text[close_idx + len("</think>") :]
+
+        # Well-formed <think>...</think> pairs.
+        def _capture(match: re.Match[str]) -> str:
+            reasoning_parts.append(match.group(1))
+            return ""
+
+        text = _THINK_RE.sub(_capture, text)
+
+        # Unterminated <think>: opened, never closed. From the tag to end of text.
+        open_idx = text.find("<think>")
+        if open_idx != -1:
+            reasoning_parts.append(text[open_idx + len("<think>") :])
+            text = text[:open_idx]
+
+        if not reasoning_parts:
             return content, None
-        reasoning = match.group(1).strip()
-        cleaned = _THINK_RE.sub("", content).strip()
-        return cleaned, reasoning
+        reasoning = "\n".join(part.strip() for part in reasoning_parts).strip()
+        return text.strip(), (reasoning or None)
+
+    @staticmethod
+    def _merge_reasoning(server: str | None, inline: str | None) -> str | None:
+        """Combine server-split and inline-stripped reasoning into one string.
+
+        Either or both may be present: a deepseek stream splits reasoning into a
+        separate channel, while a stray or inline ``<think>`` block is stripped
+        from content. Non-empty parts are joined; ``None`` means no reasoning.
+
+        Args:
+            server: Reasoning the server delivered as a separate field/channel.
+            inline: Reasoning stripped from the content by ``_extract_reasoning``.
+
+        Returns:
+            The combined reasoning text, or ``None`` when neither part has content.
+        """
+        parts = [part.strip() for part in (server, inline) if part and part.strip()]
+        return "\n".join(parts) if parts else None
 
     def _parse_response(self, data: _JsonDict) -> tuple[AIMessage, TokenUsage]:
         """Parse a chat completion JSON response into langchain-core types.
@@ -223,10 +272,15 @@ class LLMClient:
         """
         message: _JsonDict = data["choices"][0]["message"]
         content: str = message.get("content") or ""
+        # A server-split reasoning field (deepseek streaming, or a server that
+        # separates reasoning in the non-streamed message) rides alongside the
+        # content; it composes with any inline <think> block still in content.
+        server_reasoning = message.get("reasoning_content")
 
         additional_kwargs: _JsonDict = {}
         if self._config.reasoning_format == "deepseek":
-            content, reasoning = self._extract_reasoning(content)
+            content, inline_reasoning = self._extract_reasoning(content)
+            reasoning = self._merge_reasoning(server_reasoning, inline_reasoning)
             if reasoning is not None:
                 additional_kwargs["reasoning_content"] = reasoning
 
@@ -267,8 +321,18 @@ class LLMClient:
         temperature: float = 0.7,
         max_tokens: int | None = None,
         structured_output: dict[str, Any] | None = None,
+        stall_timeout_seconds: float | None = None,
     ) -> tuple[AIMessage, TokenUsage]:
         """Send a chat completion request and return the full response.
+
+        When ``stall_timeout_seconds`` is ``None`` (the default) this is a plain
+        non-streaming POST, unchanged from before, subject to the configured
+        transport timeout. When it is set, the request is issued with
+        ``stream: true`` and consumed by :meth:`_chat_streaming`, which aggregates
+        the deltas into the identical ``(AIMessage, TokenUsage)`` shape while
+        bounding the call by liveness (silence since the last event) rather than
+        total duration. The two return the same shape; callers cannot tell which
+        path ran.
 
         Args:
             messages: Conversation history in langchain-core format.
@@ -278,14 +342,28 @@ class LLMClient:
             structured_output: Optional JSON schema constraining the response.
                 Applied to the request only when this backend declares
                 ``supports_structured_output``; otherwise ignored.
+            stall_timeout_seconds: When set, stream the call and abort it if no
+                SSE event arrives within this many seconds. ``None`` keeps the
+                non-streaming path.
 
         Returns:
             Tuple of ``(AIMessage, TokenUsage)``.
 
         Raises:
             LLMTimeoutError: If the request exceeds the configured timeout.
+            LLMStallError: If a streamed call goes silent past the stall timeout.
             LLMClientError: If the server returns an HTTP error.
         """
+        if stall_timeout_seconds is not None:
+            return await self._chat_streaming(
+                messages,
+                tools,
+                temperature,
+                max_tokens,
+                structured_output,
+                stall_timeout_seconds,
+            )
+
         url = f"{self._config.url}/chat/completions"
         payload = self._build_payload(messages, tools, temperature, max_tokens, structured_output)
         logger.debug("chat request", extra={"backend": self._name})
@@ -304,6 +382,195 @@ class LLMClient:
             raise self._status_error(exc.response, "chat request failed") from exc
 
         return self._parse_response(response.json())
+
+    async def _chat_streaming(
+        self,
+        messages: list[BaseMessage],
+        tools: list[ToolSchema] | None,
+        temperature: float,
+        max_tokens: int | None,
+        structured_output: dict[str, Any] | None,
+        stall_timeout_seconds: float,
+    ) -> tuple[AIMessage, TokenUsage]:
+        """Stream a chat completion and aggregate it into the non-streaming shape.
+
+        Consumes SSE deltas, aggregating ``content`` and ``reasoning_content``
+        fragments separately and tool-call fragments by index, and taking usage
+        and finish_reason from the final chunk. A monotonic stall clock resets on
+        every event; if the gap exceeds ``stall_timeout_seconds`` the stream is
+        closed (which frees the llama-server slot, per the cancellation recon) and
+        :class:`LLMStallError` is raised. The stall clock also covers
+        time-to-first-event: a 17K-token prefill at the Spark's ~650 tok/s is
+        ~27s, well inside the default threshold. There is no total-duration cap:
+        the per-request read timeout is disabled (``read=None``) so a healthy
+        multi-minute stream is never cut, while connect/write/pool stay finite.
+        The assembled result is routed through :meth:`_parse_response`, so its
+        shape is identical to the non-streaming path field for field (text,
+        reasoning, tool_calls, usage); finish_reason is consumed to end the
+        stream and, like the non-streaming path, is not surfaced on the message.
+
+        Args:
+            messages: Conversation history in langchain-core format.
+            tools: Optional tool schemas to bind.
+            temperature: Sampling temperature.
+            max_tokens: Optional cap on generated tokens.
+            structured_output: Optional JSON schema; applied only on a supporting
+                backend.
+            stall_timeout_seconds: Maximum silence tolerated between SSE events.
+
+        Returns:
+            Tuple of ``(AIMessage, TokenUsage)``, identical in shape to
+            :meth:`chat`'s non-streaming return.
+
+        Raises:
+            LLMStallError: If no SSE event arrives within the stall timeout.
+            LLMTimeoutError: On a connect/transport timeout.
+            LLMClientError: If the server returns an HTTP error.
+        """
+        url = f"{self._config.url}/chat/completions"
+        payload = self._build_payload(
+            messages, tools, temperature, max_tokens, structured_output, stream=True
+        )
+        # Ask the server to emit a usage record in the final chunk so the streamed
+        # result carries real token counts, matching the non-streaming path.
+        payload["stream_options"] = {"include_usage": True}
+        # Liveness, not duration: disable the read timeout so a healthy long
+        # generation is bounded only by the stall clock; keep connect/write/pool
+        # finite so a dead socket still fails fast.
+        timeout = httpx.Timeout(self._config.llm_request_timeout_seconds, read=None)
+        logger.debug("streaming chat request", extra={"backend": self._name})
+
+        content_parts: list[str] = []
+        reasoning_parts: list[str] = []
+        tool_calls_acc: dict[int, _JsonDict] = {}
+        finish_reason: str | None = None
+        usage_raw: _JsonDict = {}
+        events = 0
+
+        try:
+            async with self._http.stream("POST", url, json=payload, timeout=timeout) as response:
+                if response.is_error:
+                    await response.aread()
+                    raise self._status_error(response, "streaming supervisor chat failed")
+                line_iter = response.aiter_lines()
+                last_event = asyncio.get_running_loop().time()
+                while True:
+                    try:
+                        line = await asyncio.wait_for(
+                            line_iter.__anext__(), timeout=stall_timeout_seconds
+                        )
+                    except StopAsyncIteration:
+                        break
+                    except TimeoutError as exc:
+                        gap = asyncio.get_running_loop().time() - last_event
+                        chars = sum(len(p) for p in content_parts) + sum(
+                            len(p) for p in reasoning_parts
+                        )
+                        logger.warning(
+                            "streaming supervisor call stalled; aborting",
+                            extra={
+                                "backend": self._name,
+                                "seconds_since_last_event": round(gap, 2),
+                                "events_received": events,
+                                "chars_aggregated": chars,
+                            },
+                        )
+                        raise LLMStallError(
+                            f"Stream from '{self._name}' silent for {gap:.1f}s "
+                            f"(threshold {stall_timeout_seconds:.0f}s)",
+                            backend_name=self._name,
+                            seconds_since_last_event=gap,
+                            events_received=events,
+                            chars_aggregated=chars,
+                        ) from exc
+                    last_event = asyncio.get_running_loop().time()
+                    payload_json = self._sse_data(line)
+                    if payload_json is None:
+                        continue
+                    if payload_json == "[DONE]":
+                        break
+                    events += 1
+                    try:
+                        chunk: _JsonDict = json.loads(payload_json)
+                    except json.JSONDecodeError:
+                        continue
+                    if chunk.get("usage"):
+                        usage_raw = chunk["usage"]
+                    for choice in chunk.get("choices") or []:
+                        delta = choice.get("delta") or {}
+                        if delta.get("content"):
+                            content_parts.append(delta["content"])
+                        if delta.get("reasoning_content"):
+                            reasoning_parts.append(delta["reasoning_content"])
+                        for tc in delta.get("tool_calls") or []:
+                            self._accumulate_tool_call(tool_calls_acc, tc)
+                        if choice.get("finish_reason"):
+                            finish_reason = choice["finish_reason"]
+        except httpx.TimeoutException as exc:
+            raise LLMTimeoutError(
+                f"Streaming request to '{self._name}' timed out",
+                backend_name=self._name,
+            ) from exc
+
+        message: _JsonDict = {"content": "".join(content_parts)}
+        reasoning_joined = "".join(reasoning_parts)
+        if reasoning_joined:
+            message["reasoning_content"] = reasoning_joined
+        if tool_calls_acc:
+            message["tool_calls"] = [
+                self._finalize_tool_call(slot) for _, slot in sorted(tool_calls_acc.items())
+            ]
+        data: _JsonDict = {
+            "choices": [{"message": message, "finish_reason": finish_reason}],
+            "usage": usage_raw,
+        }
+        return self._parse_response(data)
+
+    @staticmethod
+    def _sse_data(line: str) -> str | None:
+        """Return the payload of a ``data:`` SSE line, or ``None`` for other lines.
+
+        Args:
+            line: One raw line from the SSE stream.
+
+        Returns:
+            The text after ``data:`` (stripped), or ``None`` for blank lines and
+            non-data lines (comments, event fields).
+        """
+        if not line.startswith("data:"):
+            return None
+        return line[len("data:") :].strip()
+
+    @staticmethod
+    def _accumulate_tool_call(acc: dict[int, _JsonDict], fragment: _JsonDict) -> None:
+        """Fold one streamed tool-call fragment into the per-index accumulator.
+
+        OpenAI streams a tool call across chunks: the first fragment carries the
+        id and function name, later fragments append ``arguments`` text, all keyed
+        by the same ``index``.
+
+        Args:
+            acc: The index-keyed accumulator, mutated in place.
+            fragment: One ``tool_calls`` delta entry from a chunk.
+        """
+        index = fragment.get("index", 0)
+        slot = acc.setdefault(index, {"id": None, "name": None, "arguments": ""})
+        if fragment.get("id"):
+            slot["id"] = fragment["id"]
+        function = fragment.get("function") or {}
+        if function.get("name"):
+            slot["name"] = function["name"]
+        if function.get("arguments"):
+            slot["arguments"] += function["arguments"]
+
+    @staticmethod
+    def _finalize_tool_call(slot: _JsonDict) -> _JsonDict:
+        """Render an accumulated tool call into the non-streaming message shape."""
+        return {
+            "id": slot["id"],
+            "type": "function",
+            "function": {"name": slot["name"], "arguments": slot["arguments"]},
+        }
 
     async def chat_stream(
         self,
