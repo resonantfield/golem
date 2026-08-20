@@ -98,7 +98,14 @@ _FINALIZE_ATTEMPTS = 2
 
 # Point-of-need wrap-up nudge (section 5): appended to a loop call when exactly
 # one LLM call of headroom remains, or token headroom drops below this floor.
+# Delivered as a user-role message prefixed with _NUDGE_PREFIX, never a
+# mid-conversation system message: vLLM's qwen3 chat template rejects a system
+# message after the first position with HTTP 400 ("System message must be at the
+# beginning"), which poisons the nudge-bearing call and every finalize replaying
+# the transcript. The prefix also lets the finalize builder strip nudge turns
+# regardless of their role.
 _NUDGE_TOKEN_FLOOR = 12000
+_NUDGE_PREFIX = "[budget reminder] "
 _NUDGE_TEXT = "Budget nearly exhausted. Consolidate now: finish this turn without tool calls."
 
 # Char ceiling for the finalize transcript (worker prompt budget minus a
@@ -109,13 +116,17 @@ _FINALIZE_TRANSCRIPT_CHAR_BUDGET = 48000
 
 class WorkerState(AgentState):
     """Worker graph state: the M1 :class:`AgentState` plus LangGraph's managed
-    ``remaining_steps``.
+    ``remaining_steps`` and a ``loop_error`` flag.
 
     The loop routers read ``remaining_steps`` to terminate before the recursion
-    ceiling can fire, so the finalize phase always gets to run.
+    ceiling can fire, so the finalize phase always gets to run. ``loop_error`` is
+    set by the agent node when it contains a loop-call failure, so the router can
+    attribute the stop to ``loop_error`` in the loop-end telemetry rather than
+    mislabelling it a natural end.
     """
 
     remaining_steps: RemainingSteps
+    loop_error: bool
 
 
 def _finalize_system_prompt(schema: dict[str, Any]) -> str:  # noqa: ANN401
@@ -245,7 +256,8 @@ async def call_worker_model(
     message is seeded at the head of ``state["messages"]`` by :func:`run_worker`.
     Budget enforcement lives in the loop routers (which terminate to the finalize
     phase), not here, so this node just makes the call. An optional point-of-need
-    ``nudge`` is appended as a system reminder for this call only.
+    ``nudge`` is appended as a user-role reminder (prefixed :data:`_NUDGE_PREFIX`)
+    for this call only, never a mid-conversation system message.
 
     Args:
         state: Current worker state.
@@ -263,7 +275,8 @@ async def call_worker_model(
     usage = state["budget_usage"]
     messages = list(state["messages"])
     if nudge is not None:
-        messages.append(SystemMessage(content=nudge))
+        # User role, not a mid-conversation system message (see _NUDGE_PREFIX).
+        messages.append(HumanMessage(content=f"{_NUDGE_PREFIX}{nudge}"))
 
     await emitter.emit("thinking", "Researching the subtask...")
     ai_message, token_usage = await admission.chat(
@@ -349,7 +362,8 @@ def build_research_worker(
         except (BackendsExhaustedError, DeadlineExceededError, LLMClientError) as exc:
             # Contain a loop-call failure: end the loop with what we have (the
             # accumulated transcript and sources) so run_worker can finalize or
-            # salvage. Never propagate, so gathered sources are not lost.
+            # salvage. Never propagate, so gathered sources are not lost. The
+            # loop_error flag lets the router attribute the stop correctly.
             logger.warning(
                 "worker loop call failed; ending loop for finalize",
                 extra={
@@ -358,7 +372,7 @@ def build_research_worker(
                 },
                 exc_info=exc,
             )
-            return {"messages": [], "status_updates": []}
+            return {"messages": [], "status_updates": [], "loop_error": True}
 
     async def worker_tools_node(
         state: WorkerState,
@@ -372,30 +386,52 @@ def build_research_worker(
         remaining = state.get("remaining_steps")
         return remaining is not None and int(remaining) <= _REMAINING_STEPS_FLOOR
 
-    async def route_after_agent(state: WorkerState, config: RunnableConfig) -> str:
-        if _remaining_low(state) or _deadline_expired(config):
-            return "finalize"
+    def _agent_stop_reason(state: WorkerState, config: RunnableConfig) -> str | None:
+        """Return why the loop should stop after the agent turn, or None to run tools."""
+        if state.get("loop_error"):
+            return "loop_error"
+        if _remaining_low(state):
+            return "remaining_steps"
+        if _deadline_expired(config):
+            return "deadline"
         last = state["messages"][-1]
         if isinstance(last, AIMessage) and last.tool_calls:
             usage = state["budget_usage"]
             # Batch-aware: a turn can request 4+ tool calls; do not execute a
             # batch that would overshoot the tool budget.
             if usage["tool_calls"] + len(last.tool_calls) > worker_limits.max_tool_calls:
-                return "finalize"
+                return "tool_calls"
             if usage["total_tokens"] >= worker_limits.max_total_tokens:
-                return "finalize"
-            return "tools"
-        return "finalize"  # natural end, or a contained loop failure (no new call)
+                return "tokens"
+            return None  # room to run the requested tools
+        return "natural end"  # the model volunteered a final message, no tool call
+
+    def _tools_stop_reason(state: WorkerState, config: RunnableConfig) -> str | None:
+        """Return why the loop should stop after tools, or None to loop to the agent."""
+        if _remaining_low(state):
+            return "remaining_steps"
+        if _deadline_expired(config):
+            return "deadline"
+        usage = state["budget_usage"]
+        if usage["llm_calls"] >= worker_limits.max_llm_calls:
+            return "llm_calls"
+        if usage["tool_calls"] >= worker_limits.max_tool_calls:
+            return "tool_calls"
+        if usage["total_tokens"] >= worker_limits.max_total_tokens:
+            return "tokens"
+        return None  # budget remains; loop back to the agent
+
+    async def route_after_agent(state: WorkerState, config: RunnableConfig) -> str:
+        reason = _agent_stop_reason(state, config)
+        if reason is not None:
+            _log_worker_stop(state, reason)
+            return "finalize"
+        return "tools"
 
     async def route_after_tools(state: WorkerState, config: RunnableConfig) -> str:
-        if _remaining_low(state) or _deadline_expired(config):
-            return "finalize"
-        usage = state["budget_usage"]
-        if (
-            usage["llm_calls"] >= worker_limits.max_llm_calls
-            or usage["tool_calls"] >= worker_limits.max_tool_calls
-            or usage["total_tokens"] >= worker_limits.max_total_tokens
-        ):
+        reason = _tools_stop_reason(state, config)
+        if reason is not None:
+            _log_worker_stop(state, reason)
             return "finalize"
         return "agent"
 
@@ -408,6 +444,27 @@ def build_research_worker(
 
     # No checkpointer: the worker is a stateless subgraph invoked per subtask.
     return workflow.compile()
+
+
+def _log_worker_stop(state: WorkerState, reason: str) -> None:
+    """Emit the single loop-end telemetry event: why the worker stopped, plus usage.
+
+    Restores the budget-warning telemetry the routing refactor dropped. Fires once
+    per worker run, at the one router edge that terminates the loop.
+
+    Args:
+        state: The worker state at loop end.
+        reason: The stop reason (natural end / llm_calls / tool_calls / tokens /
+            deadline / remaining_steps / loop_error).
+    """
+    logger.info(
+        "worker stopping",
+        extra={
+            "correlation_id": state.get("correlation_id", "unknown"),
+            "stop_reason": reason,
+            "budget_usage": state["budget_usage"],
+        },
+    )
 
 
 def _deadline_expired(config: RunnableConfig) -> bool:
@@ -536,6 +593,15 @@ def _message_text(message: BaseMessage) -> str:
     return content if isinstance(content, str) else str(content)
 
 
+def _is_nudge(message: BaseMessage) -> bool:
+    """Return whether a message is a wrap-up nudge, identified by its prefix.
+
+    Keyed on :data:`_NUDGE_PREFIX` rather than the message role so the finalize
+    builder strips nudge turns regardless of how a future nudge is shaped.
+    """
+    return _message_text(message).startswith(_NUDGE_PREFIX)
+
+
 def _noop_writer(_event: object) -> None:
     """A StreamWriter that discards events, for a standalone (unnested) run."""
 
@@ -605,13 +671,13 @@ async def _finalize(
 ) -> AIMessage | None:
     """Run the finalize call: one dedicated toolless consolidation, one retry.
 
-    A single low-temperature, bounded ``worker`` call over the (trimmed)
-    research transcript, instructed to consolidate into a WorkerResult. Passes the
-    WorkerResult JSON schema as the structured-output constraint (the admission and
-    client layers apply it only on backends that declare support; otherwise the
-    tolerant parser carries the weight). Uncounted against the worker budget and
-    outside the graph's step budget. Returns ``None`` on total failure (after one
-    retry), leaving run_worker to salvage from the transcript.
+    A single low-temperature, bounded ``worker`` call over the (nudge-stripped,
+    trimmed) research transcript, instructed to consolidate into a WorkerResult.
+    Passes the WorkerResult JSON schema as the structured-output constraint (the
+    admission and client layers apply it only on backends that declare support;
+    otherwise the tolerant parser carries the weight). Uncounted against the
+    worker budget and outside the graph's step budget. Returns ``None`` on total
+    failure (after one retry), leaving run_worker to salvage from the transcript.
 
     Args:
         transcript: The worker's research transcript.
@@ -622,9 +688,17 @@ async def _finalize(
         The finalize response message, or ``None`` on total failure.
     """
     schema = WorkerResult.model_json_schema()
+    # Drop wrap-up nudge turns and any SystemMessage (the worker's own seed
+    # prompt): finalize supplies its own system prompt at position 0, and vLLM
+    # rejects a second, mid-conversation system message with HTTP 400.
+    clean = [
+        message
+        for message in transcript
+        if not _is_nudge(message) and not isinstance(message, SystemMessage)
+    ]
     messages: list[BaseMessage] = [
         SystemMessage(content=_finalize_system_prompt(schema)),
-        *_trim_transcript(transcript, _FINALIZE_TRANSCRIPT_CHAR_BUDGET),
+        *_trim_transcript(clean, _FINALIZE_TRANSCRIPT_CHAR_BUDGET),
     ]
     for attempt in range(_FINALIZE_ATTEMPTS):
         try:

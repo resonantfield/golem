@@ -4,6 +4,7 @@ HTTP responses are mocked with respx so no real server is needed.
 """
 
 import json
+import logging
 from typing import Any
 
 import httpx
@@ -347,6 +348,29 @@ async def test_chat_raises_llm_client_error_on_http_404(client: LLMClient) -> No
         await client.chat([HumanMessage(content="hello")])
 
     assert exc_info.value.status_code == 404
+
+
+@respx.mock
+async def test_chat_http_error_surfaces_response_body(
+    client: LLMClient, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Red-first: LLMClientError discards the HTTP response body today, which has
+    obscured production incidents. A 400 with a JSON error body must surface that
+    body in the raised error message and in an error log event."""
+    body = {"error": {"message": "System message must be at the beginning", "code": 400}}
+    respx.post(COMPLETIONS_URL).mock(return_value=httpx.Response(400, json=body))
+
+    with (
+        caplog.at_level(logging.ERROR, logger="golem.llm.client"),
+        pytest.raises(LLMClientError) as exc_info,
+    ):
+        await client.chat([HumanMessage(content="hello")])
+
+    assert exc_info.value.status_code == 400
+    assert "System message must be at the beginning" in str(exc_info.value)
+    record = next(r for r in caplog.records if r.getMessage() == "chat request failed")
+    assert "System message must be at the beginning" in record.__dict__["response_body"]
+    assert record.__dict__["status_code"] == 400
 
 
 @respx.mock

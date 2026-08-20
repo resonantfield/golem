@@ -25,6 +25,11 @@ from golem.llm.models import TokenUsage, ToolSchema
 # Default per-probe timeout for the backend health check, in seconds.
 _HEALTH_TIMEOUT: float = 5.0
 
+# How many characters of an HTTP error response body to keep in the raised error
+# and the error log. Backends return the actionable cause here (e.g. a vLLM 400
+# "System message must be at the beginning"); dropping it has obscured incidents.
+_ERROR_BODY_CHARS: int = 500
+
 logger = logging.getLogger(__name__)
 
 # Matches <think>...</think> blocks produced by deepseek reasoning format.
@@ -294,11 +299,9 @@ class LLMClient:
                 backend_name=self._name,
             ) from exc
         except httpx.HTTPStatusError as exc:
-            raise LLMClientError(
-                f"HTTP {exc.response.status_code} from '{self._name}'",
-                backend_name=self._name,
-                status_code=exc.response.status_code,
-            ) from exc
+            # A non-streamed POST has already read the body, so exc.response.text
+            # is available for the error message and log.
+            raise self._status_error(exc.response, "chat request failed") from exc
 
         return self._parse_response(response.json())
 
@@ -332,7 +335,11 @@ class LLMClient:
 
         try:
             async with self._http.stream("POST", url, json=payload) as response:
-                response.raise_for_status()
+                if response.is_error:
+                    # Read the body inside the stream context (it is closed once
+                    # the context exits) so the error carries the server's cause.
+                    await response.aread()
+                    raise self._status_error(response, "streaming chat request failed")
                 async for line in response.aiter_lines():
                     if line:
                         yield line
@@ -341,12 +348,33 @@ class LLMClient:
                 f"Streaming request to '{self._name}' timed out",
                 backend_name=self._name,
             ) from exc
-        except httpx.HTTPStatusError as exc:
-            raise LLMClientError(
-                f"HTTP {exc.response.status_code} from '{self._name}'",
-                backend_name=self._name,
-                status_code=exc.response.status_code,
-            ) from exc
+
+    def _status_error(self, response: httpx.Response, log_message: str) -> LLMClientError:
+        """Build a logged :class:`LLMClientError` from an errored HTTP response.
+
+        The caller must have read the body already (a non-streamed POST has;
+        the streaming path calls ``aread`` first). Truncates the body to
+        :data:`_ERROR_BODY_CHARS`, logs an error event carrying the status code and
+        body, and returns the exception to raise with both folded into its message.
+
+        Args:
+            response: The errored HTTP response, its body already read.
+            log_message: The error-log event message.
+
+        Returns:
+            The :class:`LLMClientError` to raise.
+        """
+        status_code = response.status_code
+        body = response.text[:_ERROR_BODY_CHARS]
+        logger.error(
+            log_message,
+            extra={"backend": self._name, "status_code": status_code, "response_body": body},
+        )
+        return LLMClientError(
+            f"HTTP {status_code} from '{self._name}': {body}",
+            backend_name=self._name,
+            status_code=status_code,
+        )
 
     async def health_check(self, timeout: float | None = None) -> HealthStatus:
         """Probe the backend's liveness endpoint and cache the result.

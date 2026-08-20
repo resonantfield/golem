@@ -19,17 +19,20 @@ from golem.agent.research.worker import (
     _NUDGE_TEXT,
     WORKER_SYSTEM_PROMPT,
     _derive_status,
+    _finalize,
+    _finalize_system_prompt,
     _nudge_for,
     _parse_worker_result,
     _trim_transcript,
     build_research_worker,
+    call_worker_model,
     run_worker,
 )
 from golem.agent.state import AgentState
 from golem.config import ResearchLimits, ResearchRoleBudget, TopologyConfig, TopologyLimits
 from golem.exceptions import BackendsExhaustedError
 from golem.llm.models import TokenUsage
-from golem.status import StatusEvent
+from golem.status import CollectingStatusEmitter, StatusEvent
 from golem.tools.base import BaseTool, ToolMetadata, ToolResult
 from golem.tools.calculator import CalculatorTool
 from golem.tools.fetch_webpage import FetchWebpageTool
@@ -690,3 +693,119 @@ async def test_finalize_emits_writing_up_findings_under_worker_label() -> None:
 
     assert any("Writing up findings" in e.summary for e in events)
     assert all(e.agent_name == "Researcher:climate" for e in events)
+
+
+# ---------------------------------------------------------------------------
+# Nudge role and finalize transcript hygiene (production 2026-08-19)
+# ---------------------------------------------------------------------------
+
+
+async def test_nudge_is_user_role_leaving_only_the_seed_system_message() -> None:
+    """Red-first: the nudge is injected as a mid-conversation system message today,
+    which vLLM's qwen3 chat template rejects (HTTP 400). It must ride as a user-role
+    '[budget reminder] ' message, so the seed prompt stays the only system message."""
+    admission = FakeAdmission([AIMessage(content="ok")])
+    emitter = CollectingStatusEmitter(
+        agent_name="Researcher:x", agent_role="worker", correlation_id="c"
+    )
+
+    await call_worker_model(
+        _worker_state(),
+        admission=admission,  # type: ignore[arg-type]
+        tool_schemas=None,
+        emitter=emitter,
+        deadline=_dl(),
+        stream_thinking=False,
+        nudge=_NUDGE_TEXT,
+    )
+
+    sent = admission.calls[0][1]
+    system_positions = [i for i, m in enumerate(sent) if isinstance(m, SystemMessage)]
+    assert system_positions == [0]  # only the seed system prompt, none injected later
+    assert isinstance(sent[-1], HumanMessage)
+    assert str(sent[-1].content).startswith("[budget reminder] ")
+
+
+async def test_finalize_transcript_excludes_nudge_messages() -> None:
+    """Red-first: the finalize builder must drop any nudge message (identified by
+    the '[budget reminder] ' prefix) so the replayed transcript stays clean
+    regardless of the nudge's future shape."""
+    transcript: list[BaseMessage] = [
+        SystemMessage(content="worker system prompt"),
+        HumanMessage(content="the subtask"),
+        AIMessage(content="draft findings"),
+        HumanMessage(content="[budget reminder] wrap up now"),
+    ]
+    admission = FakeAdmission([AIMessage(content='{"content": "c", "uncovered": []}')])
+
+    await _finalize(transcript, admission=admission, deadline=_dl())  # type: ignore[arg-type]
+
+    sent = admission.calls[0][1]
+    assert not any(str(m.content).startswith("[budget reminder] ") for m in sent)
+
+
+async def test_finalize_drops_worker_system_message_leaving_only_finalize_prompt() -> None:
+    """Red-first: the finalize builder retains the worker's own SystemMessage, so the
+    request carries two system messages (finalize's at 0, the worker's seed prompt
+    mid-conversation), which vLLM rejects with HTTP 400. Only the finalize prompt may
+    remain, at position 0."""
+    transcript: list[BaseMessage] = [
+        SystemMessage(content="worker system prompt"),
+        HumanMessage(content="the subtask"),
+        AIMessage(content="draft findings"),
+    ]
+    admission = FakeAdmission([AIMessage(content='{"content": "c", "uncovered": []}')])
+
+    await _finalize(transcript, admission=admission, deadline=_dl())  # type: ignore[arg-type]
+
+    sent = admission.calls[0][1]
+    system_positions = [i for i, m in enumerate(sent) if isinstance(m, SystemMessage)]
+    assert system_positions == [0]  # exactly one, at the head
+    assert str(sent[0].content) == _finalize_system_prompt(WorkerResult.model_json_schema())
+
+
+# ---------------------------------------------------------------------------
+# Worker stop telemetry (production 2026-08-19)
+# ---------------------------------------------------------------------------
+
+
+async def test_worker_stop_event_carries_reason_and_usage(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Red-first: the new routing silently replaced the old budget warnings. At loop
+    end the worker logs one 'worker stopping' info event carrying the stop_reason
+    and the budget usage payload."""
+    registry = ToolRegistry()
+    registry.register(_FakeFetch())
+    admission = FakeAdmission([_tool_call_message() for _ in range(30)])
+    worker = build_research_worker(registry, admission, _research_config(worker_max_tool_calls=1))
+
+    with caplog.at_level(logging.INFO, logger="golem.agent.research.worker"):
+        await run_worker(
+            SUBTASK, "s1", worker=worker, admission=admission, deadline=_dl(), correlation_id="c"
+        )
+
+    stop = next(r for r in caplog.records if r.getMessage() == "worker stopping")
+    assert stop.__dict__["stop_reason"] == "tool_calls"
+    assert stop.__dict__["budget_usage"]["tool_calls"] >= 1
+
+
+async def test_worker_stop_event_reports_natural_end(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A worker that volunteers a final message (no tool call) stops on 'natural end'."""
+    admission = FakeAdmission(
+        [
+            AIMessage(content='{"content": "done", "uncovered": []}'),  # loop: natural end
+            AIMessage(content='{"content": "done", "uncovered": []}'),  # finalize call
+        ]
+    )
+    worker = build_research_worker(ToolRegistry(), admission, _research_config())
+
+    with caplog.at_level(logging.INFO, logger="golem.agent.research.worker"):
+        await run_worker(
+            SUBTASK, "s1", worker=worker, admission=admission, deadline=_dl(), correlation_id="c"
+        )
+
+    stop = next(r for r in caplog.records if r.getMessage() == "worker stopping")
+    assert stop.__dict__["stop_reason"] == "natural end"

@@ -284,6 +284,37 @@ async def test_run_round_appends_one_finding_per_subtask() -> None:
     assert result["round"] == 1
 
 
+async def test_run_round_status_line_reports_ok_and_partial_counts() -> None:
+    """Red-first: the round-complete status line reported only 'N ok'; PARTIAL
+    findings must be visible too, as 'N ok, M partial'."""
+    plan = ResearchPlan(plan="p", subtasks=[_subtask("a"), _subtask("b")])
+    # Both workers end naturally with a source but flag an uncovered gap -> PARTIAL.
+    partial_state: AgentState = {
+        "messages": [HumanMessage(content="q"), AIMessage(content="draft")],
+        "status_updates": [],
+        "correlation_id": "c",
+        "budget_usage": {"llm_calls": 1, "tool_calls": 0, "total_tokens": 1},
+        "sources": [Source(url="https://ex.test/a")],  # type: ignore[arg-type]
+    }
+    worker = _StubWorker(partial_state)
+    admission = FakeAdmission(
+        [AIMessage(content='{"content": "found", "uncovered": ["a gap"]}') for _ in range(2)]
+    )
+    events: list[StatusEvent] = []
+
+    result = await run_round(
+        _state(plan=plan),
+        worker=worker,
+        admission=admission,
+        writer=events.append,
+        limits=_limits(),
+    )
+
+    assert all(f.status is FindingStatus.PARTIAL for f in result["findings"])
+    summaries = [e.summary for e in events]
+    assert any("2 finding(s), 0 ok, 2 partial" in s for s in summaries)
+
+
 async def test_run_round_gather_backstop_maps_a_raise_to_errored_finding() -> None:
     plan = ResearchPlan(plan="p", subtasks=[_subtask("a")])
     result = await run_round(

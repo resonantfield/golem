@@ -413,8 +413,11 @@ async def run_round(
         )
 
     ok_count = sum(1 for finding in findings if finding.status is FindingStatus.OK)
+    partial_count = sum(1 for finding in findings if finding.status is FindingStatus.PARTIAL)
     await emitter.emit(
-        "synthesizing", f"Round {round_no} complete: {len(findings)} finding(s), {ok_count} ok."
+        "synthesizing",
+        f"Round {round_no} complete: {len(findings)} finding(s), "
+        f"{ok_count} ok, {partial_count} partial.",
     )
     return {"findings": findings, "round": round_no}
 
