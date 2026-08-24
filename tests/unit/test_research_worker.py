@@ -16,6 +16,7 @@ from pydantic import BaseModel
 from golem.agent.prompts import assemble_system_prompt
 from golem.agent.research.models import Finding, FindingStatus, Source, SubtaskSpec, WorkerResult
 from golem.agent.research.worker import (
+    _FINALIZE_MAX_TOKENS,
     _NUDGE_TEXT,
     WORKER_SYSTEM_PROMPT,
     _derive_status,
@@ -59,6 +60,7 @@ class FakeAdmission:
     def __init__(self, responses: list[AIMessage]) -> None:
         self._responses = list(responses)
         self.calls: list[tuple[str, list[BaseMessage]]] = []
+        self.max_tokens_seen: list[int | None] = []
 
     async def chat(
         self,
@@ -72,6 +74,7 @@ class FakeAdmission:
         structured_output: object = None,
     ) -> tuple[AIMessage, TokenUsage]:
         self.calls.append((role, list(messages)))
+        self.max_tokens_seen.append(max_tokens)
         return self._responses.pop(0), TokenUsage()
 
 
@@ -164,6 +167,7 @@ def _research_config(
     worker_max_llm_calls: int = 12,
     worker_max_tool_calls: int = 20,
     worker_max_total_tokens: int = 32000,
+    worker_turn_max_tokens: int = 2048,
 ) -> TopologyConfig:
     return TopologyConfig(
         display_name="Research",
@@ -183,6 +187,7 @@ def _research_config(
             max_rounds=4,
             max_wall_clock_seconds=600,
             max_call_retries=2,
+            worker_turn_max_tokens=worker_turn_max_tokens,
         ),
     )
 
@@ -693,6 +698,33 @@ async def test_finalize_emits_writing_up_findings_under_worker_label() -> None:
 
     assert any("Writing up findings" in e.summary for e in events)
     assert all(e.agent_name == "Researcher:climate" for e in events)
+
+
+# ---------------------------------------------------------------------------
+# Per-turn completion cap (worker_turn_max_tokens)
+# ---------------------------------------------------------------------------
+
+
+async def test_worker_loop_turn_carries_configured_max_tokens() -> None:
+    """Red-first: the worker loop call sends no max_tokens today. It must carry the
+    configured worker_turn_max_tokens, while the finalize call keeps its own cap."""
+    admission = FakeAdmission(
+        [
+            AIMessage(content='{"content": "done", "uncovered": []}'),  # loop call (natural end)
+            AIMessage(content='{"content": "done", "uncovered": []}'),  # finalize call
+        ]
+    )
+    worker = build_research_worker(
+        ToolRegistry(), admission, _research_config(worker_turn_max_tokens=1234)
+    )
+
+    await run_worker(
+        SUBTASK, "s1", worker=worker, admission=admission, deadline=_dl(), correlation_id="c"
+    )
+
+    # First call is the worker loop turn; last is finalize.
+    assert admission.max_tokens_seen[0] == 1234  # the per-turn cap reached the request
+    assert admission.max_tokens_seen[-1] == _FINALIZE_MAX_TOKENS  # finalize's 3000 is untouched
 
 
 # ---------------------------------------------------------------------------

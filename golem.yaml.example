@@ -77,6 +77,7 @@ topologies:
       max_rounds: 4             # iteration depth cap
       max_wall_clock_seconds: 600
       max_call_retries: 2       # failover attempts per failed call
+      worker_turn_max_tokens: 2048   # completion cap per worker loop turn; sized for a thinking + tool-call turn, well under the context window
 
 personas_dir: "personas"
 

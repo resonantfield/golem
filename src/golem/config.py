@@ -126,6 +126,13 @@ class ResearchLimits(BaseModel):
             healthy inter-token gap while legitimate generations run 5+ minutes.
             This is a liveness bound, not a duration cap: a call that keeps
             emitting tokens never trips it.
+        worker_turn_max_tokens: Completion cap (max_tokens) for a single worker
+            loop turn. Without it, a backend defaults to all remaining context and
+            a turn at the context edge truncates or 400s; this caps each turn well
+            under the window, turning edge behavior into a clean length-stop. It
+            bounds one turn, not the worker's whole run (that is the worker
+            budget's max_total_tokens), and is separate from the finalize call's
+            own cap.
     """
 
     model_config = ConfigDict(extra="forbid")
@@ -137,6 +144,7 @@ class ResearchLimits(BaseModel):
     max_wall_clock_seconds: int
     max_call_retries: int
     supervisor_stall_timeout_seconds: float = 90.0
+    worker_turn_max_tokens: int = 2048
 
 
 class TopologyConfig(BaseModel):

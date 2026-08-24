@@ -248,6 +248,7 @@ async def call_worker_model(
     deadline: float,
     stream_thinking: bool = True,
     nudge: str | None = None,
+    max_tokens: int | None = None,
 ) -> dict[str, Any]:  # noqa: ANN401
     """Worker model node: route one LLM call through admission as a worker.
 
@@ -267,6 +268,9 @@ async def call_worker_model(
         deadline: The run's wall-clock deadline; bounds the slot wait.
         stream_thinking: Whether to emit reasoning traces.
         nudge: Optional wrap-up reminder appended for this call only.
+        max_tokens: Per-turn completion cap for this loop call, or ``None`` for no
+            cap. Bounds one turn well under the context window so an edge turn
+            length-stops cleanly rather than truncating or 400-ing.
 
     Returns:
         Partial state dict with ``messages``, ``budget_usage``, and
@@ -284,6 +288,7 @@ async def call_worker_model(
         messages,
         tools=tool_schemas,
         deadline=deadline,
+        max_tokens=max_tokens,
     )
 
     if stream_thinking:
@@ -338,6 +343,7 @@ def build_research_worker(
             f"got: {type(limits).__name__}"
         )
     worker_limits = _worker_limits(limits)
+    worker_turn_max_tokens = limits.worker_turn_max_tokens
     tool_schemas = registry.to_schemas(tags={RESEARCH_TAG}) or None
     stream_thinking = config.stream_thinking
 
@@ -358,6 +364,7 @@ def build_research_worker(
                 deadline=deadline,
                 stream_thinking=stream_thinking,
                 nudge=_nudge_for(state["budget_usage"], worker_limits),
+                max_tokens=worker_turn_max_tokens,
             )
         except (BackendsExhaustedError, DeadlineExceededError, LLMClientError) as exc:
             # Contain a loop-call failure: end the loop with what we have (the
