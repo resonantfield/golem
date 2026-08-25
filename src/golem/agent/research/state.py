@@ -26,12 +26,21 @@ class ResearchState(TypedDict):
         findings: Findings accumulated across all rounds. Uses ``operator.add``.
         plan: The current round's plan, last-write-wins; ``None`` before
             decompose or for a direct answer.
+        direct: True when decompose chose to answer directly or degraded to a
+            fallback answer, so routing must go to finalize_direct. An explicit
+            routing signal alongside ``plan``: ``route_after_decompose`` routes to
+            the answer even if a non-None ``plan`` is present, making the
+            degrade-then-research fall-through structurally unrepresentable.
         round: Number of rounds completed so far.
         deadline: ``loop.time() + max_wall_clock_seconds``, the master stop.
         budget_usage: The supervisor's own running budget tally.
         stopped_on_limit: True when a hard limit (the round cap, the wall-clock
             deadline, or the supervisor budget) forced the stop; drives the
             synthesis continuation offer. A model-chosen finish leaves it False.
+        stop_reason: A short human phrase naming why the run stopped, set wherever
+            ``stopped_on_limit`` is; the continuation footer and the modelless
+            preamble draw from this one source so they never disagree. ``None``
+            when the run finished on the model's own decision.
         report: The synthesized report, also the continuation carry-forward;
             ``None`` until synthesize runs.
         carry_forward: On a continuation, the prior run's report (its offer
@@ -49,10 +58,12 @@ class ResearchState(TypedDict):
     messages: Annotated[list[BaseMessage], add_messages]
     findings: Annotated[list[Finding], operator.add]
     plan: ResearchPlan | None
+    direct: bool
     round: int
     deadline: float
     budget_usage: BudgetUsage
     stopped_on_limit: bool
+    stop_reason: str | None
     report: str | None
     carry_forward: str | None
     correlation_id: str

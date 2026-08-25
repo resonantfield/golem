@@ -1,5 +1,6 @@
 """External tool: web search over a SearXNG instance."""
 
+import logging
 import os
 
 import httpx
@@ -7,8 +8,10 @@ from pydantic import BaseModel, Field
 
 from golem.agent.research.models import Source
 from golem.health.models import HealthReason
-from golem.tools.base import ToolMetadata
+from golem.tools.base import ToolError, ToolMetadata
 from golem.tools.external import ExternalTool
+
+logger = logging.getLogger(__name__)
 
 SEARCH_TIMEOUT: float = 15.0  # headroom over SearXNG's multi-engine aggregation
 _SNIPPET_MAX_CHARS: int = 200
@@ -105,8 +108,44 @@ class WebSearchTool(ExternalTool[WebSearchArgs]):
         data = resp.json()
         results = data.get("results", [])[: args.num_results]
         if not results:
+            # Distinguish engine dropout (success-shaped emptiness) from a genuine
+            # zero-hit query: an empty result set with unresponsive engines is a
+            # transient failure, not "no results".
+            unresponsive = self._unresponsive_engines(data)
+            if unresponsive:
+                logger.warning(
+                    "web_search: empty results with unresponsive engines",
+                    extra={"query": args.query, "unresponsive_engines": unresponsive},
+                )
+                raise ToolError(
+                    "search engines unresponsive; retry later or proceed with fetched sources"
+                )
             return f"No results found for: {args.query}", []
         return self._format_results(results), []
+
+    @staticmethod
+    def _unresponsive_engines(data: dict[str, object]) -> list[str]:
+        """Return the names of engines SearXNG reported as unresponsive.
+
+        SearXNG's ``unresponsive_engines`` entries are ``[engine, reason]`` pairs
+        (or bare strings on some versions); this normalizes to a list of names.
+
+        Args:
+            data: The decoded SearXNG JSON response.
+
+        Returns:
+            The unresponsive engine names, empty when the field is absent or empty.
+        """
+        raw = data.get("unresponsive_engines") or []
+        if not isinstance(raw, list):
+            return []
+        names: list[str] = []
+        for entry in raw:
+            if isinstance(entry, list | tuple) and entry:
+                names.append(str(entry[0]))
+            else:
+                names.append(str(entry))
+        return names
 
     def _format_results(self, results: list[dict[str, object]]) -> str:
         """Format raw SearXNG result dicts as a numbered list.

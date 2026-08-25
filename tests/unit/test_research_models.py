@@ -94,6 +94,19 @@ class TestConstructionAndRoundTrip:
         assert result.uncovered == []
         assert WorkerResult.model_validate(result.model_dump()) == result
 
+    def test_worker_result_schema_constrains_content_min_length(self) -> None:
+        """WorkerResult schema: the emitted JSON schema carries minLength:1 so a schema-constrained
+        finalize cannot generate empty content."""
+        schema = WorkerResult.model_json_schema()
+        assert schema["properties"]["content"]["minLength"] == 1
+
+    def test_worker_result_python_validation_stays_permissive(self) -> None:
+        """WorkerResult schema: the constraint is schema-only; Python validation
+        still accepts empty content so the tolerant parser can represent an empty
+        finding."""
+        assert WorkerResult(content="").content == ""
+        assert WorkerResult.model_validate({"content": ""}).content == ""
+
     def test_finding_defaults_and_round_trip(self) -> None:
         finding = Finding(
             subtask_id="id1",

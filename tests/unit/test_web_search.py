@@ -67,6 +67,33 @@ async def test_empty_results_returns_informational_message() -> None:
     tool = WebSearchTool(base_url=BASE_URL)
     result = await tool.run({"query": "obscure"}, _emitter())
     assert result.data == "No results found for: obscure"
+    assert result.success  # a genuine zero-hit query is informational, not an error
+
+
+@respx.mock
+async def test_empty_with_unresponsive_engines_is_a_typed_error(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Search dropout: empty results AND unresponsive engines is engine dropout, not zero hits;
+    return a typed tool error and log the query and the unresponsive engine list."""
+    import logging
+
+    payload = {
+        "results": [],
+        "unresponsive_engines": [["google", "timeout"], ["bing", "CAPTCHA"]],
+    }
+    respx.get(SEARCH_URL).mock(return_value=httpx.Response(200, json=payload))
+    tool = WebSearchTool(base_url=BASE_URL)
+    with caplog.at_level(logging.WARNING, logger="golem.tools.web_search"):
+        result = await tool.run({"query": "hello"}, _emitter())
+
+    assert not result.success  # typed error, not a soft "No results found"
+    assert (
+        result.error == "search engines unresponsive; retry later or proceed with fetched sources"
+    )
+    rec = next(r for r in caplog.records if "unresponsive engines" in r.getMessage())
+    assert rec.query == "hello"
+    assert rec.unresponsive_engines == ["google", "bing"]
 
 
 @respx.mock

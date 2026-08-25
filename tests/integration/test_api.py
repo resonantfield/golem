@@ -8,6 +8,7 @@ call setup_dependencies to populate app.state before issuing requests.
 """
 
 import json
+import logging
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime
 from typing import Any
@@ -23,6 +24,7 @@ from golem.config import BackendConfig, GolemConfig, TopologyConfig, TopologyLim
 from golem.health.models import HealthState, HealthStatus
 from golem.health.monitor import HealthMonitor
 from golem.health.probes import BackendHealth, BackendState
+from golem.status import StatusEvent
 from tests.conftest import make_scripted_client
 
 
@@ -138,6 +140,78 @@ async def _app_with_monitor(
     await monitor.check_all()
     app.state.health_monitor = monitor
     return app
+
+
+# ---------------------------------------------------------------------------
+# Invocation-boundary logging and server-generated thread ids
+# ---------------------------------------------------------------------------
+
+
+class _HeartbeatGraph:
+    """A fake compiled graph: emits N identical status events, then a final msg."""
+
+    def __init__(self, event: StatusEvent, count: int, final_content: str) -> None:
+        self._event = event
+        self._count = count
+        self._final = final_content
+
+    async def astream(
+        self, initial_state: object, config: object, stream_mode: str
+    ) -> AsyncIterator[StatusEvent]:
+        for _ in range(self._count):
+            yield self._event
+
+    async def aget_state(self, config: object) -> Any:  # noqa: ANN401
+        return type("_Snap", (), {"values": {"messages": [AIMessage(content=self._final)]}})()
+
+
+async def test_stream_collapses_repeated_heartbeats_to_keepalives() -> None:
+    """Single heartbeat line: repeated identical status lines become one visible
+    line per phase plus SSE keepalive comments, not a stack of visible lines."""
+    from golem.api.app import _stream_graph
+
+    beat = StatusEvent(
+        agent_name="Supervisor",
+        agent_role="supervisor",
+        event_type="synthesizing",
+        summary="Writing the research report.",
+        correlation_id="c",
+    )
+    graph = _HeartbeatGraph(beat, count=5, final_content="the report")
+    chunks = [chunk async for chunk in _stream_graph(graph, {}, "tid", "c")]
+
+    visible = [c for c in chunks if "Writing the research report." in c]
+    keepalives = [c for c in chunks if c.startswith(": ")]
+    assert len(visible) == 1  # one visible line for the phase
+    assert len(keepalives) == 4  # the remaining four beats are keepalive comments
+
+
+async def test_thread_id_is_server_generated_and_invoke_event_carries_keys(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Thread isolation and invoke logging: the checkpointer thread_id is a fresh
+    server id per invocation, never the client x-request-id, and differs across
+    two invocations with identical headers. The 'graph invoke' event carries the
+    sorted input-state key list."""
+    app = await _build_app([AIMessage(content="one"), AIMessage(content="two")])
+    pinned = "client-pinned-request-id"
+    body = {"model": "mock", "messages": [{"role": "user", "content": "hi"}]}
+    headers = {"x-request-id": pinned}
+
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        with caplog.at_level(logging.INFO, logger="golem.api.app"):
+            await client.post("/v1/chat/completions", json=body, headers=headers)
+            await client.post("/v1/chat/completions", json=body, headers=headers)
+    await teardown_dependencies(app)
+
+    invokes = [r for r in caplog.records if r.getMessage() == "graph invoke"]
+    assert len(invokes) == 2
+    thread_ids = [r.thread_id for r in invokes]
+    assert pinned not in thread_ids  # never adopts the client-supplied id
+    assert thread_ids[0] != thread_ids[1]  # a fresh id per invocation
+    # The event carries the sorted key list of the input state (keys only).
+    assert "messages" in invokes[0].state_keys
+    assert invokes[0].state_keys == sorted(invokes[0].state_keys)
 
 
 # ---------------------------------------------------------------------------

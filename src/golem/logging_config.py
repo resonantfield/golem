@@ -102,3 +102,11 @@ def configure_logging(
     tp_level = getattr(logging, third_party_level.upper(), logging.WARNING)
     for noisy in ("httpx", "httpcore", "uvicorn.access"):
         logging.getLogger(noisy).setLevel(tp_level)
+
+    # Silence trafilatura's extraction chatter (fetch_webpage). Its DEBUG/WARNING
+    # lines dominate research-run log volume and, worse, leak fetched page content
+    # at WARNING level (e.g. "missing link attribute: <footnote text>"). Pin the
+    # extraction logger tree to ERROR so page content never reaches golem's logs
+    # via this path, independent of log_level.
+    for extraction_noisy in ("trafilatura", "htmldate", "justext", "courlan"):
+        logging.getLogger(extraction_noisy).setLevel(logging.ERROR)

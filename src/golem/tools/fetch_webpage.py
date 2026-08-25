@@ -1,7 +1,9 @@
 """External tool: fetch and extract a web page via Browserless + trafilatura."""
 
 import asyncio
+import logging
 import os
+import re
 
 import httpx
 import trafilatura
@@ -9,8 +11,10 @@ from pydantic import BaseModel, Field, HttpUrl
 
 from golem.agent.research.models import Source
 from golem.health.models import HealthReason
-from golem.tools.base import ToolMetadata
+from golem.tools.base import ToolError, ToolMetadata
 from golem.tools.external import ExternalTool
+
+logger = logging.getLogger(__name__)
 
 CONTENT_TIMEOUT: float = 30.0  # below Browserless's 60s session timeout, a deliberate latency cap
 MAX_CHARS_CEILING: int = 50_000
@@ -18,6 +22,23 @@ MAX_CHARS_CEILING: int = 50_000
 # HTTP status codes used for classification (named to satisfy ruff's magic-value rule).
 _UNAUTHORIZED = 401
 _FORBIDDEN = 403
+
+# Below this many extracted chars from a non-empty page, treat the result as an
+# anti-bot challenge/interstitial rather than content.
+_MIN_CONTENT_CHARS: int = 200
+
+# Verbatim markers of anti-bot challenge/interstitial pages (Cloudflare et al.).
+_CHALLENGE_MARKERS: tuple[str, ...] = (
+    "Verification successful",
+    "Enable JavaScript and cookies to continue",
+    "Just a moment...",
+    "Checking your browser",
+)
+
+# Trailing junk to strip from a URL argument: HTML entities (named or
+# numeric) and stray quotes/angle brackets, but never legitimate URL punctuation
+# such as the parentheses in Wikipedia article URLs.
+_URL_TRAILING_JUNK_RE = re.compile(r"""(?:&[a-zA-Z][a-zA-Z0-9]*;|&\#[0-9]+;|["'<>])+$""")
 
 
 class FetchWebpageArgs(BaseModel):
@@ -96,11 +117,14 @@ class FetchWebpageTool(ExternalTool[FetchWebpageArgs]):
         """
         # The availability gate guarantees a base URL before _execute runs.
         assert self._base_url is not None
+        # Sanitize the URL argument: models occasionally append a trailing HTML
+        # entity or stray quote (e.g. "...development.html&quot;").
+        target_url = self._sanitize_url(str(args.url))
         url = f"{self._base_url.rstrip('/')}/content"
         params = {"token": self._token} if self._token is not None else None
         try:
             async with httpx.AsyncClient(timeout=CONTENT_TIMEOUT) as client:
-                resp = await client.post(url, params=params, json={"url": str(args.url)})
+                resp = await client.post(url, params=params, json={"url": target_url})
         except httpx.TimeoutException:
             self._mark_unavailable(HealthReason.TIMEOUT)
             return f"{self.name} timed out.", []
@@ -118,9 +142,57 @@ class FetchWebpageTool(ExternalTool[FetchWebpageArgs]):
         # Run lxml parsing off the event loop so it does not block other tasks.
         markdown, title = await asyncio.to_thread(self._extract, resp.text)
         if not markdown:
-            return f"Could not extract readable content from {args.url}", []
-        source = Source(url=args.url, title=title)
+            return f"Could not extract readable content from {target_url}", []
+        challenge = self._challenge_reason(markdown)
+        if challenge is not None:
+            logger.warning(
+                "fetch_webpage: anti-bot challenge page",
+                extra={"url": target_url, "extracted_chars": len(markdown), "reason": challenge},
+            )
+            raise ToolError("page is behind an anti-bot challenge; choose another source")
+        source = Source(url=target_url, title=title)
         return self._truncate(markdown, args.max_chars), [source]
+
+    @staticmethod
+    def _sanitize_url(raw: str) -> str:
+        """Strip trailing HTML entities and stray quotes/angle brackets from a URL.
+
+        Logs at debug when the URL changed. Leaves legitimate trailing URL
+        punctuation (e.g. a Wikipedia ``..._(disambiguation)``) untouched.
+
+        Args:
+            raw: The URL string from the (already HttpUrl-validated) argument.
+
+        Returns:
+            The sanitized URL, unchanged when there was nothing to strip.
+        """
+        cleaned = _URL_TRAILING_JUNK_RE.sub("", raw)
+        if cleaned != raw:
+            logger.debug(
+                "fetch_webpage: sanitized url", extra={"raw_url": raw, "clean_url": cleaned}
+            )
+        return cleaned
+
+    @staticmethod
+    def _challenge_reason(markdown: str) -> str | None:
+        """Return why extracted content looks like a challenge page, or ``None``.
+
+        Flags a verbatim anti-bot marker, or a non-empty page that extracted to
+        fewer than :data:`_MIN_CONTENT_CHARS` (interstitials extract to almost
+        nothing).
+
+        Args:
+            markdown: The extracted markdown (already known non-empty).
+
+        Returns:
+            A short reason string when the page is a challenge, else ``None``.
+        """
+        for marker in _CHALLENGE_MARKERS:
+            if marker in markdown:
+                return marker
+        if len(markdown) < _MIN_CONTENT_CHARS:
+            return f"only {len(markdown)} chars extracted"
+        return None
 
     @staticmethod
     def _extract(html: str) -> tuple[str | None, str | None]:

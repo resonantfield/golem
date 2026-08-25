@@ -72,6 +72,26 @@ def test_unbound_log_record_has_no_correlation_id(
     assert "correlation_id" not in output
 
 
+def test_trafilatura_noise_is_silenced_and_page_content_never_leaks(
+    restore_logging: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Trafilatura silencing: the extraction loggers are pinned to ERROR, so a
+    WARNING-level line (which leaks fetched page content, e.g. 'missing link
+    attribute: <text>') is dropped and never reaches golem's log output."""
+    buffer = io.StringIO()
+    monkeypatch.setattr(sys, "stdout", buffer)
+
+    # DEBUG for golem's own loggers: the trafilatura pin must be independent.
+    configure_logging("DEBUG")
+
+    assert logging.getLogger("trafilatura").getEffectiveLevel() == logging.ERROR
+    logging.getLogger("trafilatura").warning("missing link attribute: SECRET_PAGE_CONTENT")
+
+    output = buffer.getvalue()
+    assert "SECRET_PAGE_CONTENT" not in output  # page content never leaks via this path
+
+
 def _emit(level: str, log_format: str) -> str:
     """Configure logging and emit one INFO line, returning the rendered output."""
     buffer = io.StringIO()

@@ -11,6 +11,23 @@ from golem.status import StatusEmitter
 ArgsT = TypeVar("ArgsT", bound=BaseModel)
 
 
+class ToolError(Exception):
+    """A tool-level failure carrying a clean, agent-facing message.
+
+    Raised from a tool's operation (e.g. :meth:`ExternalTool._execute`) to yield a
+    ``ToolResult(success=False)`` whose error is exactly ``message`` -- a typed
+    failure the agent can reason about, distinct from a soft success message and
+    without the generic wrapper :meth:`BaseTool.run` puts on unexpected exceptions.
+
+    Args:
+        message: The agent-facing error text.
+    """
+
+    def __init__(self, message: str) -> None:
+        super().__init__(message)
+        self.message = message
+
+
 class ToolResult(BaseModel):
     """Standardized tool output returned by every tool.
 

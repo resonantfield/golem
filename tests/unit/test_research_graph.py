@@ -16,7 +16,11 @@ import pytest
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage
 
 from golem.agent.research.graph import (
+    _DECOMPOSE_ASSESS_MAX_TOKENS,
+    _SUPERVISOR_REPAIR_MAX_TOKENS,
+    _SYNTHESIZE_MAX_TOKENS,
     CONTINUATION_MARKER,
+    _finding_census,
     assess,
     decompose,
     finalize_direct,
@@ -52,6 +56,7 @@ class FakeAdmission:
     def __init__(self, responses: list[AIMessage]) -> None:
         self._responses = list(responses)
         self.calls: list[tuple[str, list[BaseMessage]]] = []
+        self.max_tokens_seen: list[int | None] = []
 
     async def chat(
         self,
@@ -65,6 +70,7 @@ class FakeAdmission:
         structured_output: object = None,
     ) -> tuple[AIMessage, TokenUsage]:
         self.calls.append((role, list(messages)))
+        self.max_tokens_seen.append(max_tokens)
         return self._responses.pop(0), TokenUsage(total_tokens=7)
 
 
@@ -158,10 +164,12 @@ def _state(**overrides: object) -> ResearchState:
         "messages": [HumanMessage(content="the research query")],
         "findings": [],
         "plan": None,
+        "direct": False,
         "round": 0,
-        "deadline": asyncio.get_running_loop().time() + 100.0,
+        "deadline": asyncio.get_running_loop().time() + 1000.0,
         "budget_usage": {"llm_calls": 0, "tool_calls": 0, "total_tokens": 0},
         "stopped_on_limit": False,
+        "stop_reason": None,
         "report": None,
         "carry_forward": None,
         "correlation_id": "c",
@@ -361,9 +369,9 @@ async def test_run_round_appends_one_finding_per_subtask() -> None:
     assert result["round"] == 1
 
 
-async def test_run_round_status_line_reports_ok_and_partial_counts() -> None:
-    """Red-first: the round-complete status line reported only 'N ok'; PARTIAL
-    findings must be visible too, as 'N ok, M partial'."""
+async def test_run_round_status_line_reports_partial_omitting_zero_categories() -> None:
+    """Status census: the round-complete census names every non-zero status and omits zeros;
+    two PARTIAL findings read '2 partial', not '0 ok, 2 partial'."""
     plan = ResearchPlan(plan="p", subtasks=[_subtask("a"), _subtask("b")])
     # Both workers end naturally with a source but flag an uncovered gap -> PARTIAL.
     partial_state: AgentState = {
@@ -389,7 +397,21 @@ async def test_run_round_status_line_reports_ok_and_partial_counts() -> None:
 
     assert all(f.status is FindingStatus.PARTIAL for f in result["findings"])
     summaries = [e.summary for e in events]
-    assert any("2 finding(s), 0 ok, 2 partial" in s for s in summaries)
+    assert any("2 finding(s), 2 partial." in s for s in summaries)
+    assert not any("0 ok" in s for s in summaries)  # zero categories omitted
+
+
+def test_finding_census_names_all_statuses_and_omits_zeros() -> None:
+    """Status census: names ok/partial/empty/errored, omitting zero-count categories."""
+    findings = [
+        _finding_with_sources("https://a/", status=FindingStatus.OK),
+        _finding_with_sources("https://b/", status=FindingStatus.PARTIAL),
+        _finding_with_sources(status=FindingStatus.EMPTY),
+        _finding_with_sources(status=FindingStatus.ERRORED),
+    ]
+    assert _finding_census(findings) == "1 ok, 1 partial, 1 empty, 1 errored"
+    only_errored = [_finding_with_sources(status=FindingStatus.ERRORED)]
+    assert _finding_census(only_errored) == "1 errored"  # no unaccounted "0 ok, 0 partial"
 
 
 async def test_run_round_gather_backstop_maps_a_raise_to_errored_finding() -> None:
@@ -747,8 +769,195 @@ async def test_finalize_direct_returns_the_stored_answer() -> None:
 
 
 # ---------------------------------------------------------------------------
+# Honest degrade wording, real stop reason, and the wall-clock dispatch gate
+# ---------------------------------------------------------------------------
+
+
+async def test_decompose_double_parse_failure_uses_honest_wording() -> None:
+    """Honest degrade wording: the parse double-failure message names the internal cause and stops
+    telling the user to rephrase a prompt that may have worked before."""
+    admission = FakeAdmission([AIMessage(content="nope"), AIMessage(content="still nope")])
+    result = await decompose(_state(), admission=admission, limits=_limits(), emitter=_emitter())
+    assert "could not be parsed twice" in result["report"]
+    assert "rephrase" not in result["report"].lower()
+
+
+async def test_decompose_transport_failure_uses_honest_transport_wording() -> None:
+    """Honest degrade wording: a transport-failure degrade names the transport
+    cause, not a parse."""
+    admission = _RaisingAdmission()
+    result = await decompose(
+        _state(),
+        admission=admission,  # type: ignore[arg-type]
+        limits=_limits(),
+        emitter=_emitter(),
+    )
+    assert "reaching the planning model" in result["report"]
+
+
+async def test_continuation_footer_names_the_round_cap_stop() -> None:
+    """Stop-reason footer: on a limit stop the footer states the actual stop reason from state."""
+    admission = FakeAdmission([AIMessage(content="A report.")])
+    finding = _finding_with_sources("https://a.test/")
+    result = await synthesize(
+        _state(findings=[finding], stopped_on_limit=True, stop_reason="the round cap was reached"),
+        admission=admission,
+        emitter=_emitter(),
+    )
+    assert CONTINUATION_MARKER in result["report"]
+    assert "the round cap was reached" in result["report"]
+
+
+async def test_continuation_footer_names_backend_death_on_modelless_report() -> None:
+    """Stop-reason footer: the modelless footer names the same cause as its preamble (unreachable),
+    even when a limit flag with a different stop_reason is also set."""
+    admission = _RaisingAdmission()
+    finding = _finding_with_sources("https://a.test/", content="found")
+    result = await synthesize(
+        _state(findings=[finding], stopped_on_limit=True, stop_reason="the round cap was reached"),
+        admission=admission,  # type: ignore[arg-type]
+        emitter=_emitter(),
+    )
+    assert "the report-writing model was unreachable" in result["report"]
+    assert "the round cap was reached" not in result["report"]  # no disagreement
+
+
+async def test_assess_low_wall_clock_routes_to_synthesize_without_dispatch() -> None:
+    """Wall-clock dispatch gate: with remaining wall clock under the floor, assess
+    routes to synthesize (a new round would deadline-stop) without the model."""
+    admission = FakeAdmission([])  # must not be consulted
+    near = asyncio.get_running_loop().time() + 60.0  # under the 120s floor
+    result = await assess(
+        _state(round=1, deadline=near), admission=admission, limits=_limits(), emitter=_emitter()
+    )
+    assert result["plan"] is None
+    assert result["stopped_on_limit"] is True
+    assert result["stop_reason"] == "the time budget was nearly spent"
+    assert admission.calls == []  # no assess call and no dispatch under the floor
+
+
+# ---------------------------------------------------------------------------
+# Runaway-generation caps carried on every supervisor call
+# ---------------------------------------------------------------------------
+
+
+async def test_decompose_call_carries_its_max_tokens_cap() -> None:
+    """Runaway caps (red-first): decompose's supervisor call carries no max_tokens today; it
+    must carry the decompose/assess cap."""
+    admission = FakeAdmission([AIMessage(content=_plan_json("a"))])
+    await decompose(_state(), admission=admission, limits=_limits(), emitter=_emitter())
+    assert admission.max_tokens_seen == [_DECOMPOSE_ASSESS_MAX_TOKENS]
+
+
+async def test_assess_call_carries_its_max_tokens_cap() -> None:
+    """Runaway caps (red-first): assess's supervisor call must carry the decompose/assess cap."""
+    admission = FakeAdmission([AIMessage(content='{"kind": "done"}')])
+    await assess(_state(round=1), admission=admission, limits=_limits(), emitter=_emitter())
+    assert admission.max_tokens_seen == [_DECOMPOSE_ASSESS_MAX_TOKENS]
+
+
+async def test_supervisor_repair_call_carries_the_repair_cap() -> None:
+    """Runaway caps (red-first): the decision repair call carries the (smaller) repair cap,
+    the main call the decompose/assess cap."""
+    admission = FakeAdmission([AIMessage(content="not json"), AIMessage(content=_plan_json("a"))])
+    await decompose(_state(), admission=admission, limits=_limits(), emitter=_emitter())
+    assert admission.max_tokens_seen == [
+        _DECOMPOSE_ASSESS_MAX_TOKENS,
+        _SUPERVISOR_REPAIR_MAX_TOKENS,
+    ]
+
+
+async def test_synthesize_call_carries_its_max_tokens_cap() -> None:
+    """Runaway caps (red-first): synthesize's supervisor call must carry the synthesize cap."""
+    admission = FakeAdmission([AIMessage(content="A report.")])
+    finding = _finding_with_sources("https://a.test/")
+    await synthesize(_state(findings=[finding]), admission=admission, emitter=_emitter())
+    assert admission.max_tokens_seen == [_SYNTHESIZE_MAX_TOKENS]
+
+
+# ---------------------------------------------------------------------------
+# Unparseable supervisor text logged; decompose/assess heartbeats
+# ---------------------------------------------------------------------------
+
+
+async def test_decompose_parse_failure_logs_raw_text(caplog: pytest.LogCaptureFixture) -> None:
+    """Unparseable-text logging: the parse-failure warning carries the
+    stripped-but-unparseable text, truncated to 500, so the model's actual output
+    is visible in the logs."""
+    garbage = "reasoning with no json object at all, just prose. " * 20  # > 500 chars
+    admission = FakeAdmission([AIMessage(content=garbage), AIMessage(content=garbage)])
+    with caplog.at_level(logging.WARNING, logger="golem.agent.research.graph"):
+        await decompose(_state(), admission=admission, limits=_limits(), emitter=_emitter())
+
+    parse_fail = next(
+        r
+        for r in caplog.records
+        if r.getMessage().startswith("supervisor decision failed to parse")
+    )
+    assert parse_fail.raw_text.startswith("reasoning with no json")
+    assert len(parse_fail.raw_text) == 500  # truncated at the cap
+    repair_fail = next(
+        r for r in caplog.records if r.getMessage() == "supervisor decision repair failed"
+    )
+    assert repair_fail.raw_text  # the repair reply is logged too
+
+
+async def test_decompose_emits_planning_heartbeat_under_throttle(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Supervisor heartbeats: while the decompose call runs, a throttled 'Planning the research'
+    heartbeat is emitted."""
+    import golem.agent.research.graph as graph_mod
+
+    monkeypatch.setattr(graph_mod, "_SYNTHESIS_HEARTBEAT_SECONDS", 0.02)
+    admission = _SleepingAdmission(AIMessage(content=_plan_json("a")), sleep=0.12)
+    emitter = _emitter()
+
+    await decompose(
+        _state(),
+        admission=admission,  # type: ignore[arg-type]
+        limits=_limits(),
+        emitter=emitter,
+    )
+
+    assert any(e.summary == "Planning the research" for e in emitter.events)
+
+
+async def test_assess_emits_assessing_heartbeat_under_throttle(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Supervisor heartbeats: while the assess call runs, a throttled 'Assessing
+    findings' heartbeat is emitted."""
+    import golem.agent.research.graph as graph_mod
+
+    monkeypatch.setattr(graph_mod, "_SYNTHESIS_HEARTBEAT_SECONDS", 0.02)
+    admission = _SleepingAdmission(AIMessage(content='{"kind": "done"}'), sleep=0.12)
+    emitter = _emitter()
+
+    await assess(
+        _state(round=1),
+        admission=admission,  # type: ignore[arg-type]
+        limits=_limits(),
+        emitter=emitter,
+    )
+
+    assert any(e.summary == "Assessing findings" for e in emitter.events)
+
+
+# ---------------------------------------------------------------------------
 # Routers and recursion limit
 # ---------------------------------------------------------------------------
+
+
+def test_route_after_decompose_answers_on_direct_even_with_pre_seeded_plan() -> None:
+    """Degrade routing (red-first): a degraded decompose sets direct=True and must route to
+    finalize_direct even when a non-None plan is present in the thread state (the
+    state-bleed fall-through). Today the router keys only on plan -> run_round."""
+    bled: dict[str, Any] = {
+        "plan": ResearchPlan(plan="p", subtasks=[_subtask()]),
+        "direct": True,
+    }
+    assert route_after_decompose(bled) == "answer"  # type: ignore[arg-type]
 
 
 def test_routers_read_the_plan_slot() -> None:

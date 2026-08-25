@@ -94,11 +94,16 @@ class WorkerResult(BaseModel):
     """The worker's structured final output, parsed at the worker boundary.
 
     Args:
-        content: The worker's summarized answer to its subtask.
+        content: The worker's summarized answer to its subtask. The emitted JSON
+            schema carries ``minLength: 1`` so a schema-constrained finalize
+            cannot generate ``content=""`` on a backend that honors the
+            constraint. It is a schema-only constraint (``json_schema_extra``):
+            Python validation stays permissive so the worker's tolerant parser can
+            still represent a genuinely empty finding without raising.
         uncovered: Genuine gaps the worker could not reach.
     """
 
-    content: str
+    content: str = Field(json_schema_extra={"minLength": 1})
     uncovered: list[str] = Field(default_factory=list)
 
 

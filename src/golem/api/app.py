@@ -32,6 +32,11 @@ from golem.status import StatusEvent, current_correlation_id, new_correlation_id
 
 logger = logging.getLogger(__name__)
 
+# An SSE comment line (starts with ':'). Clients ignore it for content but it
+# keeps the connection alive; used to collapse repeated heartbeat status lines to
+# a single visible line per phase.
+_SSE_KEEPALIVE = ": keepalive\n\n"
+
 # Minimal ASGI type aliases. Pure ASGI (not BaseHTTPMiddleware) so the bound
 # correlation ID propagates into the endpoint, graph nodes, and SSE generator,
 # which all run in the same context as the middleware.
@@ -322,7 +327,23 @@ def create_app(config: GolemConfig | None = None) -> FastAPI:
                 "correlation_id": correlation_id,
                 "budget_usage": initial_budget,
             }
-        thread_id = correlation_id
+        # The checkpointer thread_id is a fresh server-generated id per
+        # invocation, never the client-supplied correlation id. State identity
+        # must not be client-controllable: a reused x-request-id must not alias a
+        # live MemorySaver thread (the degrade-then-research state bleed). The
+        # correlation id stays the observability label; these are separate
+        # concepts and both are kept.
+        thread_id = new_correlation_id()
+        # One invoke event per graph run: keys only, never values, so a state-bleed
+        # variant can be read off a single log line.
+        logger.info(
+            "graph invoke",
+            extra={
+                "thread_id": thread_id,
+                "topology": topology_key,
+                "state_keys": sorted(initial_state.keys()),
+            },
+        )
 
         if body.stream:
             return StreamingResponse(
@@ -393,10 +414,12 @@ def _seed_research_state(
         "messages": seeded_messages,
         "findings": [],
         "plan": None,
+        "direct": False,
         "round": 0,
         "deadline": deadline,
         "budget_usage": {"llm_calls": 0, "tool_calls": 0, "total_tokens": 0},
         "stopped_on_limit": False,
+        "stop_reason": None,
         "report": None,
         "carry_forward": carry_forward,
         "correlation_id": correlation_id,
@@ -463,9 +486,18 @@ async def _stream_graph(
         extra={"correlation_id": correlation_id, "thread_id": thread_id},
     )
     saw_status = False
+    last_visible: tuple[str, str, str] | None = None
     try:
         async for event in graph.astream(initial_state, config, stream_mode="custom"):
             if isinstance(event, StatusEvent):
+                # One visible line per phase. A status identical to the last
+                # visible one (a heartbeat re-emitting the same line) becomes an
+                # SSE keepalive comment, not another stacked visible line.
+                key = (event.agent_name, event.event_type, event.summary)
+                if key == last_visible:
+                    yield _SSE_KEEPALIVE
+                    continue
+                last_visible = key
                 saw_status = True
                 yield format_status_event(event)
         snapshot = await graph.aget_state(config)

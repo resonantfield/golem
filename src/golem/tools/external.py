@@ -18,7 +18,7 @@ from golem.agent.research.models import Source
 from golem.health.checkable import probe_http_health
 from golem.health.models import HealthReason, HealthState, HealthStatus
 from golem.status import StatusEmitter
-from golem.tools.base import BaseTool, ToolResult
+from golem.tools.base import BaseTool, ToolError, ToolResult
 
 # Fixed re-probe budget for a cached-unavailable tool at invoke time, in seconds.
 REPROBE_TIMEOUT: float = 5.0
@@ -100,10 +100,10 @@ class ExternalTool[ArgsT: BaseModel](BaseTool[ArgsT], ABC):
 
         Soft results (gate messages, per-call failures, informational empty
         results) are returned as ``success=True`` so the agent reads them as
-        content. The success/failure flag stays owned by this base: a normal
-        return is ``success=True``; only a raised exception (caught by
-        :meth:`BaseTool.run`) is a failure. Unexpected exceptions propagate to
-        :meth:`BaseTool.run`.
+        content. A :class:`ToolError` raised by :meth:`_execute` is a typed
+        failure: it becomes ``success=False`` with the error's exact message
+        (distinct from a soft result, and without the generic wrapper). Any other
+        unexpected exception propagates to :meth:`BaseTool.run`.
 
         Args:
             args: Validated tool arguments.
@@ -111,12 +111,15 @@ class ExternalTool[ArgsT: BaseModel](BaseTool[ArgsT], ABC):
 
         Returns:
             A :class:`ToolResult` wrapping the operation text and any citable
-            sources, or the soft unavailable message.
+            sources, the soft unavailable message, or a typed failure.
         """
         gate = await self._ensure_available()
         if gate is not None:
             return ToolResult(success=True, data=gate)
-        text, sources = await self._execute(args)
+        try:
+            text, sources = await self._execute(args)
+        except ToolError as exc:
+            return ToolResult(success=False, data="", error=exc.message)
         return ToolResult(success=True, data=text, sources=sources)
 
     @abstractmethod
