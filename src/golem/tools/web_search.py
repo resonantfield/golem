@@ -43,6 +43,16 @@ class WebSearchTool(ExternalTool[WebSearchArgs]):
 
     health_path = "/healthz"
 
+    max_concurrency = 3
+    """Measured 2026-08-25. SearXNG fans each query out to every enabled engine,
+    so this is also the concurrency seen by each upstream engine. DuckDuckGo's
+    bot blocker serves a challenge page above 4 concurrent requests from one IP:
+    40 sequential and 4-concurrent bursts were clean, 6 concurrent lost 2 of 6,
+    8 and 10 concurrent failed completely and escalated to HTTP 403. Set to 3
+    rather than 4 because exceeding the threshold costs minutes of blackout while
+    staying under costs seconds per round.
+    """
+
     def __init__(self, base_url: str | None = None) -> None:
         """Resolve the SearXNG base URL from the argument or ``SEARXNG_URL``.
 

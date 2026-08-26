@@ -78,7 +78,7 @@ Health Monitor (background) ---> probes backends + tools ---> /health, status pa
 
 **Agent Layer** (`golem/agent/`): LangGraph graph definitions, reusable node functions, and agent state models. Node functions are plain async functions with dependency injection -- they receive LLM clients, tool registries, and status emitters as parameters, making them testable in isolation.
 
-**Tool Layer** (`golem/tools/`): Plugin-based tool system. Tools inherit from `BaseTool`, register with the `ToolRegistry`, and are discovered at startup from an explicit manifest. The registry supports pre/post execution hooks for logging, rate limiting, and auditing.
+**Tool Layer** (`golem/tools/`): Plugin-based tool system. Tools inherit from `BaseTool`, register with the `ToolRegistry`, and are discovered at startup from an explicit manifest. The registry supports pre/post execution hooks for logging, metrics, and auditing; hooks observe rather than gate, so concurrency limiting lives on `ExternalTool` instead (see Tool Lifecycle Hooks).
 
 **LLM Layer** (`golem/llm/`): Async HTTP client wrapping `httpx`, targeting OpenAI-compatible endpoints. Handles reasoning format parsing (extracting `<think>` blocks), error recovery, and timeout management. The `ModelRouter` selects backends based on capability requirements. For the research topology, an `AdmissionRouter` sits in front of the client: it routes every supervisor and worker call through a slot-and-health-aware admission layer (placement on a healthy backend with a free slot, deadline-bounded waiting under contention, transport-error failover, and a degraded fallback to the supervisor backend when no worker backend is healthy).
 
@@ -228,9 +228,12 @@ No core code changes required. The registry discovers and registers the tool at 
 The `ToolRegistry` supports pre-execution and post-execution hooks -- async callables that run before and after every tool invocation. Uses include:
 
 - **Logging**: record every tool call with inputs, outputs, and duration
-- **Rate limiting**: prevent runaway loops from calling a tool excessively
-- **Approval**: pause for user confirmation before executing high-impact tools (future)
+- **Metrics**: track call counts, durations, and failure rates per tool
 - **Auditing**: record tool usage for post-hoc analysis of agent behavior
+
+Hooks observe; they do not gate. A pre-hook returns `None` and its exceptions are caught and logged, so it cannot block, delay, or veto a call, and the post-hook is not `finally`-guaranteed, so anything a pre-hook acquires has no reliable release. Gating uses -- concurrency limiting, rate limiting, and the eventual human approval of high-impact tool calls -- therefore cannot be built on hooks as they stand; each needs a change to the invoke contract.
+
+Concurrency limiting accordingly lives on `ExternalTool.execute` instead. Each external tool holds its own `asyncio.Semaphore`, sized by a `max_concurrency` class attribute that subclasses override. The permit is taken before the availability check (which issues its own outbound re-probe) and released in a `finally` on every exit path, and a caller that waits past `acquire_timeout` gets a failed result without taking a permit. Because tool instances are process singletons shared by every worker, this bounds a tool's total outbound concurrency for the process. `web_search` caps at 3, a measured value set by an upstream engine's bot-blocker threshold rather than a preference; the base default of 64 is deliberately non-binding.
 
 Hooks are registered on the registry, not on individual tools. They apply uniformly.
 
