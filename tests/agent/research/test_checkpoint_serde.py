@@ -27,6 +27,7 @@ from golem.agent.research.models import (
     Source,
     SubtaskSpec,
 )
+from golem.tools.provenance import SourceOrigin
 
 
 def test_sourced_finding_roundtrips() -> None:
@@ -115,6 +116,61 @@ def test_agentstate_sources_roundtrip() -> None:
     restored = serde.loads_typed(serde.dumps_typed(sources))
 
     assert restored == sources
+
+
+def test_sourced_finding_with_origin_roundtrips(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """``Source.origin`` survives a checkpoint round-trip with its enum identity.
+
+    ``StrEnum`` members are ``str`` instances and the value rides the msgpack path
+    cleanly. langgraph does log "Deserializing unregistered type" for
+    ``SourceOrigin``, but that warning is not specific to this field: it fires for
+    every non-builtin in research state, including the ``FindingStatus`` enum that
+    has shipped on this same model since M2, and ``Finding`` itself. So the test
+    asserts parity rather than silence: ``origin`` must be no worse than the
+    ``status`` enum beside it. Typing the field as a ``Literal`` (the spec's 5.5
+    fallback) would silence one of those three warnings and leave the checkpoint
+    just as blocked if langgraph ever enforces the allowlist, at the cost of
+    diverging the field's type from the enum used everywhere else.
+
+    langgraph warns once per type process-wide, so the dedup set is reset first;
+    otherwise an earlier test could mask the comparison.
+    """
+    import logging
+
+    from langgraph.checkpoint.serde import jsonplus
+
+    monkeypatch.setattr(jsonplus, "_warned_unregistered_types", set())
+    serde = JsonPlusSerializer()
+    finding = Finding(
+        subtask_id="subtask-1",
+        subtask="Investigate the topic",
+        content="A summarized answer.",
+        sources=[
+            Source(
+                url="https://example.test/article",
+                title="Article",
+                origin=SourceOrigin.SEARCHED,
+            )
+        ],
+        status=FindingStatus.OK,
+    )
+
+    with caplog.at_level(logging.WARNING, logger=jsonplus.logger.name):
+        restored = serde.loads_typed(serde.dumps_typed(finding))
+
+    assert restored == finding
+    assert restored.sources[0].origin is SourceOrigin.SEARCHED
+
+    unregistered = " ".join(
+        record.getMessage()
+        for record in caplog.records
+        if "Deserializing unregistered type" in record.getMessage()
+    )
+    # Parity: the new enum warns exactly when the pre-existing one does.
+    assert ("SourceOrigin" in unregistered) == ("FindingStatus" in unregistered), unregistered
 
 
 def test_source_url_validation_rejects_invalid() -> None:

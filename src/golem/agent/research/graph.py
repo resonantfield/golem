@@ -28,7 +28,7 @@ on a follow-up request so the run carries the prior report forward.
 
 import asyncio
 import logging
-from collections.abc import Callable, Coroutine
+from collections.abc import Callable, Coroutine, Iterable
 from typing import Any
 
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage
@@ -55,6 +55,7 @@ from golem.agent.research.models import (
     FinishResearch,
     ResearchDecision,
     ResearchPlan,
+    Source,
     SubtaskSpec,
 )
 from golem.agent.research.prompts import (
@@ -84,7 +85,9 @@ from golem.exceptions import (
 from golem.llm.admission import AdmissionRouter
 from golem.llm.models import TokenUsage
 from golem.status import StatusEmitter, StreamingStatusEmitter
+from golem.tools.provenance import SourceOrigin
 from golem.tools.registry import ToolRegistry
+from golem.urls import extract_urls
 
 logger = logging.getLogger(__name__)
 
@@ -236,6 +239,33 @@ def _continuation_offer(reason: str) -> str:
     )
 
 
+def research_user_urls(query: str, carry_forward: str | None) -> list[str]:
+    """Return the URLs a research run should attribute to the user.
+
+    Taken from the user's own text, never from anything the supervisor wrote: the
+    supervisor may paraphrase or drop a link, and a user-supplied URL must
+    classify as ``USER`` regardless.
+
+    ``carry_forward`` is included because a continuation seed keeps only the
+    latest human turn (the approval message) and carries the prior report
+    separately. Without this, a URL the user pasted in their first message would
+    look model-originated on the continuation. It closes the case whenever the
+    URL survived into the report text.
+
+    Args:
+        query: The latest human turn.
+        carry_forward: The prior run's report on a continuation, else ``None``.
+
+    Returns:
+        The URLs to seed the provenance registry with, deduplicated in order.
+    """
+    urls = extract_urls(query)
+    if carry_forward:
+        seen = set(urls)
+        urls.extend(url for url in extract_urls(carry_forward) if url not in seen)
+    return urls
+
+
 def _latest_query(messages: list[BaseMessage]) -> str:
     """Return the most recent human turn as the research query.
 
@@ -308,6 +338,29 @@ def _finding_census(findings: list[Finding]) -> str:
         ("errored", sum(1 for f in findings if f.status is FindingStatus.ERRORED)),
     ]
     return ", ".join(f"{n} {label}" for label, n in counts if n)
+
+
+def _origin_counts(sources: Iterable[Source]) -> dict[str, int]:
+    """Count sources by how their URL was obtained, as structured log fields.
+
+    The ``sources_model`` count is the fabrication signal: URLs a worker produced
+    from nothing, having neither searched for them nor followed a link. Counting
+    only; nothing gates on the result and nothing aggregates across runs.
+
+    Args:
+        sources: The sources to tally.
+
+    Returns:
+        ``sources_total`` plus one ``sources_<origin>`` key per
+        :class:`~golem.tools.provenance.SourceOrigin` member, zeros included so
+        the field set is stable across log lines.
+    """
+    counts = {f"sources_{origin.value}": 0 for origin in SourceOrigin}
+    total = 0
+    for source in sources:
+        counts[f"sources_{source.origin.value}"] += 1
+        total += 1
+    return {"sources_total": total, **counts}
 
 
 def _cap_subtasks(subtasks: list[SubtaskSpec], max_workers: int) -> list[SubtaskSpec]:
@@ -517,6 +570,10 @@ async def run_round(
         "delegating", f"Dispatching {len(dispatched)} researcher(s) for round {round_no}."
     )
 
+    # Resolved once per round and handed to every worker, which installs it in
+    # its own provenance registry.
+    user_urls = research_user_urls(_latest_query(state["messages"]), state["carry_forward"])
+
     tasks = [
         run_worker(
             subtask,
@@ -528,6 +585,7 @@ async def run_round(
             project_context=state["golem_md"] or None,
             status_writer=writer,
             worker_max_llm_calls=limits.worker.max_llm_calls,
+            user_urls=user_urls,
         )
         for subtask, subtask_id in dispatched
     ]
@@ -561,6 +619,15 @@ async def run_round(
                 uncovered=[],
             )
         )
+
+    logger.info(
+        "round source provenance",
+        extra={
+            "correlation_id": state["correlation_id"],
+            "round": round_no,
+            **_origin_counts(source for finding in findings for source in finding.sources),
+        },
+    )
 
     census = _finding_census(findings)
     summary = f"Round {round_no} complete: {len(findings)} finding(s)"
@@ -799,7 +866,7 @@ def _build_modelless_report(findings: list[Finding], numbered: list[NumberedSour
             )
         if finding.uncovered:
             parts.append("Open gaps: " + "; ".join(finding.uncovered))
-    sources_section = render_sources_section([], numbered)
+    sources_section = render_sources_section(numbered)
     if sources_section:
         parts.append(sources_section)
     # The footer names the same stop reason as the preamble: the model was
@@ -842,6 +909,13 @@ async def synthesize(
     findings = state["findings"]
     numbered = build_numbered_sources(findings)
     valid = {ns.number for ns in numbered}
+    logger.info(
+        "citable source provenance",
+        extra={
+            "correlation_id": state["correlation_id"],
+            **_origin_counts(ns.source for ns in numbered),
+        },
+    )
 
     messages = synthesize_messages(query, findings, numbered, state["golem_md"])
     attempt = await _synthesize_with_retry(admission, emitter, messages)
@@ -890,8 +964,14 @@ async def synthesize(
             logger.warning("citations still unresolved after repair; stripping dangling markers")
             report = strip_invalid_citations(report, valid)
 
-    used, referenced = split_used_referenced(report, numbered)
-    sources_section = render_sources_section(used, referenced)
+    # Only the cited half is rendered: a gathered-but-uncited page backed no
+    # claim. When nothing survived as a citation (the model cited none, or the
+    # integrity guard stripped the last marker), the body is in the same state as
+    # a modelless report, so fall back to listing everything rather than shipping
+    # a report with no sources at all. Everything in the numbered set has already
+    # survived rejection, so that fallback is real pages, not error pages.
+    used, _uncited = split_used_referenced(report, numbered)
+    sources_section = render_sources_section(used or numbered)
     if sources_section:
         report = f"{report}\n\n{sources_section}"
     if state["stopped_on_limit"]:

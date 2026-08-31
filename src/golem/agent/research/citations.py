@@ -11,6 +11,7 @@ graph so they can be unit-tested in isolation:
   back out of a report and check them against the set (the integrity guard).
 - :func:`split_used_referenced` splits the set into the sources the report
   actually cited (used) and the rest it gathered but did not cite (referenced).
+  Only the cited half is rendered; the rest is dropped.
 - :func:`strip_invalid_citations` removes any dangling marker the model still
   emitted after the one allowed repair, so the report never ships a citation that
   points nowhere.
@@ -22,6 +23,7 @@ import re
 from pydantic import BaseModel, ConfigDict
 
 from golem.agent.research.models import Finding, Source
+from golem.urls import normalize_url
 
 # Matches an inline citation marker like ``[3]``. Only digit runs match, so the
 # continuation marker and ordinary bracketed prose are never mistaken for a
@@ -48,11 +50,19 @@ class NumberedSource(BaseModel):
 
 
 def build_numbered_sources(findings: list[Finding]) -> list[NumberedSource]:
-    """Build the numbered, deduped citable set from all findings' sources.
+    """Build the numbered, deduped citable set from the findings' sources.
 
-    Sources are deduped by URL and numbered in order of first appearance across
-    the findings (and, within a finding, in source order). The first occurrence
-    of a URL fixes both its number and its title; later occurrences are dropped.
+    Sources are deduped by normalized URL and numbered in order of first
+    appearance across the findings (and, within a finding, in source order). The
+    first occurrence fixes the number and the displayed title and URL; later
+    occurrences are dropped. Comparison is normalized so a trailing slash or a
+    tracking parameter cannot mint a second number for one page, while genuinely
+    different paths (``/a.htm`` versus ``/a.html``) stay separate.
+
+    Findings with no content are skipped: a finding that backs no claim cites
+    nothing, so the pages it happened to read are residue rather than references.
+    The test is on ``content``, not on ``status``, because a finding can be
+    ``EMPTY`` for having content but no sources, and those sources are legitimate.
 
     Args:
         findings: The findings accumulated across all research rounds.
@@ -62,8 +72,10 @@ def build_numbered_sources(findings: list[Finding]) -> list[NumberedSource]:
     """
     seen: dict[str, NumberedSource] = {}
     for finding in findings:
+        if not finding.content:
+            continue
         for source in finding.sources:
-            key = str(source.url)
+            key = normalize_url(str(source.url))
             if key not in seen:
                 seen[key] = NumberedSource(number=len(seen) + 1, source=source)
     return list(seen.values())
@@ -143,30 +155,23 @@ def _render_entry(numbered_source: NumberedSource) -> str:
     return f"[{numbered_source.number}] {url}"
 
 
-def render_sources_section(
-    used: list[NumberedSource],
-    referenced: list[NumberedSource],
-) -> str:
-    """Render the appended sources section, or ``""`` when there are no sources.
+def render_sources_section(sources: list[NumberedSource]) -> str:
+    """Render the appended sources section, or ``""`` when there is nothing to list.
 
-    The cited sources are listed under "Sources cited" and the gathered-but-uncited
-    sources under "Additional sources consulted". A group is omitted when empty.
+    One flat list under ``## Sources``. The former "Additional sources consulted"
+    group is gone: it collected every page any worker fetched whether or not it
+    grounded a claim, which made an error page indistinguishable from a real
+    reference. Synthesis passes the cited set; the modelless fallback, which emits
+    no citation markers at all, passes everything it gathered.
 
     Args:
-        used: The sources the report cited.
-        referenced: The sources gathered but not cited in the body.
+        sources: The numbered sources to list.
 
     Returns:
-        The formatted markdown section, or an empty string when both groups are
-        empty (no sources were gathered).
+        The formatted markdown section, or an empty string when ``sources`` is
+        empty.
     """
-    if not used and not referenced:
+    if not sources:
         return ""
-    parts: list[str] = ["## Sources"]
-    if used:
-        parts.append("Sources cited:\n" + "\n".join(_render_entry(ns) for ns in used))
-    if referenced:
-        parts.append(
-            "Additional sources consulted:\n" + "\n".join(_render_entry(ns) for ns in referenced)
-        )
-    return "\n\n".join(parts)
+    entries = "\n".join(_render_entry(ns) for ns in sources)
+    return f"## Sources\n{entries}"

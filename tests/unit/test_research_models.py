@@ -16,6 +16,7 @@ from golem.agent.research.models import (
     SubtaskSpec,
     WorkerResult,
 )
+from golem.tools.provenance import SourceOrigin
 
 _RESEARCH_DECISION = TypeAdapter(ResearchDecision)
 _ASSESS_DECISION = TypeAdapter(AssessDecision)
@@ -106,6 +107,12 @@ class TestConstructionAndRoundTrip:
         finding."""
         assert WorkerResult(content="").content == ""
         assert WorkerResult.model_validate({"content": ""}).content == ""
+
+    def test_source_origin_defaults_to_unknown(self) -> None:
+        """The default keeps existing construction sites and old checkpoints working."""
+        source = Source(url="https://example.com/page")  # type: ignore[arg-type]
+        assert source.origin is SourceOrigin.UNKNOWN
+        assert Source.model_validate(source.model_dump()) == source
 
     def test_finding_defaults_and_round_trip(self) -> None:
         finding = Finding(

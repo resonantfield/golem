@@ -44,6 +44,7 @@ from golem.config import ResearchLimits, ResearchRoleBudget
 from golem.exceptions import BackendsExhaustedError, LLMClientError
 from golem.llm.models import TokenUsage
 from golem.status import CollectingStatusEmitter, StatusEvent
+from golem.tools.provenance import SourceOrigin
 
 # ---------------------------------------------------------------------------
 # Fakes and helpers
@@ -369,6 +370,56 @@ async def test_run_round_appends_one_finding_per_subtask() -> None:
     assert result["round"] == 1
 
 
+async def test_run_round_logs_the_origin_distribution(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Provenance measurement: each round reports how its sources were obtained.
+
+    The MODEL count is the fabrication signal, and it is the number that decides
+    whether identifier-addressed search results are worth building.
+    """
+    import logging
+
+    plan = ResearchPlan(plan="p", subtasks=[_subtask("a")])
+    final: AgentState = {
+        "messages": [
+            HumanMessage(content="q"),
+            AIMessage(content='{"content": "done", "uncovered": []}'),
+        ],
+        "status_updates": [],
+        "correlation_id": "c",
+        "budget_usage": {"llm_calls": 1, "tool_calls": 0, "total_tokens": 1},
+        "sources": [
+            Source(url="https://s.test/1", origin=SourceOrigin.SEARCHED),  # type: ignore[arg-type]
+            Source(url="https://s.test/2", origin=SourceOrigin.SEARCHED),  # type: ignore[arg-type]
+            Source(url="https://d.test/1", origin=SourceOrigin.DERIVED),  # type: ignore[arg-type]
+            Source(url="https://m.test/1", origin=SourceOrigin.MODEL),  # type: ignore[arg-type]
+        ],
+    }
+
+    # One scripted response for the worker's finalize call; without it the
+    # worker errors and its sources never reach a Finding.
+    admission = FakeAdmission([AIMessage(content='{"content": "done", "uncovered": []}')])
+
+    with caplog.at_level(logging.INFO, logger="golem.agent.research.graph"):
+        await run_round(
+            _state(plan=plan),
+            worker=_StubWorker(final),
+            admission=admission,
+            writer=lambda _e: None,
+            limits=_limits(),
+        )
+
+    record = next(r for r in caplog.records if r.getMessage() == "round source provenance")
+    assert record.round == 1
+    assert record.sources_total == 4
+    assert record.sources_searched == 2
+    assert record.sources_derived == 1
+    assert record.sources_model == 1
+    assert record.sources_user == 0
+    assert record.sources_unknown == 0
+
+
 async def test_run_round_status_line_reports_partial_omitting_zero_categories() -> None:
     """Status census: the round-complete census names every non-zero status and omits zeros;
     two PARTIAL findings read '2 partial', not '0 ok, 2 partial'."""
@@ -607,19 +658,66 @@ async def test_synthesize_returns_report_with_no_sources_unchanged() -> None:
     assert admission.calls[0][0] == "supervisor"
 
 
-async def test_synthesize_appends_sources_section_with_used_referenced_split() -> None:
-    # Two sources: the report cites only the first, so it is "used" and the
-    # second is "referenced" (gathered but not cited).
+async def test_synthesize_appends_only_the_cited_sources() -> None:
+    # Two sources gathered, one cited. Only the cited source is listed: an
+    # uncited page backed no claim and is not a reference.
     admission = FakeAdmission([AIMessage(content="Finding rests on [1].")])
     finding = _finding_with_sources("https://a.test/", "https://b.test/")
     result = await synthesize(_state(findings=[finding]), admission=admission, emitter=_emitter())
 
     report = result["report"]
     assert "## Sources" in report
-    assert "Sources cited:" in report
     assert "[1] https://a.test/" in report
-    assert "Additional sources consulted:" in report
+    assert "Additional sources consulted" not in report
+    assert "https://b.test/" not in report
+
+
+async def test_synthesize_lists_all_sources_when_the_report_cited_none() -> None:
+    """Sources gathered but nothing cited: list them all, not nothing.
+
+    The companion to the no-sources-at-all case above, which renders no section.
+    Everything in the numbered set has already survived rejection, so this is a
+    real page that did not ground a claim, not a citation titled "404!".
+    """
+    admission = FakeAdmission([AIMessage(content="A report with no citation markers.")])
+    finding = _finding_with_sources("https://a.test/", "https://b.test/")
+    result = await synthesize(_state(findings=[finding]), admission=admission, emitter=_emitter())
+
+    report = result["report"]
+    assert "## Sources" in report
+    assert "[1] https://a.test/" in report
     assert "[2] https://b.test/" in report
+
+
+async def test_synthesize_logs_the_citable_origin_distribution(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """The same distribution over the set actually offered to the model."""
+    import logging
+
+    admission = FakeAdmission([AIMessage(content="A report citing [1].")])
+    finding = Finding(
+        subtask_id="s",
+        subtask="o",
+        content="c",
+        sources=[
+            Source(url="https://u.test/1", origin=SourceOrigin.USER),  # type: ignore[arg-type]
+            Source(url="https://m.test/1", origin=SourceOrigin.MODEL),  # type: ignore[arg-type]
+            Source(url="https://x.test/1"),  # defaults to UNKNOWN
+        ],
+        status=FindingStatus.OK,
+    )
+
+    with caplog.at_level(logging.INFO, logger="golem.agent.research.graph"):
+        await synthesize(_state(findings=[finding]), admission=admission, emitter=_emitter())
+
+    record = next(r for r in caplog.records if r.getMessage() == "citable source provenance")
+    assert record.sources_total == 3
+    assert record.sources_user == 1
+    assert record.sources_model == 1
+    assert record.sources_unknown == 1
+    assert record.sources_searched == 0
+    assert record.sources_derived == 0
 
 
 async def test_synthesize_integrity_guard_repairs_once_on_out_of_range_citation() -> None:
@@ -642,7 +740,12 @@ async def test_synthesize_integrity_guard_repairs_once_on_out_of_range_citation(
 async def test_synthesize_strips_dangling_citation_when_repair_still_invalid() -> None:
     # Both the draft and the repair cite an out-of-range [5]; after the capped
     # repair the dangling marker is stripped, leaving no citation that points
-    # nowhere. The valid source [1] still appears in the appended sources list.
+    # nowhere.
+    #
+    # Stripping the last marker also empties the cited set, so the report ships
+    # with no sources section at all even though a real page was read. That is
+    # the deliberate consequence of listing only what the report cited: with
+    # every citation gone there is nothing the text is grounded in to list.
     admission = FakeAdmission(
         [
             AIMessage(content="A claim [5]."),  # invalid
@@ -655,7 +758,10 @@ async def test_synthesize_strips_dangling_citation_when_repair_still_invalid() -
     assert len(admission.calls) == 2
     assert "[5]" not in result["report"]  # the dangling marker is stripped
     assert "A claim." in result["report"]  # the leading space was cleaned up too
-    assert "[1] https://a.test/" in result["report"]  # the real source is still listed
+    # Stripping the last marker leaves a body citing nothing, which is the same
+    # state as a modelless report: list everything that survived rejection rather
+    # than shipping a report with no sources at all.
+    assert "[1] https://a.test/" in result["report"]
 
 
 async def test_synthesize_surfaces_gaps_in_the_prompt() -> None:
@@ -723,6 +829,31 @@ async def test_synthesize_raise_through_is_contained_with_modelless_report() -> 
     assert admission.calls == 2  # one retry: two attempts before degrading
     # The node returned a report and a final message; it never raised.
     assert result["messages"][-1].content == report
+
+
+async def test_modelless_report_lists_every_source_under_one_heading() -> None:
+    """The degraded path emits no [n] markers, so nothing would be "cited".
+
+    Listing everything consulted under a plain heading is the honest description
+    of that report; dropping the section would lose attribution entirely.
+    """
+    findings = [
+        _finding_with_sources(
+            "https://ex.test/a", "https://ex.test/b", content="c", subtask="the subtask"
+        )
+    ]
+
+    result = await synthesize(
+        _state(findings=findings, stopped_on_limit=False),
+        admission=_RaisingAdmission(),  # type: ignore[arg-type]
+        emitter=_emitter(),
+    )
+
+    report = result["report"]
+    assert "## Sources" in report
+    assert "https://ex.test/a" in report
+    assert "https://ex.test/b" in report
+    assert "Additional sources consulted" not in report
 
 
 async def test_synthesize_passes_no_run_deadline() -> None:

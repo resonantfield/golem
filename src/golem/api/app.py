@@ -2,7 +2,7 @@
 
 import asyncio
 import logging
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from typing import Any
@@ -29,6 +29,8 @@ from golem.config import GolemConfig, ResearchLimits, load_config
 from golem.health.monitor import HealthMonitor
 from golem.logging_config import configure_logging
 from golem.status import StatusEvent, current_correlation_id, new_correlation_id
+from golem.tools.provenance import activate, deactivate
+from golem.urls import extract_urls
 
 logger = logging.getLogger(__name__)
 
@@ -307,6 +309,7 @@ def create_app(config: GolemConfig | None = None) -> FastAPI:
         messages = _convert_messages(body.messages)
         if not messages:
             raise HTTPException(status_code=400, detail="No messages provided.")
+        user_urls = react_user_urls(messages)
 
         # The research topology runs over ResearchState with a per-run golem.md
         # snapshot, a wall-clock deadline, and a recursion limit sized to its
@@ -353,6 +356,7 @@ def create_app(config: GolemConfig | None = None) -> FastAPI:
                     thread_id,
                     correlation_id,
                     recursion_limit=recursion_limit,
+                    user_urls=None if topology.builder == "research" else user_urls,
                 ),
                 media_type="text/event-stream",
             )
@@ -361,7 +365,17 @@ def create_app(config: GolemConfig | None = None) -> FastAPI:
         config: dict[str, Any] = {"configurable": {"thread_id": thread_id}}
         if recursion_limit is not None:
             config["recursion_limit"] = recursion_limit
-        result = await graph.ainvoke(initial_state, config=config)
+        # Research seeds its registry per worker (each round dispatches its own);
+        # ReAct has no such boundary, so the whole run shares one registry
+        # installed here. A ContextVar set inside a graph node would not survive
+        # to the next node, and ReAct records a search in one tools turn and
+        # fetches in a later one.
+        react_token = None if topology.builder == "research" else activate(user_urls)
+        try:
+            result = await graph.ainvoke(initial_state, config=config)
+        finally:
+            if react_token is not None:
+                deactivate(react_token)
         final_message = result["messages"][-1]
         content = final_message.content if hasattr(final_message, "content") else ""
 
@@ -428,6 +442,35 @@ def _seed_research_state(
     }
 
 
+def react_user_urls(messages: Sequence[BaseMessage]) -> list[str]:
+    """Return the URLs to attribute to the user for a ReAct run.
+
+    Reads every human turn, not just the latest: ReAct is multi-turn, so a URL
+    pasted in turn 1 and followed up on in turn 4 must still classify as ``USER``
+    when it is fetched. This deliberately differs from the research topology,
+    which seeds from the latest query plus the carried-forward report because a
+    continuation discards prior history.
+
+    Args:
+        messages: The converted request messages (full conversation history).
+
+    Returns:
+        The URLs to seed the provenance registry with, deduplicated in order.
+    """
+    urls: list[str] = []
+    seen: set[str] = set()
+    for message in messages:
+        if not isinstance(message, HumanMessage):
+            continue
+        content = message.content
+        text = content if isinstance(content, str) else str(content)
+        for url in extract_urls(text):
+            if url not in seen:
+                seen.add(url)
+                urls.append(url)
+    return urls
+
+
 def _resolve_topology(config: GolemConfig, model_name: str) -> str:
     """Resolve an OpenAI model name to a topology key.
 
@@ -458,6 +501,7 @@ async def _stream_graph(
     correlation_id: str,
     *,
     recursion_limit: int | None = None,
+    user_urls: Sequence[str] | None = None,
 ) -> AsyncIterator[str]:
     """Drive the graph and yield SSE chunks in real time.
 
@@ -474,6 +518,8 @@ async def _stream_graph(
         correlation_id: Request-scoped ID for log correlation.
         recursion_limit: LangGraph supersteps budget for this run; ``None`` keeps
             the default (the research topology sets one sized to its round cap).
+        user_urls: URLs from the user's own turns, seeding a provenance registry
+            for the whole run. ``None`` for research, which seeds per worker.
 
     Yields:
         SSE-formatted strings.
@@ -487,6 +533,10 @@ async def _stream_graph(
     )
     saw_status = False
     last_visible: tuple[str, str, str] | None = None
+    # Torn down in a finally rather than after the loop, so an early client
+    # disconnect (which closes this generator with GeneratorExit, not an
+    # Exception) cannot leave a registry installed to misattribute a later request.
+    token = None if user_urls is None else activate(user_urls)
     try:
         async for event in graph.astream(initial_state, config, stream_mode="custom"):
             if isinstance(event, StatusEvent):
@@ -513,4 +563,7 @@ async def _stream_graph(
             exc_info=exc,
             extra={"correlation_id": correlation_id},
         )
+    finally:
+        if token is not None:
+            deactivate(token)
     yield format_done()

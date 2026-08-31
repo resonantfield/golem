@@ -118,27 +118,91 @@ def test_strip_invalid_citations_noop_when_all_valid() -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_render_sources_section_lists_used_then_referenced() -> None:
-    used = [
+def test_render_sources_section_lists_the_cited_set() -> None:
+    cited = [
         NumberedSource(number=1, source=Source(url="https://a.test/", title="A")),  # type: ignore[arg-type]
+        NumberedSource(number=3, source=Source(url="https://c.test/")),  # type: ignore[arg-type]
     ]
-    referenced = [
-        NumberedSource(number=2, source=Source(url="https://b.test/")),  # type: ignore[arg-type]
-    ]
-    section = render_sources_section(used, referenced)
+    section = render_sources_section(cited)
 
     assert section.startswith("## Sources")
-    assert "Sources cited:\n[1] A - https://a.test/" in section
-    assert "Additional sources consulted:\n[2] https://b.test/" in section
+    assert "[1] A - https://a.test/" in section
+    assert "[3] https://c.test/" in section
 
 
 def test_render_sources_section_empty_when_no_sources() -> None:
-    assert render_sources_section([], []) == ""
+    assert render_sources_section([]) == ""
 
 
-def test_render_sources_section_omits_empty_groups() -> None:
-    referenced = [NumberedSource(number=1, source=Source(url="https://a.test/"))]  # type: ignore[arg-type]
-    section = render_sources_section([], referenced)
+def test_render_sources_section_has_no_additional_consulted_group() -> None:
+    """The junk drawer is gone: only what the report cited is listed.
 
-    assert "Sources cited:" not in section  # the used group is omitted
-    assert "Additional sources consulted:" in section
+    A gathered-but-uncited page backed no claim, and listing it under a heading
+    of its own made an error page indistinguishable from a real reference.
+    """
+    cited = [NumberedSource(number=1, source=Source(url="https://a.test/"))]  # type: ignore[arg-type]
+    section = render_sources_section(cited)
+
+    assert "Additional sources consulted" not in section
+    assert "Sources cited:" not in section  # no group headings remain at all
+
+
+# Whether an uncited-but-non-empty numbered set falls back to listing everything
+# is decided in ``synthesize``, not here; see test_research_graph.py. This module
+# only pins the renderer contract: what it is handed is what it lists.
+
+
+# ---------------------------------------------------------------------------
+# Normalized dedup and content-less findings
+# ---------------------------------------------------------------------------
+
+
+def test_numbered_set_collapses_urls_differing_only_by_noise() -> None:
+    """Trailing slash, host case, and tracking params are the same resource."""
+    findings = [_finding("https://x.com/a/"), _finding("https://X.com/a?utm_source=y")]
+    numbered = build_numbered_sources(findings)
+
+    assert len(numbered) == 1
+    # The displayed URL is the original, not the normalized form.
+    assert str(numbered[0].source.url) == "https://x.com/a/"
+
+
+def test_numbered_set_keeps_htm_and_html_separate() -> None:
+    """Over-normalization guard: these are different resources, not variants.
+
+    The seven-guess problem is fixed by rejecting 404s, not by merging paths.
+    """
+    findings = [_finding("https://x.com/a.htm"), _finding("https://x.com/a.html")]
+    numbered = build_numbered_sources(findings)
+
+    assert [str(ns.source.url) for ns in numbered] == [
+        "https://x.com/a.htm",
+        "https://x.com/a.html",
+    ]
+
+
+def test_finding_with_no_content_contributes_no_sources() -> None:
+    """A finding that backs no claim contributes residue, not references."""
+    contentful = _finding("https://kept.test/")
+    empty = Finding(
+        subtask_id="s",
+        subtask="o",
+        content="",
+        sources=[Source(url="https://dropped.test/")],  # type: ignore[arg-type]
+        status=FindingStatus.ERRORED,
+    )
+    numbered = build_numbered_sources([contentful, empty])
+
+    assert [str(ns.source.url) for ns in numbered] == ["https://kept.test/"]
+
+
+def test_empty_status_finding_with_content_keeps_its_sources() -> None:
+    """EMPTY means content-but-no-sources; the filter is on content, not status."""
+    finding = Finding(
+        subtask_id="s",
+        subtask="o",
+        content="a real answer",
+        sources=[Source(url="https://kept.test/")],  # type: ignore[arg-type]
+        status=FindingStatus.EMPTY,
+    )
+    assert len(build_numbered_sources([finding])) == 1

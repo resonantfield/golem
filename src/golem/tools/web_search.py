@@ -10,11 +10,21 @@ from golem.agent.research.models import Source
 from golem.health.models import HealthReason
 from golem.tools.base import ToolError, ToolMetadata
 from golem.tools.external import ExternalTool
+from golem.tools.provenance import record_searched
 
 logger = logging.getLogger(__name__)
 
 SEARCH_TIMEOUT: float = 15.0  # headroom over SearXNG's multi-engine aggregation
 _SNIPPET_MAX_CHARS: int = 200
+
+# Infobox prose (a Wikipedia lead section) is worth more per character than a
+# search snippet, so it gets a larger budget. Kept distinct from
+# _SNIPPET_MAX_CHARS so the two can be tuned independently.
+_INFOBOX_MAX_CHARS: int = 400
+
+# SearXNG typically returns zero or one infobox. Rendering is capped; recording
+# is not, since every infobox URL came from an engine rather than from the model.
+_MAX_INFOBOXES: int = 2
 
 # HTTP status codes used for classification (named to satisfy ruff's magic-value rule).
 _UNAUTHORIZED = 401
@@ -116,8 +126,13 @@ class WebSearchTool(ExternalTool[WebSearchArgs]):
             return f"{self.name}: request failed (HTTP {resp.status_code}).", []
 
         data = resp.json()
+        # SearXNG puts an engine's structured answer (the wikipedia article, for
+        # one) in a separate top-level array, not in ``results``. Parsing only
+        # ``results`` made those URLs unreachable: the engine answered and nothing
+        # read the field it answered in.
+        infoboxes = self._infoboxes(data)
         results = data.get("results", [])[: args.num_results]
-        if not results:
+        if not results and not infoboxes:
             # Distinguish engine dropout (success-shaped emptiness) from a genuine
             # zero-hit query: an empty result set with unresponsive engines is a
             # transient failure, not "no results".
@@ -131,7 +146,136 @@ class WebSearchTool(ExternalTool[WebSearchArgs]):
                     "search engines unresponsive; retry later or proceed with fetched sources"
                 )
             return f"No results found for: {args.query}", []
-        return self._format_results(results), []
+        # Record the result URLs as independently discovered, so a later fetch of
+        # one of them classifies as SEARCHED rather than as a model invention.
+        # Still no sources: a search hit is discovery, not a citable read, and an
+        # infobox is discovery material too.
+        record_searched(
+            str(result.get("url", "")).strip() for result in results if result.get("url")
+        )
+        record_searched(self._infobox_urls(infoboxes))
+        return self._render(args.query, infoboxes, results), []
+
+    @staticmethod
+    def _infoboxes(data: dict[str, object]) -> list[dict[str, object]]:
+        """Return the response's infoboxes, tolerating a missing or odd shape.
+
+        Args:
+            data: The decoded SearXNG JSON response.
+
+        Returns:
+            The infobox objects, empty when the key is absent or not a list.
+        """
+        raw = data.get("infoboxes")
+        if not isinstance(raw, list):
+            return []
+        return [box for box in raw if isinstance(box, dict)]
+
+    @staticmethod
+    def _infobox_urls(boxes: list[dict[str, object]]) -> list[str]:
+        """Return every absolute http(s) URL the infoboxes carry.
+
+        The primary ``id`` plus each ``urls[].url``, across all infoboxes rather
+        than only the rendered ones. Some infoboxes carry an official site or a
+        Wikidata link alongside the article; those came from the engine, not the
+        model, so recording them is consistent with the provenance rule. Anything
+        that is not an absolute http(s) URL is skipped rather than raising.
+
+        Args:
+            boxes: The response's infoboxes.
+
+        Returns:
+            The recordable URLs, in first-appearance order.
+        """
+        urls: list[str] = []
+        for box in boxes:
+            candidates: list[object] = [box.get("id")]
+            raw = box.get("urls")
+            if isinstance(raw, list):
+                candidates.extend(entry.get("url") for entry in raw if isinstance(entry, dict))
+            for candidate in candidates:
+                if isinstance(candidate, str) and candidate.startswith(("http://", "https://")):
+                    urls.append(candidate.strip())
+        return urls
+
+    @staticmethod
+    def _infobox_primary_url(box: dict[str, object]) -> str:
+        """Return the one URL to render for an infobox, preferring ``id``.
+
+        Note the shape: ``id`` holds the primary URL, while the sibling ``url``
+        field is null on a wikipedia infobox and is deliberately not read.
+
+        Args:
+            box: One infobox object.
+
+        Returns:
+            The primary absolute http(s) URL, or ``""`` when there is none.
+        """
+        for candidate in WebSearchTool._infobox_urls([box]):
+            return candidate
+        return ""
+
+    @staticmethod
+    def _format_infobox(box: dict[str, object]) -> str:
+        """Render one infobox, omitting whatever fields it does not carry.
+
+        Note the shape: the title lives in ``infobox``, while the sibling
+        ``title`` field is the empty string on a wikipedia infobox.
+
+        Args:
+            box: One infobox object.
+
+        Returns:
+            The rendered block, or ``""`` when the infobox carries nothing usable.
+        """
+        title = str(box.get("infobox") or "").strip()
+        engine = str(box.get("engine") or "").strip()
+        content = str(box.get("content") or "").strip()
+        url = WebSearchTool._infobox_primary_url(box)
+
+        lines: list[str] = []
+        if title:
+            lines.append(f"Reference: {title} ({engine})" if engine else f"Reference: {title}")
+        if url:
+            lines.append(url)
+        if content:
+            if len(content) > _INFOBOX_MAX_CHARS:
+                content = content[:_INFOBOX_MAX_CHARS].rstrip() + "..."
+            lines.append(content)
+        return "\n".join(lines)
+
+    def _render(
+        self,
+        query: str,
+        boxes: list[dict[str, object]],
+        results: list[dict[str, object]],
+    ) -> str:
+        """Render infoboxes above the numbered results.
+
+        With no infoboxes the output is the numbered list alone, byte for byte as
+        before this existed; the section header only appears when there are two
+        sections to separate.
+
+        Args:
+            query: The search query, used in the results header.
+            boxes: The response's infoboxes.
+            results: The sliced result list.
+
+        Returns:
+            The text returned to the agent.
+        """
+        blocks = [
+            block
+            for block in (self._format_infobox(box) for box in boxes[:_MAX_INFOBOXES])
+            if block
+        ]
+        formatted = self._format_results(results) if results else ""
+        if not blocks:
+            return formatted
+        parts = ["\n\n".join(blocks)]
+        if formatted:
+            parts.append(f'Results for "{query}":\n{formatted}')
+        return "\n\n".join(parts)
 
     @staticmethod
     def _unresponsive_engines(data: dict[str, object]) -> list[str]:

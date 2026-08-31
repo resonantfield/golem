@@ -19,6 +19,7 @@ import asyncio
 import json
 import logging
 import re
+from collections.abc import Sequence
 from typing import Any
 
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, SystemMessage
@@ -42,6 +43,7 @@ from golem.exceptions import (
 from golem.llm.admission import AdmissionRouter
 from golem.llm.models import ToolSchema
 from golem.status import StatusEmitter, StreamingStatusEmitter
+from golem.tools.provenance import activate, deactivate
 from golem.tools.registry import ToolRegistry
 
 logger = logging.getLogger(__name__)
@@ -57,8 +59,17 @@ WORKER_SYSTEM_PROMPT = (
     "You have two tools:\n"
     "- web_search: find candidate sources (titles, URLs, snippets). This is "
     "discovery only; a search hit is not a citable source.\n"
-    "- fetch_webpage: read a specific page in full as markdown. Only pages you "
-    "fetch count as sources.\n\n"
+    "- fetch_webpage: read a specific page in full as markdown. A page you "
+    "successfully read becomes a source; a fetch that comes back missing or "
+    "blocked produces nothing, so fetching is not itself how sources are made.\n\n"
+    "Never guess a URL. Fetch only addresses that appeared in a search result, in "
+    "a page you already read, or in the request itself. Source hints name the "
+    "kind of site worth looking for; they are not permission to invent an address "
+    "on that domain. If search is unavailable, say so in `uncovered` rather than "
+    "guessing addresses.\n\n"
+    "Do not retry variants. If a URL comes back not-found, do not try other "
+    "spellings, extensions, or paths for the same document: search for it, or "
+    "report it in `uncovered`.\n\n"
     "Work the subtask: search for the most relevant pages, read them with "
     "fetch_webpage, and base your answer on what you read. Conclude and report "
     "as soon as you can usefully address the subtask, or when further searching "
@@ -793,6 +804,7 @@ async def run_worker(
     project_context: str | None = None,
     status_writer: StreamWriter | None = None,
     worker_max_llm_calls: int = _DEFAULT_WORKER_MAX_LLM_CALLS,
+    user_urls: Sequence[str] = (),
 ) -> Finding:
     """Drive one worker end to end and assemble its Finding.
 
@@ -819,6 +831,58 @@ async def run_worker(
             worker graph's ``recursion_limit`` (``2 * max_llm_calls + 3``) so it is
             not strangled by the supervisor graph's inherited limit. Defaults to
             the shipped research worker budget.
+        user_urls: URLs from the user's own request, seeding this worker's
+            provenance registry. The registry is installed for the whole worker
+            run (``asyncio.gather`` copies the context per task, so each worker
+            gets its own) and torn down in a ``finally``.
+
+    Returns:
+        The assembled :class:`Finding`.
+    """
+    token = activate(user_urls)
+    try:
+        return await _run_worker_inner(
+            subtask,
+            subtask_id,
+            worker=worker,
+            admission=admission,
+            deadline=deadline,
+            correlation_id=correlation_id,
+            project_context=project_context,
+            status_writer=status_writer,
+            worker_max_llm_calls=worker_max_llm_calls,
+        )
+    finally:
+        deactivate(token)
+
+
+async def _run_worker_inner(
+    subtask: SubtaskSpec,
+    subtask_id: str,
+    *,
+    worker: Any,  # noqa: ANN401 -- the compiled worker graph from build_research_worker
+    admission: AdmissionRouter,
+    deadline: float,
+    correlation_id: str,
+    project_context: str | None,
+    status_writer: StreamWriter | None,
+    worker_max_llm_calls: int,
+) -> Finding:
+    """Drive the worker loop and finalize, inside an active provenance registry.
+
+    Split from :func:`run_worker` only so the registry's ``finally`` wraps every
+    return path, including the contained-failure ones.
+
+    Args:
+        subtask: The subtask to investigate.
+        subtask_id: The graph-assigned UUID7.
+        worker: The compiled worker graph.
+        admission: The admission router.
+        deadline: The run's wall-clock deadline.
+        correlation_id: The run's correlation id.
+        project_context: The resolved golem.md content for this run, if any.
+        status_writer: The research graph's status writer, or ``None``.
+        worker_max_llm_calls: The worker's own LLM-call budget.
 
     Returns:
         The assembled :class:`Finding`.

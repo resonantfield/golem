@@ -19,6 +19,7 @@ from golem.config import TopologyLimits
 from golem.llm.client import LLMClient
 from golem.llm.models import ToolSchema
 from golem.status import StatusEmitter
+from golem.tools.fetch_webpage import PROVENANCE_REJECTION
 from golem.tools.registry import ToolRegistry
 
 logger = logging.getLogger(__name__)
@@ -165,7 +166,9 @@ async def execute_tools(
        b. Invoke the tool via ``registry.invoke``.
        c. Emit a ``"tool_result"`` status event.
        d. Build a ``ToolMessage`` with the result.
-    4. Update ``budget_usage`` and return state updates.
+    4. Update ``budget_usage`` (counting only calls that reached the wire; a
+       provenance rejection is refused locally and is not charged) and return
+       state updates.
 
     Args:
         state: Current agent state.
@@ -202,7 +205,7 @@ async def execute_tools(
             "status_updates": [],
         }
 
-    async def _invoke_one(tc: ToolCall) -> tuple[ToolMessage, list[Source]]:
+    async def _invoke_one(tc: ToolCall) -> tuple[ToolMessage, list[Source], bool]:
         name: str = tc["name"]
         args: dict[str, Any] = tc["args"]  # noqa: ANN401
         call_id: str = tc["id"] or ""
@@ -213,17 +216,26 @@ async def execute_tools(
         await emitter.emit("tool_result", f"{name} -> {status}")
 
         content = result.data if result.success else f"Error: {result.error}"
-        return ToolMessage(content=content, tool_call_id=call_id, name=name), list(result.sources)
+        # A provenance rejection is refused before any network call, so it costs
+        # nothing to bill for. Charging it would push a worker toward silence for
+        # attempting something the harness stopped before the wire.
+        billable = result.error != PROVENANCE_REJECTION
+        return (
+            ToolMessage(content=content, tool_call_id=call_id, name=name),
+            list(result.sources),
+            billable,
+        )
 
     results = await asyncio.gather(*[_invoke_one(tc) for tc in tool_calls])
-    tool_messages = [message for message, _ in results]
+    tool_messages = [message for message, _, _ in results]
     # Accumulate citable sources read by the tools this round. Empty for tools
     # that touch no URLs, so golem-quick behaves identically (its tools emit none).
-    sources = [source for _, tool_sources in results for source in tool_sources]
+    sources = [source for _, tool_sources, _ in results for source in tool_sources]
+    billable_calls = sum(1 for _, _, billable in results if billable)
 
     updated_usage: BudgetUsage = {
         "llm_calls": usage["llm_calls"],
-        "tool_calls": usage["tool_calls"] + len(tool_calls),
+        "tool_calls": usage["tool_calls"] + billable_calls,
         "total_tokens": usage["total_tokens"],
     }
 

@@ -23,8 +23,12 @@ class ToolRegistry:
     """Central registry for tool discovery, access, and lifecycle hooks.
 
     Tools are keyed by their :attr:`~golem.tools.base.ToolMetadata.name`.
-    Pre- and post-execution hooks allow cross-cutting concerns (logging,
-    metrics, rate-limiting) without modifying individual tools.
+    Pre- and post-execution hooks allow cross-cutting observation (logging,
+    metrics, auditing) without modifying individual tools. Hooks observe; they
+    cannot gate. A pre-hook has no veto return and its exceptions are swallowed,
+    and the post-hook is not ``finally``-guaranteed, so nothing a pre-hook
+    acquires has a reliable release. Concurrency limiting lives on
+    :class:`~golem.tools.external.ExternalTool` instead.
     """
 
     def __init__(self) -> None:

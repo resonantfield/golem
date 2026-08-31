@@ -11,6 +11,8 @@ from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, HttpUrl, TypeAdapter, field_validator
 
+from golem.tools.provenance import SourceOrigin
+
 # Reused to validate url inputs as HTTP(S) without constructing a per-call adapter.
 _HTTP_URL_ADAPTER: TypeAdapter[HttpUrl] = TypeAdapter(HttpUrl)
 
@@ -24,12 +26,16 @@ class Source(BaseModel):
     Args:
         url: The fetched page URL, validated as HTTP(S) and stored as a string.
         title: The page title, if one was extracted.
+        origin: How the URL was obtained. Defaults to ``UNKNOWN`` so existing
+            construction sites and any checkpointed state written before the
+            field existed keep working.
     """
 
     model_config = ConfigDict(frozen=True)
 
     url: str
     title: str | None = None
+    origin: SourceOrigin = SourceOrigin.UNKNOWN
 
     @field_validator("url", mode="before")
     @classmethod

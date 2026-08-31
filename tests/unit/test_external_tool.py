@@ -341,6 +341,10 @@ async def test_gates_are_per_subclass() -> None:
 
 
 def test_configured_concurrency_values() -> None:
-    """The shipped tools carry their intended caps."""
+    """The shipped tools carry their intended caps.
+
+    ``fetch_webpage`` is 3 because Browserless runs CONCURRENT=5, QUEUED=5, and a
+    9-worker round at 3 parallel fetches each would demand 27 slots at once.
+    """
     assert WebSearchTool().max_concurrency == 3
-    assert FetchWebpageTool().max_concurrency == 64
+    assert FetchWebpageTool().max_concurrency == 3
