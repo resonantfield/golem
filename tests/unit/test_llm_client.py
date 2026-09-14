@@ -792,3 +792,226 @@ async def test_streaming_strips_contaminated_reasoning_at_the_seam(
 
     assert msg.content == '{"kind": "plan"}'  # clean, ready for brace extraction
     assert "decoy" in msg.additional_kwargs["reasoning_content"]  # decoy quarantined in reasoning
+
+
+# ---------------------------------------------------------------------------
+# Dual-key reasoning capture
+#
+# llama.cpp emits `reasoning_content`; vLLM 0.22.1 renamed it to `reasoning` to
+# follow OpenAI's chain-of-thought guidance. Both serve the worker pool, so both
+# keys are read, `reasoning` first. The internal key on additional_kwargs stays
+# `reasoning_content` so no caller changes.
+# ---------------------------------------------------------------------------
+
+
+def _with_reasoning(
+    content: str,
+    tool_calls: list[dict[str, Any]] | None = None,
+    **reasoning_fields: str,
+) -> dict[str, Any]:
+    """Build a completion response carrying reasoning under the given wire key(s)."""
+    payload = make_completion_response(content, tool_calls=tool_calls)
+    payload["choices"][0]["message"].update(reasoning_fields)
+    return payload
+
+
+_TOOL_CALL = [
+    {
+        "id": "call_1",
+        "type": "function",
+        "function": {"name": "web_search", "arguments": '{"query": "baltic dry index"}'},
+    }
+]
+
+
+def _reasoning_records(caplog: pytest.LogCaptureFixture) -> list[logging.LogRecord]:
+    """Return the reasoning log records, selected by field rather than message text."""
+    return [r for r in caplog.records if hasattr(r, "wire_reasoning_key")]
+
+
+@respx.mock
+async def test_non_streaming_reads_the_vllm_reasoning_key(deepseek_client: LLMClient) -> None:
+    respx.post(COMPLETIONS_URL).mock(
+        return_value=httpx.Response(
+            200, json=_with_reasoning("Answer.", reasoning="vLLM thought.")
+        )
+    )
+    msg, _ = await deepseek_client.chat([HumanMessage(content="q")])
+
+    assert msg.additional_kwargs["reasoning_content"] == "vLLM thought."
+    assert msg.content == "Answer."
+
+
+@respx.mock
+async def test_non_streaming_reads_the_llamacpp_reasoning_key(
+    deepseek_client: LLMClient,
+) -> None:
+    respx.post(COMPLETIONS_URL).mock(
+        return_value=httpx.Response(
+            200, json=_with_reasoning("Answer.", reasoning_content="llama.cpp thought.")
+        )
+    )
+    msg, _ = await deepseek_client.chat([HumanMessage(content="q")])
+
+    assert msg.additional_kwargs["reasoning_content"] == "llama.cpp thought."
+
+
+@respx.mock
+async def test_reasoning_key_wins_when_both_are_present(deepseek_client: LLMClient) -> None:
+    """A server emitting both is emitting the new name authoritatively."""
+    respx.post(COMPLETIONS_URL).mock(
+        return_value=httpx.Response(
+            200,
+            json=_with_reasoning("Answer.", reasoning="new key", reasoning_content="old key"),
+        )
+    )
+    msg, _ = await deepseek_client.chat([HumanMessage(content="q")])
+
+    assert msg.additional_kwargs["reasoning_content"] == "new key"
+
+
+@respx.mock
+async def test_streaming_accumulates_the_vllm_reasoning_key(deepseek_client: LLMClient) -> None:
+    frames = [
+        _sse({"choices": [{"delta": {"reasoning": "let me "}}]}),
+        _sse({"choices": [{"delta": {"reasoning": "think"}}]}),
+        _sse({"choices": [{"delta": {"content": "Answer."}, "finish_reason": "stop"}]}),
+        _SSE_DONE,
+    ]
+    respx.post(COMPLETIONS_URL).mock(return_value=_stream_response(frames))
+
+    msg, _ = await deepseek_client.chat([HumanMessage(content="q")], stall_timeout_seconds=5.0)
+
+    assert msg.additional_kwargs["reasoning_content"] == "let me think"
+    assert msg.content == "Answer."
+
+
+@respx.mock
+async def test_streaming_accumulates_the_llamacpp_reasoning_key(
+    deepseek_client: LLMClient,
+) -> None:
+    frames = [
+        _sse({"choices": [{"delta": {"reasoning_content": "let me "}}]}),
+        _sse({"choices": [{"delta": {"reasoning_content": "think"}}]}),
+        _sse({"choices": [{"delta": {"content": "Answer."}, "finish_reason": "stop"}]}),
+        _SSE_DONE,
+    ]
+    respx.post(COMPLETIONS_URL).mock(return_value=_stream_response(frames))
+
+    msg, _ = await deepseek_client.chat([HumanMessage(content="q")], stall_timeout_seconds=5.0)
+
+    assert msg.additional_kwargs["reasoning_content"] == "let me think"
+
+
+@respx.mock
+async def test_server_reasoning_survives_without_deepseek_format(client: LLMClient) -> None:
+    """The gate defect: reasoning_format governs the inline strip, not a server field.
+
+    Inert today because every research backend sets deepseek, but it would
+    silently drop reasoning on any backend added without it.
+    """
+    respx.post(COMPLETIONS_URL).mock(
+        return_value=httpx.Response(200, json=_with_reasoning("Answer.", reasoning="server side"))
+    )
+    msg, _ = await client.chat([HumanMessage(content="q")])
+
+    assert msg.additional_kwargs["reasoning_content"] == "server side"
+
+
+@respx.mock
+async def test_inline_strip_stays_gated_while_the_server_field_is_not(
+    client: LLMClient,
+) -> None:
+    """The restructure must ungate only the server field.
+
+    With a non-deepseek format the <think> tags stay in content, and only the
+    server-supplied reasoning is captured.
+    """
+    respx.post(COMPLETIONS_URL).mock(
+        return_value=httpx.Response(
+            200,
+            json=_with_reasoning("<think>inline</think>Answer.", reasoning="server side"),
+        )
+    )
+    msg, _ = await client.chat([HumanMessage(content="q")])
+
+    assert "<think>inline</think>" in str(msg.content)  # not stripped
+    assert msg.additional_kwargs["reasoning_content"] == "server side"  # inline not merged in
+
+
+@respx.mock
+async def test_reasoning_log_names_the_vllm_wire_key(
+    deepseek_client: LLMClient, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The logged key is what makes a future rename visible as a change."""
+    respx.post(COMPLETIONS_URL).mock(
+        return_value=httpx.Response(
+            200, json=_with_reasoning("Answer.", tool_calls=_TOOL_CALL, reasoning="why I searched")
+        )
+    )
+    with caplog.at_level(logging.DEBUG, logger="golem.llm.client"):
+        await deepseek_client.chat([HumanMessage(content="q")])
+
+    records = _reasoning_records(caplog)
+    assert len(records) == 1
+    assert records[0].wire_reasoning_key == "reasoning"
+    assert records[0].reasoning == "why I searched"
+    assert records[0].levelno == logging.DEBUG
+    # The decision the reasoning produced rides the same record.
+    assert "web_search" in str(records[0].tool_calls)
+    assert "baltic dry index" in str(records[0].tool_calls)
+
+
+@respx.mock
+async def test_reasoning_log_names_the_llamacpp_wire_key(
+    deepseek_client: LLMClient, caplog: pytest.LogCaptureFixture
+) -> None:
+    respx.post(COMPLETIONS_URL).mock(
+        return_value=httpx.Response(
+            200, json=_with_reasoning("Answer.", reasoning_content="spark thought")
+        )
+    )
+    with caplog.at_level(logging.DEBUG, logger="golem.llm.client"):
+        await deepseek_client.chat([HumanMessage(content="q")])
+
+    records = _reasoning_records(caplog)
+    assert len(records) == 1
+    assert records[0].wire_reasoning_key == "reasoning_content"
+
+
+@respx.mock
+async def test_streaming_log_names_the_observed_wire_key_not_the_synthetic_one(
+    deepseek_client: LLMClient, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The streaming path rebuilds a synthetic message keyed reasoning_content.
+
+    Without the observed key threaded through, a vLLM stream would be logged as
+    llama.cpp-shaped and the rename would stay invisible.
+    """
+    frames = [
+        _sse({"choices": [{"delta": {"reasoning": "streamed thought"}}]}),
+        _sse({"choices": [{"delta": {"content": "Answer."}, "finish_reason": "stop"}]}),
+        _SSE_DONE,
+    ]
+    respx.post(COMPLETIONS_URL).mock(return_value=_stream_response(frames))
+
+    with caplog.at_level(logging.DEBUG, logger="golem.llm.client"):
+        await deepseek_client.chat([HumanMessage(content="q")], stall_timeout_seconds=5.0)
+
+    records = _reasoning_records(caplog)
+    assert len(records) == 1
+    assert records[0].wire_reasoning_key == "reasoning"
+
+
+@respx.mock
+async def test_response_without_reasoning_logs_nothing(
+    deepseek_client: LLMClient, caplog: pytest.LogCaptureFixture
+) -> None:
+    respx.post(COMPLETIONS_URL).mock(
+        return_value=httpx.Response(200, json=make_completion_response("Plain answer."))
+    )
+    with caplog.at_level(logging.DEBUG, logger="golem.llm.client"):
+        msg, _ = await deepseek_client.chat([HumanMessage(content="q")])
+
+    assert _reasoning_records(caplog) == []
+    assert "reasoning_content" not in msg.additional_kwargs

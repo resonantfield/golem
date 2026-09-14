@@ -261,28 +261,49 @@ class LLMClient:
         parts = [part.strip() for part in (server, inline) if part and part.strip()]
         return "\n".join(parts) if parts else None
 
-    def _parse_response(self, data: _JsonDict) -> tuple[AIMessage, TokenUsage]:
+    def _parse_response(
+        self,
+        data: _JsonDict,
+        wire_reasoning_key: str | None = None,
+    ) -> tuple[AIMessage, TokenUsage]:
         """Parse a chat completion JSON response into langchain-core types.
 
         Args:
-            data: Decoded JSON response from llama-server.
+            data: Decoded JSON response from the backend.
+            wire_reasoning_key: The reasoning key actually seen on the wire, when
+                the caller knows it. The streaming path must pass it: it rebuilds
+                a synthetic message keyed ``reasoning_content`` regardless of what
+                the deltas used, so deriving the key here would mislabel a vLLM
+                stream. ``None`` means derive it from the message.
 
         Returns:
             Tuple of ``(AIMessage, TokenUsage)``.
         """
         message: _JsonDict = data["choices"][0]["message"]
         content: str = message.get("content") or ""
-        # A server-split reasoning field (deepseek streaming, or a server that
-        # separates reasoning in the non-streamed message) rides alongside the
-        # content; it composes with any inline <think> block still in content.
-        server_reasoning = message.get("reasoning_content")
+        # One field, two wire names: llama.cpp emits `reasoning_content` (the
+        # DeepSeek-era name), vLLM 0.22.1 renamed it to `reasoning` to follow
+        # OpenAI's chain-of-thought guidance. Both serve the worker pool and
+        # upgrading will not converge them, so read both and prefer the new name:
+        # a server emitting both is emitting `reasoning` authoritatively.
+        server_reasoning = message.get("reasoning") or message.get("reasoning_content")
+        if wire_reasoning_key is None and server_reasoning is not None:
+            wire_reasoning_key = "reasoning" if message.get("reasoning") else "reasoning_content"
 
         additional_kwargs: _JsonDict = {}
+        # Only the inline strip is gated: `reasoning_format` governs how to read
+        # <think> tags out of content and says nothing about a server-split field,
+        # so gating the latter on it silently drops reasoning from any backend
+        # configured without deepseek.
         if self._config.reasoning_format == "deepseek":
             content, inline_reasoning = self._extract_reasoning(content)
-            reasoning = self._merge_reasoning(server_reasoning, inline_reasoning)
-            if reasoning is not None:
-                additional_kwargs["reasoning_content"] = reasoning
+        else:
+            inline_reasoning = None
+        # _merge_reasoning joins rather than prefers. The dual-key read above
+        # yields at most one wire field, so joining can never double-count it.
+        reasoning = self._merge_reasoning(server_reasoning, inline_reasoning)
+        if reasoning is not None:
+            additional_kwargs["reasoning_content"] = reasoning
 
         tool_calls: list[_JsonDict] = []
         for tc in message.get("tool_calls") or []:
@@ -293,6 +314,24 @@ class LLMClient:
                     "args": json.loads(tc["function"]["arguments"]),
                     "type": "tool_call",
                 }
+            )
+
+        if reasoning is not None:
+            # Debug level, and deliberately untruncated: the interesting part of a
+            # decision trace is usually at the end. The tool calls ride the same
+            # record because reasoning without the decision it produced is hard to
+            # interpret. `wire_reasoning_key` is what makes a future rename show up
+            # as a change in the logs rather than as reasoning quietly vanishing;
+            # it is None when the text came only from an inline <think> block, so
+            # no wire field was involved. Correlation id rides the contextvars.
+            logger.debug(
+                "llm reasoning",
+                extra={
+                    "backend": self._name,
+                    "wire_reasoning_key": wire_reasoning_key,
+                    "reasoning": reasoning,
+                    "tool_calls": [{"name": tc["name"], "args": tc["args"]} for tc in tool_calls],
+                },
             )
 
         ai_message = AIMessage(
@@ -442,6 +481,10 @@ class LLMClient:
 
         content_parts: list[str] = []
         reasoning_parts: list[str] = []
+        # The key the first non-empty reasoning delta used, threaded to
+        # _parse_response so the log names what was on the wire rather than the
+        # synthetic key the message below is rebuilt with.
+        wire_reasoning_key: str | None = None
         tool_calls_acc: dict[int, _JsonDict] = {}
         finish_reason: str | None = None
         usage_raw: _JsonDict = {}
@@ -500,8 +543,15 @@ class LLMClient:
                         delta = choice.get("delta") or {}
                         if delta.get("content"):
                             content_parts.append(delta["content"])
-                        if delta.get("reasoning_content"):
-                            reasoning_parts.append(delta["reasoning_content"])
+                        # Dual key, as in _parse_response: vLLM streams
+                        # `reasoning`, llama.cpp streams `reasoning_content`.
+                        delta_reasoning = delta.get("reasoning") or delta.get("reasoning_content")
+                        if delta_reasoning:
+                            if wire_reasoning_key is None:
+                                wire_reasoning_key = (
+                                    "reasoning" if delta.get("reasoning") else "reasoning_content"
+                                )
+                            reasoning_parts.append(delta_reasoning)
                         for tc in delta.get("tool_calls") or []:
                             self._accumulate_tool_call(tool_calls_acc, tc)
                         if choice.get("finish_reason"):
@@ -524,7 +574,7 @@ class LLMClient:
             "choices": [{"message": message, "finish_reason": finish_reason}],
             "usage": usage_raw,
         }
-        return self._parse_response(data)
+        return self._parse_response(data, wire_reasoning_key)
 
     @staticmethod
     def _sse_data(line: str) -> str | None:
