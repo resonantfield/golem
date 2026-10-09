@@ -57,6 +57,10 @@ class _RaisingClient:
         max_tokens: int | None = None,
         structured_output: object = None,
         stall_timeout_seconds: float | None = None,
+        top_p: float | None = None,
+        top_k: int | None = None,
+        presence_penalty: float | None = None,
+        chat_template_kwargs: dict[str, bool | int | str] | None = None,
     ) -> tuple[AIMessage, TokenUsage]:
         self.calls += 1
         raise self._error

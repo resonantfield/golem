@@ -53,7 +53,7 @@ class Source(BaseModel):
         nested ``pydantic_core.Url`` matches no msgpack encoder branch, so the
         checkpoint write raises ``TypeError`` and the finished report is lost.
         Keeping the leaf msgpack-native (a ``str``) avoids that without a pickle
-        fallback. See recon-serde-supervisor.md A5.
+        fallback.
         """
         return str(_HTTP_URL_ADAPTER.validate_python(value))
 

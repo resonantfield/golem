@@ -27,6 +27,11 @@ logger = logging.getLogger(__name__)
 SERVER_TYPES: tuple[str, ...] = ("llama-server", "vllm", "openai-generic")
 
 
+def _default_thinking_off_kwargs() -> dict[str, bool | int | str]:
+    """Default per-request thinking-off switch, honored by both Qwen3 serving stacks."""
+    return {"enable_thinking": False}
+
+
 class BackendConfig(BaseModel):
     """A single llama-server endpoint.
 
@@ -55,6 +60,11 @@ class BackendConfig(BaseModel):
             ``structured_outputs`` parameter). When false, structured-output
             requests are issued without the constraint and callers rely on
             tolerant parsing.
+        thinking_off_kwargs: The ``chat_template_kwargs`` that disable thinking
+            on this backend for a single request; both production serving
+            stacks (vLLM and llama.cpp) honor ``{"enable_thinking": False}``.
+            An empty dict means this backend cannot disable thinking per
+            request; the finalize salvage retry then runs without the field.
     """
 
     url: str
@@ -68,6 +78,9 @@ class BackendConfig(BaseModel):
     slots: int = 1
     llm_request_timeout_seconds: float = 900.0
     supports_structured_output: bool = False
+    thinking_off_kwargs: dict[str, bool | int | str] = Field(
+        default_factory=_default_thinking_off_kwargs
+    )
 
 
 class TopologyLimits(BaseModel):
@@ -104,6 +117,35 @@ class ResearchRoleBudget(BaseModel):
     max_total_tokens: int
 
 
+class FinalizeSettings(BaseModel):
+    """Parameters for the research worker's finalize call and its salvage retry.
+
+    Replaces the former worker-module constants (temperature 0.2, max_tokens
+    3000) with thinking-safe values: sampling matched to Qwen3 thinking mode
+    and headroom that reasoning cannot consume.
+
+    Args:
+        max_tokens: Completion cap for a finalize call.
+        temperature: Sampling temperature; matches the research loop.
+        top_p: Nucleus sampling cap.
+        top_k: Top-k sampling cap.
+        presence_penalty: Qwen3 thinking-mode guidance against repetition.
+        content_floor_chars: Below this an OK-shaped result is classified STUB.
+        salvage_retry: Whether to retry once with thinking off when attempt 1
+            classifies REASONING_ONLY or STUB.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    max_tokens: int = 8192
+    temperature: float = 0.7
+    top_p: float = 0.95
+    top_k: int = 20
+    presence_penalty: float = 1.0
+    content_floor_chars: int = 400
+    salvage_retry: bool = True
+
+
 class ResearchLimits(BaseModel):
     """Nested resource budget for the research topology.
 
@@ -132,7 +174,9 @@ class ResearchLimits(BaseModel):
             under the window, turning edge behavior into a clean length-stop. It
             bounds one turn, not the worker's whole run (that is the worker
             budget's max_total_tokens), and is separate from the finalize call's
-            own cap.
+            own cap. Sized so the loop's terminal write-up (thinking on) fits:
+            the write-up is the finalize call's primary input.
+        finalize: The worker finalize call's parameters and salvage switch.
     """
 
     model_config = ConfigDict(extra="forbid")
@@ -144,7 +188,8 @@ class ResearchLimits(BaseModel):
     max_wall_clock_seconds: int
     max_call_retries: int
     supervisor_stall_timeout_seconds: float = 90.0
-    worker_turn_max_tokens: int = 2048
+    worker_turn_max_tokens: int = 8192
+    finalize: FinalizeSettings = Field(default_factory=FinalizeSettings)
 
 
 class TopologyConfig(BaseModel):

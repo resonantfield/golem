@@ -1015,3 +1015,89 @@ async def test_response_without_reasoning_logs_nothing(
 
     assert _reasoning_records(caplog) == []
     assert "reasoning_content" not in msg.additional_kwargs
+
+
+# ---------------------------------------------------------------------------
+# Finalize-salvage request fields and finish_reason surfacing
+# ---------------------------------------------------------------------------
+
+
+def test_build_payload_carries_sampling_and_template_kwargs_only_when_set(
+    client: LLMClient,
+) -> None:
+    """top_p/top_k/presence_penalty/chat_template_kwargs serialize only when not None."""
+    with_fields = client._build_payload(  # noqa: SLF001 -- assert the wired request body
+        [HumanMessage(content="q")],
+        None,
+        0.7,
+        8192,
+        top_p=0.95,
+        top_k=20,
+        presence_penalty=1.0,
+        chat_template_kwargs={"enable_thinking": False},
+    )
+    assert with_fields["top_p"] == 0.95
+    assert with_fields["top_k"] == 20
+    assert with_fields["presence_penalty"] == 1.0
+    assert with_fields["chat_template_kwargs"] == {"enable_thinking": False}
+
+    without = client._build_payload([HumanMessage(content="q")], None, 0.7, None)  # noqa: SLF001
+    for field in ("top_p", "top_k", "presence_penalty", "chat_template_kwargs"):
+        assert field not in without
+
+
+@respx.mock
+async def test_chat_sends_new_fields_on_the_wire_only_when_set(client: LLMClient) -> None:
+    route = respx.post(COMPLETIONS_URL).mock(
+        return_value=httpx.Response(200, json=make_completion_response("ok"))
+    )
+    await client.chat(
+        [HumanMessage(content="q")],
+        presence_penalty=1.0,
+        chat_template_kwargs={"enable_thinking": False},
+    )
+    body = json.loads(route.calls[0].request.content)
+    assert body["presence_penalty"] == 1.0
+    assert body["chat_template_kwargs"] == {"enable_thinking": False}
+    assert "top_p" not in body and "top_k" not in body
+
+    await client.chat([HumanMessage(content="q")])
+    body_default = json.loads(route.calls[1].request.content)
+    for field in ("top_p", "top_k", "presence_penalty", "chat_template_kwargs"):
+        assert field not in body_default
+
+
+@respx.mock
+async def test_chat_surfaces_finish_reason_on_response_metadata(client: LLMClient) -> None:
+    respx.post(COMPLETIONS_URL).mock(
+        return_value=httpx.Response(200, json=make_completion_response("ok"))
+    )
+    msg, usage = await client.chat([HumanMessage(content="q")])
+    assert msg.response_metadata["finish_reason"] == "stop"
+    assert usage.completion_tokens == 20
+
+
+@respx.mock
+async def test_chat_finish_reason_none_when_backend_omits_it(client: LLMClient) -> None:
+    response = make_completion_response("ok")
+    del response["choices"][0]["finish_reason"]
+    del response["usage"]
+    respx.post(COMPLETIONS_URL).mock(return_value=httpx.Response(200, json=response))
+    msg, usage = await client.chat([HumanMessage(content="q")])
+    assert msg.response_metadata["finish_reason"] is None
+    assert usage.completion_tokens == 0  # the established TokenUsage shape
+
+
+@respx.mock
+async def test_streaming_surfaces_finish_reason_on_response_metadata(
+    deepseek_client: LLMClient,
+) -> None:
+    frames = [
+        _sse({"choices": [{"delta": {"content": "Hi"}, "finish_reason": "length"}]}),
+        _sse({"choices": [], "usage": {"completion_tokens": 2, "total_tokens": 5}}),
+        _SSE_DONE,
+    ]
+    respx.post(COMPLETIONS_URL).mock(return_value=_stream_response(frames))
+    msg, usage = await deepseek_client.chat([HumanMessage(content="q")], stall_timeout_seconds=5.0)
+    assert msg.response_metadata["finish_reason"] == "length"
+    assert usage.completion_tokens == 2

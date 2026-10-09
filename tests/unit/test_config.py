@@ -422,3 +422,111 @@ class TestReactTopologyStillParses:
         limits = config.topologies["quick"].limits
         assert isinstance(limits, TopologyLimits)
         assert limits.max_tool_calls == 20
+
+
+class TestFinalizeSettings:
+    """Finalize-salvage config: finalize call parameters and the backend thinking-off switch."""
+
+    def test_defaults(self) -> None:
+        from golem.config import FinalizeSettings
+
+        settings = FinalizeSettings()
+        assert settings.max_tokens == 8192
+        assert settings.temperature == 0.7
+        assert settings.top_p == 0.95
+        assert settings.top_k == 20
+        assert settings.presence_penalty == 1.0
+        assert settings.content_floor_chars == 400
+        assert settings.salvage_retry is True
+
+    def test_research_limits_carry_finalize_defaults(self) -> None:
+        from golem.config import FinalizeSettings
+
+        limits = ResearchLimits(
+            supervisor={"max_llm_calls": 1, "max_tool_calls": 0, "max_total_tokens": 1},
+            worker={"max_llm_calls": 1, "max_tool_calls": 1, "max_total_tokens": 1},
+            max_workers=1,
+            max_rounds=1,
+            max_wall_clock_seconds=1,
+            max_call_retries=1,
+        )
+        assert limits.finalize == FinalizeSettings()
+
+    def test_worker_turn_max_tokens_default_is_8192(self) -> None:
+        limits = ResearchLimits(
+            supervisor={"max_llm_calls": 1, "max_tool_calls": 0, "max_total_tokens": 1},
+            worker={"max_llm_calls": 1, "max_tool_calls": 1, "max_total_tokens": 1},
+            max_workers=1,
+            max_rounds=1,
+            max_wall_clock_seconds=1,
+            max_call_retries=1,
+        )
+        assert limits.worker_turn_max_tokens == 8192
+
+    def test_backend_thinking_off_kwargs_defaults_and_empty(self) -> None:
+        backend = BackendConfig(
+            url="http://localhost:8080/v1",
+            model_name="m",
+            capabilities=frozenset({"text"}),
+            server_type="llama-server",
+        )
+        assert backend.thinking_off_kwargs == {"enable_thinking": False}
+        # An empty dict is the "cannot disable thinking per request" marker.
+        disabled = BackendConfig(
+            url="http://localhost:8080/v1",
+            model_name="m",
+            capabilities=frozenset({"text"}),
+            server_type="llama-server",
+            thinking_off_kwargs={},
+        )
+        assert disabled.thinking_off_kwargs == {}
+
+    def test_finalize_block_parses_from_yaml(self, tmp_path: Path) -> None:
+        data = {
+            "backends": MINIMAL_VALID_YAML["backends"],
+            "topologies": {
+                "research": {
+                    "display_name": "Research",
+                    "builder": "research",
+                    "role_backends": {"supervisor": "my-backend", "worker": ["my-backend"]},
+                    "limits": {
+                        "supervisor": {
+                            "max_llm_calls": 20,
+                            "max_tool_calls": 0,
+                            "max_total_tokens": 120000,
+                        },
+                        "worker": {
+                            "max_llm_calls": 12,
+                            "max_tool_calls": 20,
+                            "max_total_tokens": 32000,
+                        },
+                        "max_workers": 9,
+                        "max_rounds": 4,
+                        "max_wall_clock_seconds": 600,
+                        "max_call_retries": 2,
+                        "worker_turn_max_tokens": 8192,
+                        "finalize": {
+                            "max_tokens": 4096,
+                            "temperature": 0.5,
+                            "salvage_retry": False,
+                        },
+                    },
+                }
+            },
+        }
+        config = load_config(write_yaml(tmp_path, data))
+        limits = config.topologies["research"].limits
+        assert isinstance(limits, ResearchLimits)
+        assert limits.finalize.max_tokens == 4096
+        assert limits.finalize.temperature == 0.5
+        assert limits.finalize.salvage_retry is False
+        assert limits.finalize.top_p == 0.95  # unset fields keep their defaults
+
+    def test_example_yaml_validates_with_finalize_values(self) -> None:
+        example = Path(__file__).resolve().parents[2] / "golem.yaml.example"
+        config = load_config(example)
+        limits = config.topologies["research"].limits
+        assert isinstance(limits, ResearchLimits)
+        assert limits.worker_turn_max_tokens == 8192
+        assert limits.finalize.max_tokens == 8192
+        assert limits.finalize.salvage_retry is True

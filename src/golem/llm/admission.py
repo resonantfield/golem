@@ -183,11 +183,15 @@ class AdmissionRouter:
         temperature: float = 0.7,
         max_tokens: int | None = None,
         structured_output: dict[str, Any] | None = None,
+        top_p: float | None = None,
+        top_k: int | None = None,
+        presence_penalty: float | None = None,
+        thinking: bool = True,
     ) -> tuple[AIMessage, TokenUsage]:
         """Run one LLM call for a role through placement, admission, and failover.
 
         Note:
-            ``tools`` is typed ``list[ToolSchema]`` rather than the spec's loose
+            ``tools`` is typed ``list[ToolSchema]`` rather than a loose
             ``list[dict]`` so it forwards unchanged to ``LLMClient.chat``, which
             takes :class:`~golem.llm.models.ToolSchema`. The schemas come from
             ``ToolRegistry.to_schemas`` in that shape.
@@ -207,9 +211,20 @@ class AdmissionRouter:
             structured_output: Optional JSON schema forwarded to the client as a
                 structured-output constraint; the client applies it only on a
                 backend that declares support.
+            top_p: Optional nucleus sampling cap, forwarded when set.
+            top_k: Optional top-k sampling cap, forwarded when set.
+            presence_penalty: Optional presence penalty, forwarded when set.
+            thinking: When ``False``, the placed backend's configured
+                ``thinking_off_kwargs`` are sent as ``chat_template_kwargs``
+                (an empty dict sends nothing). Resolved here, after placement
+                and failover, because only the admission layer knows which
+                backend serves the call.
 
         Returns:
-            Tuple of ``(AIMessage, TokenUsage)`` from the chosen backend.
+            Tuple of ``(AIMessage, TokenUsage)`` from the chosen backend. The
+            message's ``response_metadata`` carries ``backend`` (the serving
+            backend's name) and ``thinking_off_sent`` (whether thinking-off
+            kwargs were actually sent), for the finalize attempt log.
 
         Raises:
             DeadlineExceededError: If no slot is acquired before the deadline.
@@ -229,15 +244,28 @@ class AdmissionRouter:
         while True:
             name = await self._acquire(role, effective_deadline)
             attempts += 1
+            # Resolved per placed backend: a failover re-resolves against the
+            # next backend's own thinking_off_kwargs.
+            thinking_off_kwargs: dict[str, bool | int | str] | None = None
+            if not thinking:
+                configured = self._router.backend_config(name).thinking_off_kwargs
+                thinking_off_kwargs = configured or None
             try:
-                return await self._router.get(name).chat(
+                ai_message, usage = await self._router.get(name).chat(
                     messages,
                     tools,
                     temperature=temperature,
                     max_tokens=max_tokens,
                     structured_output=structured_output,
                     stall_timeout_seconds=stall_timeout,
+                    top_p=top_p,
+                    top_k=top_k,
+                    presence_penalty=presence_penalty,
+                    chat_template_kwargs=thinking_off_kwargs,
                 )
+                ai_message.response_metadata["backend"] = name
+                ai_message.response_metadata["thinking_off_sent"] = thinking_off_kwargs is not None
+                return ai_message, usage
             except (LLMTimeoutError, LLMStallError) as exc:
                 # A call timeout or a stream stall is ambiguous: the backend may
                 # be dead, stalled, or legitimately mid-generation (a multi-minute

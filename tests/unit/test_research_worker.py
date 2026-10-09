@@ -6,6 +6,7 @@ service would otherwise be required.
 """
 
 import asyncio
+import json
 import logging
 from typing import Any
 
@@ -16,7 +17,6 @@ from pydantic import BaseModel
 from golem.agent.prompts import assemble_system_prompt
 from golem.agent.research.models import Finding, FindingStatus, Source, SubtaskSpec, WorkerResult
 from golem.agent.research.worker import (
-    _FINALIZE_MAX_TOKENS,
     _NUDGE_TEXT,
     WORKER_SYSTEM_PROMPT,
     _derive_status,
@@ -30,7 +30,13 @@ from golem.agent.research.worker import (
     run_worker,
 )
 from golem.agent.state import AgentState
-from golem.config import ResearchLimits, ResearchRoleBudget, TopologyConfig, TopologyLimits
+from golem.config import (
+    FinalizeSettings,
+    ResearchLimits,
+    ResearchRoleBudget,
+    TopologyConfig,
+    TopologyLimits,
+)
 from golem.exceptions import BackendsExhaustedError
 from golem.llm.models import TokenUsage
 from golem.status import CollectingStatusEmitter, StatusEvent
@@ -47,6 +53,16 @@ SUBTASK = SubtaskSpec(
     scope="Only the headline number",
     output_format="One sentence",
 )
+
+# A finding body that clears the finalize classification's default 400-char
+# floor (and has no stub tail), so a scripted finalize reply classifies OK and
+# triggers no salvage retry.
+LONG_TEXT = ("lorem " * 80).strip()
+
+
+def _ok_finalize(uncovered: list[str] | None = None) -> AIMessage:
+    """A fresh finalize reply that classifies OK under the default settings."""
+    return AIMessage(content=json.dumps({"content": LONG_TEXT, "uncovered": uncovered or []}))
 
 
 # ---------------------------------------------------------------------------
@@ -72,6 +88,10 @@ class FakeAdmission:
         temperature: float = 0.7,
         max_tokens: int | None = None,
         structured_output: object = None,
+        top_p: float | None = None,
+        top_k: int | None = None,
+        presence_penalty: float | None = None,
+        thinking: bool = True,
     ) -> tuple[AIMessage, TokenUsage]:
         self.calls.append((role, list(messages)))
         self.max_tokens_seen.append(max_tokens)
@@ -350,20 +370,21 @@ def test_parse_worker_result_prose_fallback_and_empty() -> None:
 
 async def test_run_worker_finalize_output_prose_wraps() -> None:
     # If finalize returns prose (not JSON), the tolerant parser wraps it as content
-    # (no separate repair call). A prose finding is a finding.
+    # (no separate repair call). A prose finding is a finding. The prose must clear
+    # the classification floor, or the salvage retry fires (see test_finalize_salvage).
     stub = _StubWorker(
         _final_state(
             last=AIMessage(content="draft notes"),
             sources=[Source(url=SOURCE_URL, title="Article")],
         )
     )
-    admission = FakeAdmission([AIMessage(content="Here is my finding in plain prose.")])
+    admission = FakeAdmission([AIMessage(content=LONG_TEXT)])
 
     finding = await run_worker(
         SUBTASK, "s1", worker=stub, admission=admission, deadline=_dl(), correlation_id="c"
     )
 
-    assert finding.content == "Here is my finding in plain prose."
+    assert finding.content == LONG_TEXT
     assert finding.status is FindingStatus.OK  # content + a source, no uncovered
     assert len(admission.calls) == 1  # one finalize call, no repair
 
@@ -393,7 +414,7 @@ async def test_run_worker_sets_worker_sized_recursion_limit() -> None:
         "s1",
         worker=worker,
         # One response for the finalize call every worker now makes.
-        admission=FakeAdmission([AIMessage(content='{"content": "x", "uncovered": []}')]),
+        admission=FakeAdmission([_ok_finalize()]),
         deadline=_dl(),
         correlation_id="c",
     )
@@ -450,12 +471,12 @@ async def test_run_worker_ok_finding_end_to_end() -> None:
             sources=[Source(url=SOURCE_URL, title="Article")],
         )
     )
-    admission = FakeAdmission([AIMessage(content='{"content": "the answer", "uncovered": []}')])
+    admission = FakeAdmission([_ok_finalize()])
     finding = await run_worker(
         SUBTASK, "s1", worker=stub, admission=admission, deadline=_dl(), correlation_id="c"
     )
     assert finding.status is FindingStatus.OK
-    assert finding.content == "the answer"  # from the finalize consolidation
+    assert finding.content == LONG_TEXT  # from the finalize consolidation
     assert finding.subtask_id == "s1"
     assert finding.subtask == SUBTASK.objective
     assert len(admission.calls) == 1  # exactly one finalize call, no repair
@@ -465,9 +486,7 @@ async def test_run_worker_partial_finding_end_to_end() -> None:
     stub = _StubWorker(
         _final_state(last=AIMessage(content="draft"), sources=[Source(url=SOURCE_URL)])
     )
-    admission = FakeAdmission(
-        [AIMessage(content='{"content": "partial", "uncovered": ["a gap"]}')]
-    )
+    admission = FakeAdmission([_ok_finalize(uncovered=["a gap"])])
     finding = await run_worker(
         SUBTASK, "s1", worker=stub, admission=admission, deadline=_dl(), correlation_id="c"
     )
@@ -525,16 +544,14 @@ async def test_budget_stopped_worker_is_partial_with_content_and_sources() -> No
     # dropped (the restored M2 intent).
     cut_off = AIMessage(content="", tool_calls=[{"name": "fetch_webpage", "args": {}, "id": "t9"}])
     stub = _StubWorker(_final_state(last=cut_off, sources=[Source(url=SOURCE_URL)]))
-    admission = FakeAdmission(
-        [AIMessage(content='{"content": "what I found so far", "uncovered": ["the rest"]}')]
-    )
+    admission = FakeAdmission([_ok_finalize(uncovered=["the rest"])])
 
     finding = await run_worker(
         SUBTASK, "s1", worker=stub, admission=admission, deadline=_dl(), correlation_id="c"
     )
 
     assert finding.status is FindingStatus.PARTIAL
-    assert finding.content == "what I found so far"
+    assert finding.content == LONG_TEXT
     assert [str(s.url) for s in finding.sources] == [SOURCE_URL]
 
 
@@ -555,6 +572,10 @@ class _RaisingAdmission:
         temperature: float = 0.7,
         max_tokens: int | None = None,
         structured_output: object = None,
+        top_p: float | None = None,
+        top_k: int | None = None,
+        presence_penalty: float | None = None,
+        thinking: bool = True,
     ) -> tuple[AIMessage, TokenUsage]:
         self.calls.append(role)
         if self._responses:
@@ -633,12 +654,7 @@ async def test_batch_aware_tool_budget_does_not_overshoot() -> None:
     counter = _CountingFetch()
     registry.register(counter)
     # First model turn requests a batch of 4 tool calls; tool budget is 3.
-    admission = FakeAdmission(
-        [
-            _tool_call_message(n=4),
-            AIMessage(content='{"content": "done", "uncovered": []}'),
-        ]
-    )
+    admission = FakeAdmission([_tool_call_message(n=4), _ok_finalize()])
     worker = build_research_worker(registry, admission, _research_config(worker_max_tool_calls=3))
 
     await run_worker(
@@ -684,7 +700,7 @@ async def test_finalize_emits_writing_up_findings_under_worker_label() -> None:
     stub = _StubWorker(
         _final_state(last=AIMessage(content="draft"), sources=[Source(url=SOURCE_URL)])
     )
-    admission = FakeAdmission([AIMessage(content='{"content": "c", "uncovered": []}')])
+    admission = FakeAdmission([_ok_finalize()])
 
     await run_worker(
         SUBTASK,
@@ -711,7 +727,7 @@ async def test_worker_loop_turn_carries_configured_max_tokens() -> None:
     admission = FakeAdmission(
         [
             AIMessage(content='{"content": "done", "uncovered": []}'),  # loop call (natural end)
-            AIMessage(content='{"content": "done", "uncovered": []}'),  # finalize call
+            _ok_finalize(),  # finalize call
         ]
     )
     worker = build_research_worker(
@@ -722,9 +738,9 @@ async def test_worker_loop_turn_carries_configured_max_tokens() -> None:
         SUBTASK, "s1", worker=worker, admission=admission, deadline=_dl(), correlation_id="c"
     )
 
-    # First call is the worker loop turn; last is finalize.
+    # First call is the worker loop turn; last is finalize (its own configured cap).
     assert admission.max_tokens_seen[0] == 1234  # the per-turn cap reached the request
-    assert admission.max_tokens_seen[-1] == _FINALIZE_MAX_TOKENS  # finalize's 3000 is untouched
+    assert admission.max_tokens_seen[-1] == FinalizeSettings().max_tokens
 
 
 # ---------------------------------------------------------------------------
@@ -770,7 +786,7 @@ async def test_finalize_transcript_excludes_nudge_messages() -> None:
     ]
     admission = FakeAdmission([AIMessage(content='{"content": "c", "uncovered": []}')])
 
-    await _finalize(transcript, admission=admission, deadline=_dl())  # type: ignore[arg-type]
+    await _finalize(transcript, admission=admission, deadline=_dl(), settings=FinalizeSettings())  # type: ignore[arg-type]
 
     sent = admission.calls[0][1]
     assert not any(str(m.content).startswith("[budget reminder] ") for m in sent)
@@ -788,7 +804,7 @@ async def test_finalize_drops_worker_system_message_leaving_only_finalize_prompt
     ]
     admission = FakeAdmission([AIMessage(content='{"content": "c", "uncovered": []}')])
 
-    await _finalize(transcript, admission=admission, deadline=_dl())  # type: ignore[arg-type]
+    await _finalize(transcript, admission=admission, deadline=_dl(), settings=FinalizeSettings())  # type: ignore[arg-type]
 
     sent = admission.calls[0][1]
     system_positions = [i for i, m in enumerate(sent) if isinstance(m, SystemMessage)]
@@ -829,7 +845,7 @@ async def test_worker_stop_event_reports_natural_end(
     admission = FakeAdmission(
         [
             AIMessage(content='{"content": "done", "uncovered": []}'),  # loop: natural end
-            AIMessage(content='{"content": "done", "uncovered": []}'),  # finalize call
+            _ok_finalize(),  # finalize call
         ]
     )
     worker = build_research_worker(ToolRegistry(), admission, _research_config())

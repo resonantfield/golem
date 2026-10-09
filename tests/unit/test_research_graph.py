@@ -51,6 +51,11 @@ from golem.tools.provenance import SourceOrigin
 # ---------------------------------------------------------------------------
 
 
+# Clears the finalize classification's 400-char floor, so a scripted finalize
+# reply classifies OK and triggers no salvage retry.
+_LONG = ("lorem " * 80).strip()
+
+
 class FakeAdmission:
     """Scripts supervisor (and worker) admission.chat calls in sequence."""
 
@@ -69,6 +74,10 @@ class FakeAdmission:
         temperature: float = 0.7,
         max_tokens: int | None = None,
         structured_output: object = None,
+        top_p: float | None = None,
+        top_k: int | None = None,
+        presence_penalty: float | None = None,
+        thinking: bool = True,
     ) -> tuple[AIMessage, TokenUsage]:
         self.calls.append((role, list(messages)))
         self.max_tokens_seen.append(max_tokens)
@@ -114,6 +123,10 @@ class _RaisingAdmission:
         temperature: float = 0.7,
         max_tokens: int | None = None,
         structured_output: object = None,
+        top_p: float | None = None,
+        top_k: int | None = None,
+        presence_penalty: float | None = None,
+        thinking: bool = True,
     ) -> tuple[AIMessage, TokenUsage]:
         self.calls += 1
         self.deadlines.append(deadline)
@@ -139,6 +152,10 @@ class _SleepingAdmission:
         temperature: float = 0.7,
         max_tokens: int | None = None,
         structured_output: object = None,
+        top_p: float | None = None,
+        top_k: int | None = None,
+        presence_penalty: float | None = None,
+        thinking: bool = True,
     ) -> tuple[AIMessage, TokenUsage]:
         self.deadlines.append(deadline)
         await asyncio.sleep(self._sleep)
@@ -399,7 +416,7 @@ async def test_run_round_logs_the_origin_distribution(
 
     # One scripted response for the worker's finalize call; without it the
     # worker errors and its sources never reach a Finding.
-    admission = FakeAdmission([AIMessage(content='{"content": "done", "uncovered": []}')])
+    admission = FakeAdmission([AIMessage(content=f'{{"content": "{_LONG}", "uncovered": []}}')])
 
     with caplog.at_level(logging.INFO, logger="golem.agent.research.graph"):
         await run_round(
@@ -434,7 +451,7 @@ async def test_run_round_status_line_reports_partial_omitting_zero_categories() 
     }
     worker = _StubWorker(partial_state)
     admission = FakeAdmission(
-        [AIMessage(content='{"content": "found", "uncovered": ["a gap"]}') for _ in range(2)]
+        [AIMessage(content=f'{{"content": "{_LONG}", "uncovered": ["a gap"]}}') for _ in range(2)]
     )
     events: list[StatusEvent] = []
 

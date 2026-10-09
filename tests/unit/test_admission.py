@@ -43,6 +43,7 @@ class FakeClient:
         self.peak_in_flight = 0
         self.gate: asyncio.Event | None = None
         self.error: Exception | None = None
+        self.last_kwargs: dict[str, object] = {}
 
     @property
     def health(self) -> HealthStatus:
@@ -66,7 +67,17 @@ class FakeClient:
         max_tokens: int | None = None,
         structured_output: object = None,
         stall_timeout_seconds: float | None = None,
+        top_p: float | None = None,
+        top_k: int | None = None,
+        presence_penalty: float | None = None,
+        chat_template_kwargs: dict[str, bool | int | str] | None = None,
     ) -> tuple[AIMessage, TokenUsage]:
+        self.last_kwargs = {
+            "top_p": top_p,
+            "top_k": top_k,
+            "presence_penalty": presence_penalty,
+            "chat_template_kwargs": chat_template_kwargs,
+        }
         self.calls += 1
         self.in_flight += 1
         self.peak_in_flight = max(self.peak_in_flight, self.in_flight)
@@ -408,3 +419,66 @@ async def test_supervisor_single_slot_serializes_concurrent_calls() -> None:
     await asyncio.gather(t1, t2)
     assert clients["sup"].calls == 2
     assert clients["sup"].peak_in_flight == 1  # never overlapped
+
+
+# ---------------------------------------------------------------------------
+# Thinking-off resolution at placement time
+# ---------------------------------------------------------------------------
+
+
+def _build_with_thinking_off(
+    thinking_off_kwargs: dict[str, bool | int | str],
+) -> tuple[AdmissionRouter, FakeClient]:
+    """One worker backend whose config carries the given thinking_off_kwargs."""
+    client = FakeClient("w")
+    config = BackendConfig(
+        url="http://localhost:9999/v1",
+        model_name="fake",
+        capabilities=frozenset({"text"}),
+        slots=1,
+        server_type="llama-server",
+        thinking_off_kwargs=thinking_off_kwargs,
+    )
+    router = ModelRouter(clients={"w": client}, configs={"w": config})  # type: ignore[arg-type]
+    monitor = FakeMonitor(["w"])
+    admission = AdmissionRouter(
+        router,
+        monitor,  # type: ignore[arg-type]
+        {"supervisor": ["w"], "worker": ["w"]},
+        max_call_retries=2,
+    )
+    return admission, client
+
+
+async def test_thinking_false_sends_the_placed_backends_thinking_off_kwargs() -> None:
+    admission, client = _build_with_thinking_off({"enable_thinking": False})
+    msg, _ = await admission.chat("worker", _q(), deadline=_dl(), thinking=False)
+    assert client.last_kwargs["chat_template_kwargs"] == {"enable_thinking": False}
+    assert msg.response_metadata["backend"] == "w"
+    assert msg.response_metadata["thinking_off_sent"] is True
+
+
+async def test_thinking_false_with_empty_kwargs_sends_nothing() -> None:
+    # An empty dict means "this backend cannot disable thinking per request".
+    admission, client = _build_with_thinking_off({})
+    msg, _ = await admission.chat("worker", _q(), deadline=_dl(), thinking=False)
+    assert client.last_kwargs["chat_template_kwargs"] is None
+    assert msg.response_metadata["thinking_off_sent"] is False
+
+
+async def test_thinking_default_sends_no_template_kwargs() -> None:
+    admission, client = _build_with_thinking_off({"enable_thinking": False})
+    msg, _ = await admission.chat("worker", _q(), deadline=_dl())
+    assert client.last_kwargs["chat_template_kwargs"] is None
+    assert msg.response_metadata["backend"] == "w"
+    assert msg.response_metadata["thinking_off_sent"] is False
+
+
+async def test_sampling_params_pass_through_to_the_client() -> None:
+    admission, client = _build_with_thinking_off({})
+    await admission.chat(
+        "worker", _q(), deadline=_dl(), top_p=0.95, top_k=20, presence_penalty=1.0
+    )
+    assert client.last_kwargs["top_p"] == 0.95
+    assert client.last_kwargs["top_k"] == 20
+    assert client.last_kwargs["presence_penalty"] == 1.0

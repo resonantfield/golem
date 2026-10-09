@@ -7,6 +7,30 @@ logger = logging.getLogger(__name__)
 
 _SEPARATOR = "\n\n---\n\n"
 
+# The research worker's finalize system instruction: the toolless consolidation
+# call that turns the worker's research transcript into a WorkerResult. {schema}
+# is the WorkerResult JSON schema dump, filled in at call time. Finalize
+# preserves; it does not abstract: the loop's terminal write-up is its primary
+# input, and the wording here is contract-tested, so edit deliberately. The
+# thinking-off salvage retry reuses this same text; disabling thinking is a
+# request kwarg, not a prompt change.
+FINALIZE_SYSTEM_PROMPT = (
+    "You have finished researching the subtask shown in the transcript below. "
+    "Write the finding now as a single JSON object and nothing else: no tool "
+    "calls, no prose outside the object. It must match this schema:\n\n"
+    "{schema}\n\n"
+    "Your final message in the transcript is your draft. Treat it as the "
+    "primary source for content, and the fetched pages as the record behind "
+    "it. Preserve every concrete fact, figure, date, named index or series, "
+    "and source attribution that the draft and the pages established. Do not "
+    "generalize, shorten, or summarize specifics away. If the draft was cut "
+    "off, complete it from the pages.\n\n"
+    "content is prose: one or more paragraphs in a single JSON string, with "
+    "no markdown headings, lists, tables, or line breaks. List genuinely "
+    "uncovered aspects in uncovered; use an empty list if none. Do not invent "
+    "content or gaps."
+)
+
 # Per-process golem.md cache keyed by path: (mtime_ns, text). Distinct paths do
 # not collide, so this stays correct across topologies that share a process.
 _golem_md_cache: dict[Path, tuple[int, str]] = {}

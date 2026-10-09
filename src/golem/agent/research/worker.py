@@ -20,6 +20,8 @@ import json
 import logging
 import re
 from collections.abc import Sequence
+from dataclasses import dataclass
+from enum import StrEnum
 from typing import Any
 
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, SystemMessage
@@ -30,10 +32,10 @@ from langgraph.types import StreamWriter
 from pydantic import ValidationError
 
 from golem.agent.nodes import execute_tools
-from golem.agent.prompts import assemble_system_prompt
+from golem.agent.prompts import FINALIZE_SYSTEM_PROMPT, assemble_system_prompt
 from golem.agent.research.models import Finding, FindingStatus, Source, SubtaskSpec, WorkerResult
 from golem.agent.state import AgentState, BudgetUsage
-from golem.config import ResearchLimits, TopologyConfig, TopologyLimits
+from golem.config import FinalizeSettings, ResearchLimits, TopologyConfig, TopologyLimits
 from golem.exceptions import (
     BackendsExhaustedError,
     ConfigurationError,
@@ -41,7 +43,7 @@ from golem.exceptions import (
     LLMClientError,
 )
 from golem.llm.admission import AdmissionRouter
-from golem.llm.models import ToolSchema
+from golem.llm.models import TokenUsage, ToolSchema
 from golem.status import StatusEmitter, StreamingStatusEmitter
 from golem.tools.provenance import activate, deactivate
 from golem.tools.registry import ToolRegistry
@@ -100,14 +102,14 @@ _DEFAULT_WORKER_MAX_LLM_CALLS = 12
 # always run before the recursion ceiling fires.
 _REMAINING_STEPS_FLOOR = 2
 
-# Finalize call parameters (section 2): a dedicated, toolless, low-temperature,
-# bounded consolidation call. max_tokens also caps the vLLM remaining-context
-# default. One retry on a transport/admission failure, then salvage.
-_FINALIZE_TEMPERATURE = 0.2
-_FINALIZE_MAX_TOKENS = 3000
+# Transport attempts per finalize call: one retry on a transport/admission
+# failure, then salvage from the transcript. Distinct from the thinking-off
+# salvage retry, which is a second full finalize call on a classified failure.
+# Call parameters (sampling, cap, floor, salvage switch) live in
+# FinalizeSettings (golem.yaml research limits), not module constants.
 _FINALIZE_ATTEMPTS = 2
 
-# Point-of-need wrap-up nudge (section 5): appended to a loop call when exactly
+# Point-of-need wrap-up nudge: appended to a loop call when exactly
 # one LLM call of headroom remains, or token headroom drops below this floor.
 # Delivered as a user-role message prefixed with _NUDGE_PREFIX, never a
 # mid-conversation system message: vLLM's qwen3 chat template rejects a system
@@ -142,15 +144,63 @@ class WorkerState(AgentState):
 
 def _finalize_system_prompt(schema: dict[str, Any]) -> str:  # noqa: ANN401
     """Build the finalize call's system instruction, embedding the WorkerResult schema."""
-    return (
-        "You have finished researching the subtask shown in the transcript below. "
-        "Write the finding now as a single JSON object and nothing else: no tool "
-        "calls, no prose outside the object. It must match this schema:\n\n"
-        f"{json.dumps(schema)}\n\n"
-        "content is a focused summary of what the transcript actually established, "
-        "grounded in the pages read. List genuinely uncovered aspects in uncovered; "
-        "use an empty list if none. Do not invent content or gaps."
-    )
+    return FINALIZE_SYSTEM_PROMPT.format(schema=json.dumps(schema))
+
+
+class FinalizeOutcome(StrEnum):
+    """Classification of one finalize attempt's result.
+
+    There is no parse-failure outcome: the tolerant parser is total, so an
+    unparseable body with text prose-wraps into ``content`` and is classified
+    on its merits.
+    """
+
+    OK = "ok"
+    REASONING_ONLY = "reasoning_only"  # no usable content; model spent the budget thinking
+    STUB = "stub"  # content parsed but is a stub
+
+
+# A content tail that marks an answer cut off mid-structure: a colon or a
+# bullet opener (a truncated production finding ended in a colon). Deliberately
+# no digits-plus-period alternative: ordinary prose ends in a year or figure
+# ("...in 2025.", "...at 4,500.") and must not classify as a stub.
+STUB_TAIL = re.compile(r"(:|[-*•])\s*$")
+
+
+def classify_finalize(
+    result: WorkerResult,
+    *,
+    reasoning: str | None,
+    finish_reason: str | None,
+    floor: int,
+) -> FinalizeOutcome:
+    """Classify one finalize attempt's parsed result. Pure, no I/O.
+
+    The tolerant parser always yields a ``WorkerResult``, so empty content
+    means the attempt produced no answer text at all; that is REASONING_ONLY
+    whatever the mechanism (``reasoning`` and ``finish_reason`` name the
+    observed one, the model spending its budget thinking or a length stop, and
+    ride the finalize-attempt log either way). Non-empty content below
+    ``floor`` characters, or ending in a :data:`STUB_TAIL` (a colon or a
+    bullet opener), is a STUB: the failure shape where a model under a JSON
+    grammar closed the content string at the first illegal raw newline.
+
+    Args:
+        result: The attempt's parsed result (never ``None``; the parser is total).
+        reasoning: The attempt's reasoning text, if any.
+        finish_reason: The attempt's finish reason, if reported.
+        floor: ``FinalizeSettings.content_floor_chars``.
+
+    Returns:
+        The attempt's :class:`FinalizeOutcome`.
+    """
+    del reasoning, finish_reason  # for the record (logged by the caller), not the decision
+    content = result.content.strip()
+    if not content:
+        return FinalizeOutcome.REASONING_ONLY
+    if len(content) < floor or STUB_TAIL.search(content):
+        return FinalizeOutcome.STUB
+    return FinalizeOutcome.OK
 
 
 def _frame_subtask(subtask: SubtaskSpec) -> str:
@@ -306,6 +356,11 @@ async def call_worker_model(
         reasoning = ai_message.additional_kwargs.get("reasoning_content")
         if reasoning:
             await emitter.emit("thinking", str(reasoning))
+
+    # Ride the turn's completion tokens on the message (finish_reason is already
+    # there from the client) so the loop-end telemetry can report the terminal
+    # turn without carrying per-turn usage in state.
+    ai_message.response_metadata["completion_tokens"] = token_usage.completion_tokens
 
     updated_usage: BudgetUsage = {
         "llm_calls": usage["llm_calls"] + 1,
@@ -468,19 +523,30 @@ def _log_worker_stop(state: WorkerState, reason: str) -> None:
     """Emit the single loop-end telemetry event: why the worker stopped, plus usage.
 
     Restores the budget-warning telemetry the routing refactor dropped. Fires once
-    per worker run, at the one router edge that terminates the loop.
+    per worker run, at the one router edge that terminates the loop. Carries the
+    last loop turn's finish_reason and completion tokens so a run log can verify
+    the loop turn cap is not being hit.
 
     Args:
         state: The worker state at loop end.
         reason: The stop reason (natural end / llm_calls / tool_calls / tokens /
             deadline / remaining_steps / loop_error).
     """
+    terminal_finish_reason: str | None = None
+    terminal_completion_tokens: int | None = None
+    for message in reversed(state["messages"]):
+        if isinstance(message, AIMessage):
+            terminal_finish_reason = message.response_metadata.get("finish_reason")
+            terminal_completion_tokens = message.response_metadata.get("completion_tokens")
+            break
     logger.info(
         "worker stopping",
         extra={
             "correlation_id": state.get("correlation_id", "unknown"),
             "stop_reason": reason,
             "budget_usage": state["budget_usage"],
+            "terminal_finish_reason": terminal_finish_reason,
+            "terminal_completion_tokens": terminal_completion_tokens,
         },
     )
 
@@ -560,28 +626,58 @@ def _first_json_object(text: str) -> str | None:
     return None
 
 
-def _json_candidates(text: str) -> list[str]:
-    """Ordered JSON-object candidates: the whole text, a fenced block, first object."""
-    candidates = [text]
+def _json_candidates(text: str) -> list[tuple[str, str]]:
+    """Ordered ``(candidate, parse_path)`` pairs: whole text, fenced block, first object."""
+    candidates = [(text, "strict")]
     fenced = re.search(r"```(?:json)?\s*(.+?)\s*```", text, re.DOTALL)
     if fenced:
-        candidates.append(fenced.group(1))
+        candidates.append((fenced.group(1), "fenced"))
     first_obj = _first_json_object(text)
     if first_obj is not None:
-        candidates.append(first_obj)
+        candidates.append((first_obj, "brace"))
     return candidates
+
+
+def _parse_worker_result_with_path(content: str) -> tuple[WorkerResult, str]:
+    """Parse a worker or finalize message, reporting which stage parsed it.
+
+    Stages, in order: strict ``json.loads`` of the whole text (``strict``);
+    fenced-JSON extraction (``fenced``); first-brace-to-matching-brace
+    extraction (``brace``); then a prose fallback that wraps any non-empty text
+    as ``content`` (``prose``, also reported for an empty text). Every failure
+    (``json.JSONDecodeError``, ``ValidationError``, or an extraction error) is
+    contained and routes to the next stage, so this is total: a prose finding is
+    a finding, and no parse error escapes. The stage name feeds the
+    ``finalize attempt`` log's ``parse_path``.
+
+    Args:
+        content: The raw final/finalize message content.
+
+    Returns:
+        ``(result, parse_path)``; ``result.content`` is empty only when the
+        text is empty.
+    """
+    stripped = content.strip()
+    for candidate, path in _json_candidates(stripped):
+        try:
+            # json.JSONDecodeError is a ValueError subclass; this contains both.
+            data = json.loads(candidate)
+        except ValueError:
+            continue
+        try:
+            return WorkerResult.model_validate(data), path
+        except ValidationError:
+            continue
+    if stripped:
+        return WorkerResult(content=stripped, uncovered=[]), "prose"
+    return WorkerResult(content=""), "prose"
 
 
 def _parse_worker_result(content: str) -> WorkerResult:
     """Parse a worker or finalize message into a :class:`WorkerResult`, never raising.
 
-    Stages, in order (shared by the finalize response and any repair):
-    strict ``json.loads`` of the whole text; fenced-JSON extraction; first-brace-
-    to-matching-brace extraction; then a prose fallback that wraps any non-empty
-    text as ``content``. Every failure (``json.JSONDecodeError``,
-    ``ValidationError``, or an extraction error) is contained and routes to the
-    next stage, so this is total: a prose finding is a finding, and no parse error
-    escapes.
+    The parse-path-reporting :func:`_parse_worker_result_with_path` without the
+    path, for callers that do not log it.
 
     Args:
         content: The raw final/finalize message content.
@@ -589,20 +685,7 @@ def _parse_worker_result(content: str) -> WorkerResult:
     Returns:
         A :class:`WorkerResult`; ``content`` is empty only when the text is empty.
     """
-    stripped = content.strip()
-    for candidate in _json_candidates(stripped):
-        try:
-            # json.JSONDecodeError is a ValueError subclass; this contains both.
-            data = json.loads(candidate)
-        except ValueError:
-            continue
-        try:
-            return WorkerResult.model_validate(data)
-        except ValidationError:
-            continue
-    if stripped:
-        return WorkerResult(content=stripped, uncovered=[])
-    return WorkerResult(content="")
+    return _parse_worker_result_with_path(content)[0]
 
 
 def _message_text(message: BaseMessage) -> str:
@@ -686,24 +769,33 @@ async def _finalize(
     *,
     admission: AdmissionRouter,
     deadline: float,
-) -> AIMessage | None:
-    """Run the finalize call: one dedicated toolless consolidation, one retry.
+    settings: FinalizeSettings,
+    thinking: bool = True,
+) -> tuple[AIMessage, TokenUsage] | None:
+    """Run one finalize call: a dedicated toolless consolidation, one transport retry.
 
-    A single low-temperature, bounded ``worker`` call over the (nudge-stripped,
-    trimmed) research transcript, instructed to consolidate into a WorkerResult.
-    Passes the WorkerResult JSON schema as the structured-output constraint (the
-    admission and client layers apply it only on backends that declare support;
-    otherwise the tolerant parser carries the weight). Uncounted against the
-    worker budget and outside the graph's step budget. Returns ``None`` on total
-    failure (after one retry), leaving run_worker to salvage from the transcript.
+    A single bounded ``worker`` call over the (nudge-stripped, trimmed) research
+    transcript, instructed to consolidate into a WorkerResult. Sampling, the
+    completion cap, and the thinking switch come from ``settings`` and the
+    ``thinking`` flag: thinking-mode-safe sampling, headroom reasoning cannot
+    consume, and (for the salvage attempt) the placed backend's thinking-off
+    kwargs resolved by the admission layer. Passes the WorkerResult JSON schema
+    as the structured-output constraint (applied only on backends that declare
+    support; otherwise the tolerant parser carries the weight). Uncounted
+    against the worker budget and outside the graph's step budget. Returns
+    ``None`` on total transport failure (after one retry), leaving run_worker to
+    salvage from the transcript.
 
     Args:
         transcript: The worker's research transcript.
         admission: The admission router; the finalize call is a ``worker`` role.
         deadline: The run's wall-clock deadline.
+        settings: The finalize call parameters from config.
+        thinking: ``False`` on the salvage attempt, so the admission layer sends
+            the placed backend's ``thinking_off_kwargs``.
 
     Returns:
-        The finalize response message, or ``None`` on total failure.
+        The finalize response and its token usage, or ``None`` on total failure.
     """
     schema = WorkerResult.model_json_schema()
     # Drop wrap-up nudge turns and any SystemMessage (the worker's own seed
@@ -720,15 +812,18 @@ async def _finalize(
     ]
     for attempt in range(_FINALIZE_ATTEMPTS):
         try:
-            ai_message, _usage = await admission.chat(
+            return await admission.chat(
                 "worker",
                 messages,
                 deadline=deadline,
-                temperature=_FINALIZE_TEMPERATURE,
-                max_tokens=_FINALIZE_MAX_TOKENS,
+                temperature=settings.temperature,
+                max_tokens=settings.max_tokens,
                 structured_output=schema,
+                top_p=settings.top_p,
+                top_k=settings.top_k,
+                presence_penalty=settings.presence_penalty,
+                thinking=thinking,
             )
-            return ai_message
         except (BackendsExhaustedError, DeadlineExceededError, LLMClientError) as exc:
             if attempt + 1 >= _FINALIZE_ATTEMPTS:
                 logger.warning(
@@ -738,6 +833,139 @@ async def _finalize(
                 )
                 return None
     return None
+
+
+@dataclass(frozen=True)
+class _FinalizeAttempt:
+    """One classified finalize attempt: the parsed result and its telemetry."""
+
+    result: WorkerResult
+    outcome: FinalizeOutcome
+    parse_path: str
+
+
+@dataclass(frozen=True)
+class _FinalizeFlow:
+    """The finalize-and-salvage flow's resolution.
+
+    ``forced`` means the accepted outcome was not OK, so the finding's status is
+    capped at PARTIAL (via the stopped flag in :func:`_derive_status`); the
+    EMPTY/ERRORED floors of the M2 status semantics still apply. ``salvage``
+    carries ``(from_outcome, to_outcome)`` when attempt 2 ran, for the
+    ``finalize salvage`` event.
+    """
+
+    result: WorkerResult
+    forced: bool
+    salvage: tuple[FinalizeOutcome, FinalizeOutcome] | None
+
+
+def _classify_attempt(
+    response: tuple[AIMessage, TokenUsage],
+    *,
+    attempt: int,
+    settings: FinalizeSettings,
+) -> _FinalizeAttempt:
+    """Parse and classify one finalize response, emitting the ``finalize attempt`` event.
+
+    Args:
+        response: The finalize call's message and token usage.
+        attempt: 1 for the first call, 2 for the salvage retry.
+        settings: The finalize settings (the STUB floor).
+
+    Returns:
+        The classified attempt.
+    """
+    message, usage = response
+    result, parse_path = _parse_worker_result_with_path(_message_text(message))
+    reasoning = message.additional_kwargs.get("reasoning_content")
+    reasoning_text = str(reasoning) if reasoning else ""
+    finish_reason = message.response_metadata.get("finish_reason")
+    outcome = classify_finalize(
+        result,
+        reasoning=reasoning_text or None,
+        finish_reason=finish_reason,
+        floor=settings.content_floor_chars,
+    )
+    logger.info(
+        "finalize attempt",
+        extra={
+            "attempt": attempt,
+            "backend": message.response_metadata.get("backend"),
+            "outcome": outcome.value,
+            "finish_reason": finish_reason,
+            "reasoning_chars": len(reasoning_text),
+            "content_chars": len(result.content.strip()),
+            "completion_tokens": usage.completion_tokens,
+            "thinking_off_sent": message.response_metadata.get("thinking_off_sent", False),
+            "parse_path": parse_path,
+        },
+    )
+    return _FinalizeAttempt(result=result, outcome=outcome, parse_path=parse_path)
+
+
+async def _finalize_with_salvage(
+    transcript: list[BaseMessage],
+    *,
+    admission: AdmissionRouter,
+    deadline: float,
+    settings: FinalizeSettings,
+) -> _FinalizeFlow | None:
+    """Run the finalize flow: attempt 1, classify, at most one thinking-off salvage.
+
+    Attempt 1 runs with thinking at the backend default. On REASONING_ONLY or
+    STUB (and ``settings.salvage_retry``), attempt 2 re-sends the identical
+    messages and schema with ``thinking=False``: attempt 1 failed, and attempt 2
+    changes the one per-request variable we control (thinking) and records both
+    attempts in full. For REASONING_ONLY this targets the observed mechanism;
+    for STUB the cause is not known per call, and the logged pair is what
+    decides whether thinking or the grammar is responsible. Exactly one retry,
+    never branched by outcome. Worst case is two calls.
+
+    Resolution when attempt 2 also fails its classification: STUB keeps the
+    longer of the two contents (uncovered rides with the accepted attempt);
+    REASONING_ONLY falls back to attempt 1's result, however thin.
+
+    Args:
+        transcript: The worker's research transcript.
+        admission: The admission router.
+        deadline: The run's wall-clock deadline.
+        settings: The finalize call parameters and salvage switch.
+
+    Returns:
+        The flow's resolution, or ``None`` on total transport failure of
+        attempt 1 (the caller salvages from the transcript).
+    """
+    first_response = await _finalize(
+        transcript, admission=admission, deadline=deadline, settings=settings, thinking=True
+    )
+    if first_response is None:
+        return None
+    first = _classify_attempt(first_response, attempt=1, settings=settings)
+    if first.outcome is FinalizeOutcome.OK:
+        return _FinalizeFlow(result=first.result, forced=False, salvage=None)
+    if not settings.salvage_retry:
+        return _FinalizeFlow(result=first.result, forced=True, salvage=None)
+
+    second_response = await _finalize(
+        transcript, admission=admission, deadline=deadline, settings=settings, thinking=False
+    )
+    if second_response is None:
+        # The salvage call itself transport-failed; keep attempt 1's result.
+        return _FinalizeFlow(result=first.result, forced=True, salvage=None)
+    second = _classify_attempt(second_response, attempt=2, settings=settings)
+    salvage = (first.outcome, second.outcome)
+    if second.outcome is FinalizeOutcome.OK:
+        return _FinalizeFlow(result=second.result, forced=False, salvage=salvage)
+    if second.outcome is FinalizeOutcome.STUB:
+        longer = (
+            second.result
+            if len(second.result.content.strip()) >= len(first.result.content.strip())
+            else first.result
+        )
+        return _FinalizeFlow(result=longer, forced=True, salvage=salvage)
+    # REASONING_ONLY: nothing new; attempt 1's content (possibly empty) stands.
+    return _FinalizeFlow(result=first.result, forced=True, salvage=salvage)
 
 
 def _derive_status(
@@ -805,6 +1033,7 @@ async def run_worker(
     status_writer: StreamWriter | None = None,
     worker_max_llm_calls: int = _DEFAULT_WORKER_MAX_LLM_CALLS,
     user_urls: Sequence[str] = (),
+    finalize_settings: FinalizeSettings | None = None,
 ) -> Finding:
     """Drive one worker end to end and assemble its Finding.
 
@@ -835,6 +1064,9 @@ async def run_worker(
             provenance registry. The registry is installed for the whole worker
             run (``asyncio.gather`` copies the context per task, so each worker
             gets its own) and torn down in a ``finally``.
+        finalize_settings: The finalize call's parameters and salvage switch
+            (``limits.finalize`` in the research config). ``None`` uses the
+            config defaults.
 
     Returns:
         The assembled :class:`Finding`.
@@ -851,6 +1083,7 @@ async def run_worker(
             project_context=project_context,
             status_writer=status_writer,
             worker_max_llm_calls=worker_max_llm_calls,
+            finalize_settings=finalize_settings or FinalizeSettings(),
         )
     finally:
         deactivate(token)
@@ -867,6 +1100,7 @@ async def _run_worker_inner(
     project_context: str | None,
     status_writer: StreamWriter | None,
     worker_max_llm_calls: int,
+    finalize_settings: FinalizeSettings,
 ) -> Finding:
     """Drive the worker loop and finalize, inside an active provenance registry.
 
@@ -883,6 +1117,7 @@ async def _run_worker_inner(
         project_context: The resolved golem.md content for this run, if any.
         status_writer: The research graph's status writer, or ``None``.
         worker_max_llm_calls: The worker's own LLM-call budget.
+        finalize_settings: The finalize call's parameters and salvage switch.
 
     Returns:
         The assembled :class:`Finding`.
@@ -942,13 +1177,19 @@ async def _run_worker_inner(
     natural_end = isinstance(loop_last, AIMessage) and not loop_last.tool_calls
 
     await emitter.emit("synthesizing", "Writing up findings")
-    finalize_message = await _finalize(transcript, admission=admission, deadline=deadline)
-    if finalize_message is not None:
-        result = _parse_worker_result(_message_text(finalize_message))
+    flow = await _finalize_with_salvage(
+        transcript, admission=admission, deadline=deadline, settings=finalize_settings
+    )
+    if flow is not None:
+        result = flow.result
         finalize_failed = False
+        forced = flow.forced
     else:
+        # Total transport failure of the finalize call: salvage the loop's own
+        # last write-up from the transcript, as before.
         result = _parse_worker_result(_last_assistant_text(transcript))
         finalize_failed = True
+        forced = False
 
     content = result.content
     status = _derive_status(
@@ -956,8 +1197,20 @@ async def _run_worker_inner(
         sources,
         result.uncovered,
         errored=finalize_failed and not content,
-        stopped=not natural_end,
+        # A non-OK finalize outcome caps the finding at PARTIAL, the same way a
+        # cut-short loop does; the EMPTY/ERRORED floors still apply.
+        stopped=(not natural_end) or forced,
     )
+    if flow is not None and flow.salvage is not None:
+        from_outcome, to_outcome = flow.salvage
+        logger.info(
+            "finalize salvage",
+            extra={
+                "from_outcome": from_outcome.value,
+                "to_outcome": to_outcome.value,
+                "status": status.value,
+            },
+        )
     return Finding(
         subtask_id=subtask_id,
         subtask=subtask.objective,

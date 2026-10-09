@@ -586,6 +586,7 @@ async def run_round(
             status_writer=writer,
             worker_max_llm_calls=limits.worker.max_llm_calls,
             user_urls=user_urls,
+            finalize_settings=limits.finalize,
         )
         for subtask, subtask_id in dispatched
     ]

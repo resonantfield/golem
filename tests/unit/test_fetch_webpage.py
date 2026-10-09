@@ -534,9 +534,7 @@ def _canonical_html(canonical: str | None, title: str = "Producer Price Index Ho
 async def test_source_carries_the_canonical_url_when_declared() -> None:
     """The served page, not the requested address, is what got read."""
     canonical = "https://target.test/real-page"
-    respx.post(CONTENT_URL).mock(
-        return_value=httpx.Response(200, text=_canonical_html(canonical))
-    )
+    respx.post(CONTENT_URL).mock(return_value=httpx.Response(200, text=_canonical_html(canonical)))
     tool = FetchWebpageTool(base_url=BASE_URL, token=None)
 
     with _registry([TARGET]):
@@ -626,9 +624,7 @@ async def test_three_guessed_bls_urls_collapse_to_one_reference() -> None:
         "https://www.bls.gov/ppi/import-price-index-home.htm",
         "https://www.bls.gov/ppi/importpriceindex.htm",
     ]
-    respx.post(CONTENT_URL).mock(
-        return_value=httpx.Response(200, text=_canonical_html(canonical))
-    )
+    respx.post(CONTENT_URL).mock(return_value=httpx.Response(200, text=_canonical_html(canonical)))
     tool = FetchWebpageTool(base_url=BASE_URL, token=None)
 
     sources = []

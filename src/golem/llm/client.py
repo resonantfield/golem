@@ -166,6 +166,11 @@ class LLMClient:
         max_tokens: int | None,
         structured_output: dict[str, Any] | None = None,
         stream: bool = False,
+        *,
+        top_p: float | None = None,
+        top_k: int | None = None,
+        presence_penalty: float | None = None,
+        chat_template_kwargs: dict[str, bool | int | str] | None = None,
     ) -> _JsonDict:
         """Assemble the OpenAI-compatible chat completion request body.
 
@@ -178,6 +183,11 @@ class LLMClient:
                 ``structured_outputs`` request parameter only when this backend
                 declares ``supports_structured_output``.
             stream: Whether to request a streaming response.
+            top_p: Optional nucleus sampling cap; serialized only when set.
+            top_k: Optional top-k sampling cap; serialized only when set.
+            presence_penalty: Optional presence penalty; serialized only when set.
+            chat_template_kwargs: Optional chat-template switches (e.g. a
+                backend's thinking-off kwargs); serialized only when set.
 
         Returns:
             Dict ready for JSON encoding.
@@ -190,6 +200,14 @@ class LLMClient:
         }
         if max_tokens is not None:
             payload["max_tokens"] = max_tokens
+        if top_p is not None:
+            payload["top_p"] = top_p
+        if top_k is not None:
+            payload["top_k"] = top_k
+        if presence_penalty is not None:
+            payload["presence_penalty"] = presence_penalty
+        if chat_template_kwargs is not None:
+            payload["chat_template_kwargs"] = chat_template_kwargs
         if tools:
             payload["tools"] = [t.model_dump() for t in tools]
         if structured_output is not None and self._config.supports_structured_output:
@@ -279,7 +297,12 @@ class LLMClient:
         Returns:
             Tuple of ``(AIMessage, TokenUsage)``.
         """
-        message: _JsonDict = data["choices"][0]["message"]
+        choice: _JsonDict = data["choices"][0]
+        message: _JsonDict = choice["message"]
+        # Surfaced on AIMessage.response_metadata so callers (the finalize
+        # outcome classification, the worker stop telemetry) can read it; None
+        # when the backend omits it.
+        finish_reason: str | None = choice.get("finish_reason")
         content: str = message.get("content") or ""
         # One field, two wire names: llama.cpp emits `reasoning_content` (the
         # DeepSeek-era name), vLLM 0.22.1 renamed it to `reasoning` to follow
@@ -338,6 +361,7 @@ class LLMClient:
             content=content,
             tool_calls=tool_calls,
             additional_kwargs=additional_kwargs,
+            response_metadata={"finish_reason": finish_reason},
         )
 
         raw_usage: _JsonDict = data.get("usage") or {}
@@ -361,6 +385,11 @@ class LLMClient:
         max_tokens: int | None = None,
         structured_output: dict[str, Any] | None = None,
         stall_timeout_seconds: float | None = None,
+        *,
+        top_p: float | None = None,
+        top_k: int | None = None,
+        presence_penalty: float | None = None,
+        chat_template_kwargs: dict[str, bool | int | str] | None = None,
     ) -> tuple[AIMessage, TokenUsage]:
         """Send a chat completion request and return the full response.
 
@@ -384,6 +413,11 @@ class LLMClient:
             stall_timeout_seconds: When set, stream the call and abort it if no
                 SSE event arrives within this many seconds. ``None`` keeps the
                 non-streaming path.
+            top_p: Optional nucleus sampling cap; sent only when set.
+            top_k: Optional top-k sampling cap; sent only when set.
+            presence_penalty: Optional presence penalty; sent only when set.
+            chat_template_kwargs: Optional chat-template switches (e.g. this
+                backend's thinking-off kwargs); sent only when set.
 
         Returns:
             Tuple of ``(AIMessage, TokenUsage)``.
@@ -401,10 +435,24 @@ class LLMClient:
                 max_tokens,
                 structured_output,
                 stall_timeout_seconds,
+                top_p=top_p,
+                top_k=top_k,
+                presence_penalty=presence_penalty,
+                chat_template_kwargs=chat_template_kwargs,
             )
 
         url = f"{self._config.url}/chat/completions"
-        payload = self._build_payload(messages, tools, temperature, max_tokens, structured_output)
+        payload = self._build_payload(
+            messages,
+            tools,
+            temperature,
+            max_tokens,
+            structured_output,
+            top_p=top_p,
+            top_k=top_k,
+            presence_penalty=presence_penalty,
+            chat_template_kwargs=chat_template_kwargs,
+        )
         logger.debug("chat request", extra={"backend": self._name})
 
         try:
@@ -430,6 +478,11 @@ class LLMClient:
         max_tokens: int | None,
         structured_output: dict[str, Any] | None,
         stall_timeout_seconds: float,
+        *,
+        top_p: float | None = None,
+        top_k: int | None = None,
+        presence_penalty: float | None = None,
+        chat_template_kwargs: dict[str, bool | int | str] | None = None,
     ) -> tuple[AIMessage, TokenUsage]:
         """Stream a chat completion and aggregate it into the non-streaming shape.
 
@@ -437,7 +490,7 @@ class LLMClient:
         fragments separately and tool-call fragments by index, and taking usage
         and finish_reason from the final chunk. A monotonic stall clock resets on
         every event; if the gap exceeds ``stall_timeout_seconds`` the stream is
-        closed (which frees the llama-server slot, per the cancellation recon) and
+        closed (closing the stream is what frees the llama-server slot) and
         :class:`LLMStallError` is raised. The stall clock also covers
         time-to-first-event: a 17K-token prefill at the Spark's ~650 tok/s is
         ~27s, well inside the default threshold. There is no total-duration cap:
@@ -445,8 +498,8 @@ class LLMClient:
         multi-minute stream is never cut, while connect/write/pool stay finite.
         The assembled result is routed through :meth:`_parse_response`, so its
         shape is identical to the non-streaming path field for field (text,
-        reasoning, tool_calls, usage); finish_reason is consumed to end the
-        stream and, like the non-streaming path, is not surfaced on the message.
+        reasoning, tool_calls, usage); finish_reason from the final delta is
+        surfaced on ``response_metadata``, as on the non-streaming path.
 
         Args:
             messages: Conversation history in langchain-core format.
@@ -456,6 +509,11 @@ class LLMClient:
             structured_output: Optional JSON schema; applied only on a supporting
                 backend.
             stall_timeout_seconds: Maximum silence tolerated between SSE events.
+            top_p: Optional nucleus sampling cap; sent only when set.
+            top_k: Optional top-k sampling cap; sent only when set.
+            presence_penalty: Optional presence penalty; sent only when set.
+            chat_template_kwargs: Optional chat-template switches; sent only
+                when set.
 
         Returns:
             Tuple of ``(AIMessage, TokenUsage)``, identical in shape to
@@ -468,7 +526,16 @@ class LLMClient:
         """
         url = f"{self._config.url}/chat/completions"
         payload = self._build_payload(
-            messages, tools, temperature, max_tokens, structured_output, stream=True
+            messages,
+            tools,
+            temperature,
+            max_tokens,
+            structured_output,
+            stream=True,
+            top_p=top_p,
+            top_k=top_k,
+            presence_penalty=presence_penalty,
+            chat_template_kwargs=chat_template_kwargs,
         )
         # Ask the server to emit a usage record in the final chunk so the streamed
         # result carries real token counts, matching the non-streaming path.
