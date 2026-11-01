@@ -1,0 +1,10 @@
+# One liveness check of golem-vllm-worker.service. Triggered by golem-vllm-watchdog.timer.
+[Unit]
+Description=Golem vLLM worker watchdog (restart on hang)
+Documentation=file://@ROOT@/README.md
+
+[Service]
+Type=oneshot
+Environment=GOLEM_VLLM_ENV=@ENV_FILE@
+ExecStart=@ROOT@/bin/watchdog.sh
+TimeoutStartSec=180

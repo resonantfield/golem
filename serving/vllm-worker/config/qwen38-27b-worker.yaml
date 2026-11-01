@@ -1,0 +1,32 @@
+# vllm serve --config profile: Golem worker, Qwen3.8-27B W4A16 on one RTX 3090 (24 GB).
+# Model path, served name, host and port come from worker.env via the launcher, so this
+# file holds engine behavior only. Keys are vLLM CLI flags without the leading dashes.
+# A flag renamed in a future vLLM release fails loudly in `vllm-env.sh try`, never in prod.
+# Defaults: docs/benchmarks/2026-11-01-qwen38-27b-rtx3090.md
+
+# Golem worker envelope: 32768 served context, write-up max_tokens 8192.
+max-model-len: 32768
+# 0.96 OOMed during 8K-token prefill steps: vLLM's startup activation profile underestimates
+# this hybrid (DeltaNet + attention) model by ~1 GiB. Keep headroom.
+gpu-memory-utilization: 0.92
+
+# Upper bound on concurrent sequences = Golem `slots`. Overload queues in vLLM instead of
+# preempting. 4 is the measured safe level on a 24 GB card with fp8 KV (see the benchmark report).
+# For a sweep above 4: --extra-args "--max-num-seqs 12".
+max-num-seqs: 4
+max-num-batched-tokens: 8192
+enable-prefix-caching: true
+
+# fp8 KV: 1.75x the KV pool of BF16 and slightly faster decode. A/B BF16 with:
+#   vllm-env.sh try <ver> --variant bf16kv --extra-args "--kv-cache-dtype auto"
+kv-cache-dtype: fp8
+
+# Workers do not use vision; no image/video inputs frees the encoder budget.
+limit-mm-per-prompt: '{"image": 0, "video": 0}'
+
+# Qwen3.x reasoning and tool-call formats (verified by tools/smoke.py on every try).
+reasoning-parser: qwen3
+enable-auto-tool-choice: true
+tool-call-parser: qwen3_coder
+
+uvicorn-log-level: info

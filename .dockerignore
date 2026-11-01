@@ -17,3 +17,8 @@ golem.yaml
 .vscode/
 tests/
 docs/
+# Host-side serving tooling and benchmark reports are support material, never
+# part of the image (the Dockerfile copies only pyproject.toml, uv.lock,
+# README.md and src/). Listed anyway to keep them out of the build context.
+serving/
+docs/benchmarks/

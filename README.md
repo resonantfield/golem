@@ -28,6 +28,8 @@ Open WebUI  ->  FastAPI (/v1/chat/completions)
 - **Health monitor** -- background task that probes backends and tools and backs `/health` and the status page
 - **API** -- OpenAI-compatible `/v1/models`, `/v1/chat/completions` (streaming + blocking), `/health`, and a human status page at `/`
 
+Host-side serving tooling for the model servers Golem talks to (vLLM worker launch scripts, systemd units, benchmark harness) lives in [serving/](serving/); it is support material, excluded from the image, and its benchmark reports are under [docs/benchmarks/](docs/benchmarks/).
+
 ## Requirements
 
 - Python 3.12+
