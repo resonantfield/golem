@@ -454,3 +454,21 @@ async def test_chat_completions_streaming_contains_response_content() -> None:
         contents.append(delta)
 
     assert "Streaming answer" in "".join(contents)
+
+
+async def test_blocking_response_neutralizes_reasoning_tags() -> None:
+    """Blocking mode returns the same neutralized text the stream would carry:
+    reasoning tags lose their leading ``<``; other tags are untouched."""
+    app = await _build_app([AIMessage(content="<think>hidden</think> visible <b>ok</b>")])
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        resp = await client.post(
+            "/v1/chat/completions",
+            json={
+                "model": "mock",
+                "messages": [{"role": "user", "content": "Hello"}],
+                "stream": False,
+            },
+        )
+
+    content = resp.json()["choices"][0]["message"]["content"]
+    assert content == "&lt;think>hidden&lt;/think> visible <b>ok</b>"

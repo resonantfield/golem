@@ -3,15 +3,99 @@
 Status events are formatted as visible markdown inline in the response
 stream (Option A), making them readable in Open WebUI without any
 frontend changes.
+
+This module is also the output boundary's only sanitization. Open WebUI
+opens a collapsed reasoning block when streamed assistant content contains
+``<think>`` (or one of its other reasoning tags) and holds every later chunk
+inside it until the end tag arrives, so status text is angle-bracket escaped
+(:func:`escape_status_text`) and streamed content has those tags neutralized
+(:func:`neutralize_reasoning_tags`), whatever a model or engine emits.
 """
 
 import json
 import logging
+import re
 from typing import Any
 
 from golem.status import StatusEvent
 
 logger = logging.getLogger(__name__)
+
+# The tags Open WebUI interprets in streamed assistant content: its
+# DEFAULT_REASONING_TAGS and DEFAULT_SOLUTION_TAGS (backend/open_webui/utils/
+# middleware.py) plus the <details>/<summary> blocks its frontend renders as
+# collapsibles (recon/recon-think-tag-leak.md, section 6). Case-insensitive with
+# attributes allowed, since Open WebUI's own start-tag regex is ``<name(\s.*?)?>``.
+# Each alternative matches only the tag's opening character, so the replacement
+# neutralizes that character and leaves the rest of the text untouched. The
+# third alternative is the U+25C1 / U+25B7 bracket pair, written as an escape
+# to keep this file ASCII.
+_REASONING_TAG_RE = re.compile(
+    r"<(?=/?(?:think|thinking|reason|reasoning|thought|details|summary)\b)"
+    r"|<(?=\|(?:begin|end)_of_(?:thought|solution)\|>)"
+    r"|\u25c1(?=\s*/?think\b)",
+    re.IGNORECASE,
+)
+
+# HTML entity for each opening character the pattern above can match.
+_NEUTRALIZED: dict[str, str] = {"<": "&lt;", "\u25c1": "&#9665;"}
+
+
+def escape_status_text(text: str) -> str:
+    """Escape angle brackets in status text so no tag reaches the client.
+
+    Replaces ``<`` with ``&lt;`` and ``>`` with ``&gt;``, and nothing else:
+    ``&`` and quotes are left alone so URLs with query strings in tool
+    arguments stay intact. Status summaries carry model-derived text (a
+    worker's reasoning, tool arguments, tool errors), and so do worker agent
+    names (the supervisor chooses each ``Researcher:<label>``); a bare
+    ``<think>`` in either makes Open WebUI open a reasoning block that swallows
+    the rest of the stream, final report included
+    (recon/recon-think-tag-leak.md, sections 2 and 6). Applied by
+    :func:`format_status_event` to the summary and the agent name of every
+    event type. Together with :func:`neutralize_reasoning_tags` this is the
+    only sanitization on the output path.
+
+    Args:
+        text: A status event summary.
+
+    Returns:
+        The summary with both angle brackets replaced by HTML entities.
+    """
+    return text.replace("<", "&lt;").replace(">", "&gt;")
+
+
+def _neutralize(match: re.Match[str]) -> str:
+    """Return the HTML entity for the single opening character ``match`` holds."""
+    return _NEUTRALIZED[match.group(0)]
+
+
+def neutralize_reasoning_tags(text: str) -> str:
+    """Neutralize the tags Open WebUI interprets; leave every other bracket alone.
+
+    Replaces the leading ``<`` with ``&lt;`` on any start or end tag named
+    ``think``, ``thinking``, ``reason``, ``reasoning``, ``thought``,
+    ``details`` or ``summary`` (case-insensitive, attributes allowed), on
+    ``<|begin_of_thought|>``, ``<|end_of_thought|>``, ``<|begin_of_solution|>``
+    and ``<|end_of_solution|>``, and replaces the U+25C1 bracket with
+    ``&#9665;`` when it opens ``think`` or ``/think``. Open WebUI treats any of
+    these in streamed content as the start of a reasoning or collapsible block
+    and holds the rest of the stream inside it until the end tag
+    (recon/recon-think-tag-leak.md, section 6). Every other angle bracket
+    passes through unchanged, so markdown autolinks such as
+    ``<https://example.org>`` and comparisons keep working. Applied by
+    :func:`format_token` to streamed content and by the blocking response to
+    the final message, so both modes return the same text. Together with
+    :func:`escape_status_text` this is the only sanitization on the output
+    path.
+
+    Args:
+        text: Model-produced content bound for the client.
+
+    Returns:
+        The text with each interpreted tag's opening character neutralized.
+    """
+    return _REASONING_TAG_RE.sub(_neutralize, text)
 
 
 def _sse_chunk(content: str) -> str:
@@ -32,7 +116,11 @@ def _sse_chunk(content: str) -> str:
 def format_status_event(event: StatusEvent) -> str:
     """Format a StatusEvent as a visible markdown SSE chunk.
 
-    Thinking events use italic formatting; all others use bold agent name.
+    Thinking events use italic formatting; all others use bold agent name. The
+    summary and the agent name are both angle-bracket escaped via
+    :func:`escape_status_text` for every event type (worker labels are
+    model-chosen, so the name is model-derived text too): this is the single
+    point every status line passes through.
 
     Args:
         event: The status event to format.
@@ -40,23 +128,28 @@ def format_status_event(event: StatusEvent) -> str:
     Returns:
         An SSE ``data:`` line with markdown-formatted content.
     """
+    summary = escape_status_text(event.summary)
+    agent_name = escape_status_text(event.agent_name)
     if event.event_type == "thinking":
-        text = f"> *[thinking]* {event.summary}\n"
+        text = f"> *[thinking]* {summary}\n"
     else:
-        text = f"> **[{event.agent_name}]** {event.summary}\n"
+        text = f"> **[{agent_name}]** {summary}\n"
     return _sse_chunk(text)
 
 
 def format_token(token: str) -> str:
     """Format a response token as an SSE chunk.
 
+    The token passes through :func:`neutralize_reasoning_tags` first, so a
+    reasoning tag in the final answer cannot open a block on the client.
+
     Args:
         token: A streamed token from the LLM.
 
     Returns:
-        An SSE ``data:`` line containing the token.
+        An SSE ``data:`` line containing the neutralized token.
     """
-    return _sse_chunk(token)
+    return _sse_chunk(neutralize_reasoning_tags(token))
 
 
 def format_done() -> str:

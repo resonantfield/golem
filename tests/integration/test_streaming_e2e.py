@@ -86,3 +86,41 @@ async def test_stream_graph_ends_with_done_sentinel(test_config: GolemConfig) ->
 
     assert "Direct answer, no tools." in body
     assert body.rstrip().endswith("[DONE]")
+
+
+async def test_stream_with_think_tag_in_reasoning_keeps_report_outside_block(
+    test_config: GolemConfig,
+) -> None:
+    """A loop turn whose reasoning is the bare ``<think>`` (the run 12 shape: a
+    tool-call turn with no thinking text) must not put a raw tag on the wire.
+    Open WebUI would open a reasoning block at it and hold every later chunk,
+    the final answer included, inside a collapsed dropdown."""
+    tool_call = {"name": "calculator", "args": {"expression": "2+2"}, "id": "tc-1"}
+    responses = [
+        AIMessage(
+            content="",
+            tool_calls=[tool_call],
+            additional_kwargs={"reasoning_content": "<think>"},
+        ),
+        AIMessage(content="The answer is 4."),
+    ]
+    graph = _build_streaming_graph(responses, test_config)
+
+    initial_state: dict[str, Any] = {
+        "messages": [HumanMessage(content="what is 2+2")],
+        "status_updates": [],
+        "correlation_id": "test-corr",
+        "budget_usage": {"llm_calls": 0, "tool_calls": 0, "total_tokens": 0},
+    }
+
+    chunks = [
+        chunk async for chunk in _stream_graph(graph, initial_state, "test-thread-3", "test-corr")
+    ]
+    body = "".join(chunks)
+
+    # No raw tag anywhere on the wire; the thinking line survived, escaped.
+    assert "<think>" not in body
+    assert "&lt;think&gt;" in body
+    # The final answer is its own content chunk, right before the sentinel.
+    assert "The answer is 4." in chunks[-2]
+    assert chunks[-1] == "data: [DONE]\n\n"

@@ -24,7 +24,12 @@ from golem.api.models import (
     ModelObject,
 )
 from golem.api.status_page import render_status_page
-from golem.api.streaming import format_done, format_status_event, format_token
+from golem.api.streaming import (
+    format_done,
+    format_status_event,
+    format_token,
+    neutralize_reasoning_tags,
+)
 from golem.config import GolemConfig, ResearchLimits, load_config
 from golem.health.monitor import HealthMonitor
 from golem.logging_config import configure_logging
@@ -377,7 +382,10 @@ def create_app(config: GolemConfig | None = None) -> FastAPI:
             if react_token is not None:
                 deactivate(react_token)
         final_message = result["messages"][-1]
-        content = final_message.content if hasattr(final_message, "content") else ""
+        content: str = final_message.content if hasattr(final_message, "content") else ""
+        # Same neutralization the streaming path applies in format_token, so
+        # both modes return the same text (spec-m2-status-escape, section 3).
+        content = neutralize_reasoning_tags(content)
 
         return ChatCompletionResponse(
             id=f"chatcmpl-{correlation_id}",

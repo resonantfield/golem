@@ -1,9 +1,12 @@
 """Tests for golem.api.streaming."""
 
 import json
+from typing import get_args
+
+import pytest
 
 from golem.api.streaming import format_done, format_status_event, format_token
-from golem.status import StatusEvent
+from golem.status import EventType, StatusEvent
 
 
 def _make_event(event_type: str = "tool_call", summary: str = "Running tool") -> StatusEvent:
@@ -91,3 +94,112 @@ def test_format_status_event_tool_result_uses_blockquote() -> None:
 
 def test_format_done_sentinel() -> None:
     assert format_done() == "data: [DONE]\n\n"
+
+
+# ---------------------------------------------------------------------------
+# Output escaping (PR-6): status lines and streamed tokens
+# ---------------------------------------------------------------------------
+
+
+def _decoded_content(chunk: str) -> str:
+    """Return the delta content of one SSE chunk, as a client decodes it."""
+    payload = json.loads(chunk.removeprefix("data: ").strip())
+    content: str = payload["choices"][0]["delta"]["content"]
+    return content
+
+
+def test_status_line_escapes_think_tag() -> None:
+    """The exact run 12 value: a thinking summary of ``<think>`` must not reach the
+    client as a raw tag, or Open WebUI opens a reasoning block that swallows the
+    rest of the stream, final report included."""
+    content = _decoded_content(format_status_event(_make_event("thinking", "<think>")))
+
+    assert content.startswith("> *[thinking]* ")
+    assert "&lt;think&gt;" in content
+    assert "<think>" not in content
+
+
+def test_status_line_escapes_angle_brackets_in_tool_args() -> None:
+    """Only ``<`` and ``>`` are escaped; ``&`` and quotes stay, so a URL with a
+    query string in the model's tool arguments survives intact."""
+    summary = 'web_search({"query": "a < b > c", "url": "https://x.org/?a=1&b=2"})'
+    content = _decoded_content(format_status_event(_make_event("tool_call", summary)))
+
+    assert "a &lt; b &gt; c" in content
+    assert "https://x.org/?a=1&b=2" in content
+    assert '"query"' in content
+    # The only angle bracket left is the blockquote marker that opens the line.
+    assert content.startswith("> ")
+    assert "<" not in content
+    assert ">" not in content[len("> ") :]
+
+
+@pytest.mark.parametrize("event_type", get_args(EventType))
+def test_status_line_escapes_all_event_types(event_type: str) -> None:
+    content = _decoded_content(format_status_event(_make_event(event_type, "<x>")))
+
+    assert "&lt;x&gt;" in content
+    assert "<x>" not in content
+
+
+def test_status_line_escapes_agent_name() -> None:
+    """Worker labels are model-chosen (``SubtaskSpec.label``), so the agent name
+    is escaped like the summary: a label of ``Researcher:<think>`` must not open
+    a reasoning block either."""
+    event = StatusEvent(
+        agent_name="Researcher:<think>",
+        agent_role="worker",
+        event_type="tool_call",
+        summary="web_search({})",
+        correlation_id="test-id",
+    )
+    content = _decoded_content(format_status_event(event))
+
+    assert "**[Researcher:&lt;think&gt;]**" in content
+    assert "<think>" not in content
+
+
+# (raw tag, neutralized form): every tag Open WebUI interprets, start and end
+# forms, with attributes and mixed case. The last three use the U+25C1 / U+25B7
+# bracket pair, written as escapes to keep the source ASCII.
+_REASONING_TAG_CASES: list[tuple[str, str]] = [
+    ("<think>", "&lt;think>"),
+    ("</think>", "&lt;/think>"),
+    ("<THINK>", "&lt;THINK>"),
+    ("<thinking>", "&lt;thinking>"),
+    ("</Thinking>", "&lt;/Thinking>"),
+    ("<reason>", "&lt;reason>"),
+    ("</reason>", "&lt;/reason>"),
+    ("<reasoning>", "&lt;reasoning>"),
+    ("</REASONING>", "&lt;/REASONING>"),
+    ("<thought>", "&lt;thought>"),
+    ("<Thought>", "&lt;Thought>"),
+    ("</thought>", "&lt;/thought>"),
+    ('<think type="reasoning">', '&lt;think type="reasoning">'),
+    ('<details type="reasoning" done="false">', '&lt;details type="reasoning" done="false">'),
+    ("</details>", "&lt;/details>"),
+    ("<summary>", "&lt;summary>"),
+    ("</summary>", "&lt;/summary>"),
+    ("<|begin_of_thought|>", "&lt;|begin_of_thought|>"),
+    ("<|end_of_thought|>", "&lt;|end_of_thought|>"),
+    ("<|begin_of_solution|>", "&lt;|begin_of_solution|>"),
+    ("<|end_of_solution|>", "&lt;|end_of_solution|>"),
+    ("\u25c1think\u25b7", "&#9665;think\u25b7"),
+    ("\u25c1/think\u25b7", "&#9665;/think\u25b7"),
+    ("\u25c1 think\u25b7", "&#9665; think\u25b7"),
+]
+
+
+@pytest.mark.parametrize(("raw", "neutralized"), _REASONING_TAG_CASES)
+def test_format_token_neutralizes_reasoning_tags(raw: str, neutralized: str) -> None:
+    content = _decoded_content(format_token(f"before {raw} after"))
+
+    assert content == f"before {neutralized} after"
+
+
+def test_format_token_preserves_autolinks_and_comparisons() -> None:
+    """Every other angle bracket is left alone: markdown autolinks, comparisons,
+    and ordinary HTML tags pass through unchanged."""
+    text = "see <https://x.org/?a=1&b=2> and 2 < 3 > 1 and <b>bold</b>"
+
+    assert _decoded_content(format_token(text)) == text
