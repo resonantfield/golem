@@ -97,8 +97,11 @@ class _StubWorker:
 class _RaisingWorker:
     """A worker whose ainvoke raises an exception run_worker does not contain."""
 
+    def __init__(self, error: Exception | None = None) -> None:
+        self._error = error or RuntimeError("unexpected worker failure")
+
     async def ainvoke(self, state: AgentState, config: object = None) -> AgentState:
-        raise RuntimeError("unexpected worker failure")
+        raise self._error
 
 
 class _RaisingAdmission:
@@ -474,19 +477,30 @@ def test_finding_census_names_all_statuses_and_omits_zeros() -> None:
     findings = [
         _finding_with_sources("https://a/", status=FindingStatus.OK),
         _finding_with_sources("https://b/", status=FindingStatus.PARTIAL),
-        _finding_with_sources(status=FindingStatus.EMPTY),
-        _finding_with_sources(status=FindingStatus.ERRORED),
+        _finding_with_sources(content="", status=FindingStatus.EMPTY),
+        _finding_with_sources(content="", status=FindingStatus.ERRORED),
     ]
     assert _finding_census(findings) == "1 ok, 1 partial, 1 empty, 1 errored"
-    only_errored = [_finding_with_sources(status=FindingStatus.ERRORED)]
+    only_errored = [_finding_with_sources(content="", status=FindingStatus.ERRORED)]
     assert _finding_census(only_errored) == "1 errored"  # no unaccounted "0 ok, 0 partial"
 
 
-async def test_run_round_gather_backstop_maps_a_raise_to_errored_finding() -> None:
+@pytest.mark.parametrize(
+    "error",
+    [
+        RuntimeError("unexpected worker failure"),
+        # A Finding invariant violation that escaped the worker's own containment
+        # is a ValueError (pydantic's ValidationError subclasses it).
+        ValueError("empty finding must not carry content (12 chars)"),
+    ],
+)
+async def test_run_round_gather_backstop_maps_a_raise_to_errored_finding(
+    error: Exception,
+) -> None:
     plan = ResearchPlan(plan="p", subtasks=[_subtask("a")])
     result = await run_round(
         _state(plan=plan),
-        worker=_RaisingWorker(),
+        worker=_RaisingWorker(error),
         admission=FakeAdmission([]),
         writer=lambda _e: None,
         limits=_limits(),
@@ -785,7 +799,9 @@ async def test_synthesize_surfaces_gaps_in_the_prompt() -> None:
     admission = FakeAdmission([AIMessage(content="report")])
     findings = [
         _finding_with_sources("https://a.test/", uncovered=["the 2025 figures"]),
-        _finding_with_sources(status=FindingStatus.ERRORED, subtask="reach the paywalled study"),
+        _finding_with_sources(
+            content="", status=FindingStatus.ERRORED, subtask="reach the paywalled study"
+        ),
     ]
     await synthesize(_state(findings=findings), admission=admission, emitter=_emitter())
 

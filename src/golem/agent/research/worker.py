@@ -19,12 +19,18 @@ import asyncio
 import json
 import logging
 import re
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
-from typing import Any
+from typing import Any, Final, Literal
 
-from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, SystemMessage
+from langchain_core.messages import (
+    AIMessage,
+    BaseMessage,
+    HumanMessage,
+    SystemMessage,
+    ToolMessage,
+)
 from langchain_core.runnables import RunnableConfig
 from langgraph.graph import END, StateGraph
 from langgraph.managed import RemainingSteps
@@ -32,8 +38,19 @@ from langgraph.types import StreamWriter
 from pydantic import ValidationError
 
 from golem.agent.nodes import execute_tools
-from golem.agent.prompts import FINALIZE_SYSTEM_PROMPT, assemble_system_prompt
-from golem.agent.research.models import Finding, FindingStatus, Source, SubtaskSpec, WorkerResult
+from golem.agent.prompts import (
+    FINALIZE_DRAFT_GUIDANCE,
+    FINALIZE_SYSTEM_PROMPT,
+    assemble_system_prompt,
+)
+from golem.agent.research.models import (
+    DraftState,
+    Finding,
+    FindingStatus,
+    Source,
+    SubtaskSpec,
+    WorkerResult,
+)
 from golem.agent.state import AgentState, BudgetUsage
 from golem.config import FinalizeSettings, ResearchLimits, TopologyConfig, TopologyLimits
 from golem.exceptions import (
@@ -121,6 +138,21 @@ _NUDGE_TOKEN_FLOOR = 12000
 _NUDGE_PREFIX = "[budget reminder] "
 _NUDGE_TEXT = "Budget nearly exhausted. Consolidate now: finish this turn without tool calls."
 
+# Appended to a finding's uncovered list when the loop's terminal turn was cut
+# by the per-turn token cap (DraftState.TRUNCATED): the supervisor sees the
+# coverage gap as a code-authored fact, not something the model had to notice.
+TRUNCATED_TURN_NOTE: Final = (
+    "The research turn was cut off at the per-turn token limit; coverage may be incomplete."
+)
+
+# Loop-end labels for a terminal turn without tool calls, by its draft state.
+# All three end the loop the same way; only the logged stop reason differs.
+_TERMINAL_STOP_REASONS: Final[Mapping[DraftState, str]] = {
+    DraftState.COMPLETE: "natural end",
+    DraftState.TRUNCATED: "turn truncated",
+    DraftState.ABSENT: "empty turn",
+}
+
 # Char ceiling for the finalize transcript (worker prompt budget minus a
 # completion reserve). Over this, trim from the middle, keeping the subtask seed
 # and the newest turns.
@@ -142,17 +174,37 @@ class WorkerState(AgentState):
     loop_error: bool
 
 
-def _finalize_system_prompt(schema: dict[str, Any]) -> str:  # noqa: ANN401
-    """Build the finalize call's system instruction, embedding the WorkerResult schema."""
-    return FINALIZE_SYSTEM_PROMPT.format(schema=json.dumps(schema))
+def _finalize_system_prompt(schema: dict[str, Any], draft_state: DraftState) -> str:  # noqa: ANN401
+    """Build the finalize call's system instruction for one draft state.
+
+    Args:
+        schema: The WorkerResult JSON schema, embedded verbatim.
+        draft_state: Selects the draft-guidance paragraph; chosen in code from
+            the transcript, never by the model.
+
+    Returns:
+        The formatted system prompt.
+    """
+    return FINALIZE_SYSTEM_PROMPT.format(
+        schema=json.dumps(schema), draft_guidance=FINALIZE_DRAFT_GUIDANCE[draft_state]
+    )
+
+
+type ParsePath = Literal["strict", "fenced", "brace", "prose"]
+"""Which stage of the tolerant parser produced a WorkerResult.
+
+``strict`` is a whole-text JSON parse, ``fenced`` a JSON code block, ``brace``
+the first balanced object inside prose, and ``prose`` the fallback that wraps
+any text (or empty text) as ``content`` because no stage parsed.
+"""
 
 
 class FinalizeOutcome(StrEnum):
     """Classification of one finalize attempt's result.
 
     There is no parse-failure outcome: the tolerant parser is total, so an
-    unparseable body with text prose-wraps into ``content`` and is classified
-    on its merits.
+    unparseable body with text prose-wraps into ``content`` and reaches the
+    classifier, which treats the ``prose`` parse path as a STUB.
     """
 
     OK = "ok"
@@ -173,23 +225,32 @@ def classify_finalize(
     reasoning: str | None,
     finish_reason: str | None,
     floor: int,
+    parse_path: ParsePath,
 ) -> FinalizeOutcome:
     """Classify one finalize attempt's parsed result. Pure, no I/O.
 
-    The tolerant parser always yields a ``WorkerResult``, so empty content
-    means the attempt produced no answer text at all; that is REASONING_ONLY
-    whatever the mechanism (``reasoning`` and ``finish_reason`` name the
-    observed one, the model spending its budget thinking or a length stop, and
-    ride the finalize-attempt log either way). Non-empty content below
-    ``floor`` characters, or ending in a :data:`STUB_TAIL` (a colon or a
-    bullet opener), is a STUB: the failure shape where a model under a JSON
-    grammar closed the content string at the first illegal raw newline.
+    Decision order, which is load-bearing because the parser reports ``prose``
+    for empty text as well as for unparseable text:
+
+    1. Empty (whitespace-only) content is REASONING_ONLY: the attempt produced
+       no answer text at all, whatever the mechanism (``reasoning`` and
+       ``finish_reason`` name the observed one, the model spending its budget
+       thinking or a length stop, and ride the finalize-attempt log either way).
+    2. A ``prose`` parse path is a STUB: the model did not follow the schema,
+       however long or clean the text (run 10 produced tool-call markup through
+       this path), so the salvage retry gets its turn.
+    3. Non-empty content below ``floor`` characters, or ending in a
+       :data:`STUB_TAIL` (a colon or a bullet opener), is a STUB: the failure
+       shape where a model under a JSON grammar closed the content string at
+       the first illegal raw newline.
+    4. Otherwise OK.
 
     Args:
         result: The attempt's parsed result (never ``None``; the parser is total).
         reasoning: The attempt's reasoning text, if any.
         finish_reason: The attempt's finish reason, if reported.
         floor: ``FinalizeSettings.content_floor_chars``.
+        parse_path: Which parser stage produced ``result``.
 
     Returns:
         The attempt's :class:`FinalizeOutcome`.
@@ -198,6 +259,8 @@ def classify_finalize(
     content = result.content.strip()
     if not content:
         return FinalizeOutcome.REASONING_ONLY
+    if parse_path == "prose":
+        return FinalizeOutcome.STUB
     if len(content) < floor or STUB_TAIL.search(content):
         return FinalizeOutcome.STUB
     return FinalizeOutcome.OK
@@ -384,7 +447,9 @@ def build_research_worker(
     (batch-aware), recursion headroom (``remaining_steps`` low), or an expired
     deadline, so no path can strand the worker without a finding. A loop LLM-call
     failure is contained (the loop ends and run_worker finalizes/salvages) rather
-    than propagated, so gathered sources survive.
+    than propagated, so gathered sources survive. A terminal turn without tool
+    calls stops under the label of its draft state: ``natural end`` (a complete
+    draft), ``turn truncated`` (cut by the per-turn cap), or ``empty turn``.
 
     Tools are filtered to the ``research`` tag and LLM calls route through
     ``admission`` as the ``worker`` role. Compiled with no checkpointer so it
@@ -460,7 +525,11 @@ def build_research_worker(
         return remaining is not None and int(remaining) <= _REMAINING_STEPS_FLOOR
 
     def _agent_stop_reason(state: WorkerState, config: RunnableConfig) -> str | None:
-        """Return why the loop should stop after the agent turn, or None to run tools."""
+        """Return why the loop should stop after the agent turn, or None to run tools.
+
+        A turn without tool calls stops under its draft-state label (see
+        ``_TERMINAL_STOP_REASONS``); routing is the same for all three labels.
+        """
         if state.get("loop_error"):
             return "loop_error"
         if _remaining_low(state):
@@ -468,7 +537,11 @@ def build_research_worker(
         if _deadline_expired(config):
             return "deadline"
         last = state["messages"][-1]
-        if isinstance(last, AIMessage) and last.tool_calls:
+        if not isinstance(last, AIMessage):
+            # Not reachable after the agent node (it appends a turn or sets
+            # loop_error); labelled like a turn with nothing in it.
+            return _TERMINAL_STOP_REASONS[DraftState.ABSENT]
+        if last.tool_calls:
             usage = state["budget_usage"]
             # Batch-aware: a turn can request 4+ tool calls; do not execute a
             # batch that would overshoot the tool budget.
@@ -477,7 +550,9 @@ def build_research_worker(
             if usage["total_tokens"] >= worker_limits.max_total_tokens:
                 return "tokens"
             return None  # room to run the requested tools
-        return "natural end"  # the model volunteered a final message, no tool call
+        # The model volunteered a final message with no tool call; the label says
+        # what it left behind (a complete draft, a truncated one, or nothing).
+        return _TERMINAL_STOP_REASONS[_terminal_turn_state(last)]
 
     def _tools_stop_reason(state: WorkerState, config: RunnableConfig) -> str | None:
         """Return why the loop should stop after tools, or None to loop to the agent."""
@@ -529,8 +604,9 @@ def _log_worker_stop(state: WorkerState, reason: str) -> None:
 
     Args:
         state: The worker state at loop end.
-        reason: The stop reason (natural end / llm_calls / tool_calls / tokens /
-            deadline / remaining_steps / loop_error).
+        reason: The stop reason (natural end / turn truncated / empty turn /
+            llm_calls / tool_calls / tokens / deadline / remaining_steps /
+            loop_error).
     """
     terminal_finish_reason: str | None = None
     terminal_completion_tokens: int | None = None
@@ -626,9 +702,9 @@ def _first_json_object(text: str) -> str | None:
     return None
 
 
-def _json_candidates(text: str) -> list[tuple[str, str]]:
+def _json_candidates(text: str) -> list[tuple[str, ParsePath]]:
     """Ordered ``(candidate, parse_path)`` pairs: whole text, fenced block, first object."""
-    candidates = [(text, "strict")]
+    candidates: list[tuple[str, ParsePath]] = [(text, "strict")]
     fenced = re.search(r"```(?:json)?\s*(.+?)\s*```", text, re.DOTALL)
     if fenced:
         candidates.append((fenced.group(1), "fenced"))
@@ -638,7 +714,7 @@ def _json_candidates(text: str) -> list[tuple[str, str]]:
     return candidates
 
 
-def _parse_worker_result_with_path(content: str) -> tuple[WorkerResult, str]:
+def _parse_worker_result_with_path(content: str) -> tuple[WorkerResult, ParsePath]:
     """Parse a worker or finalize message, reporting which stage parsed it.
 
     Stages, in order: strict ``json.loads`` of the whole text (``strict``);
@@ -742,6 +818,49 @@ def _trim_transcript(messages: list[BaseMessage], char_budget: int) -> list[Base
     return [*seed, *tail]
 
 
+def _terminal_turn_state(message: AIMessage) -> DraftState:
+    """Classify one assistant turn as the loop's draft.
+
+    A turn with tool calls or without text is no draft (ABSENT). A text turn
+    that stopped on ``length`` was cut by the per-turn token cap (TRUNCATED);
+    any other or missing ``finish_reason`` is a complete draft (COMPLETE).
+
+    Args:
+        message: The assistant turn to classify.
+
+    Returns:
+        The turn's :class:`DraftState`.
+    """
+    if message.tool_calls or not _message_text(message).strip():
+        return DraftState.ABSENT
+    if message.response_metadata.get("finish_reason") == "length":
+        return DraftState.TRUNCATED
+    return DraftState.COMPLETE
+
+
+def _draft_state(transcript: Sequence[BaseMessage]) -> DraftState:
+    """Derive the draft state from a worker transcript.
+
+    Scans back to the last assistant turn, skipping tool results and wrap-up
+    nudge turns, and classifies it with :func:`_terminal_turn_state`. A
+    transcript with no assistant turn after the seed (a loop whose first call
+    failed) is ABSENT.
+
+    Args:
+        transcript: The worker's loop transcript, seed included.
+
+    Returns:
+        The transcript's :class:`DraftState`.
+    """
+    for message in reversed(transcript):
+        if isinstance(message, AIMessage):
+            return _terminal_turn_state(message)
+        if isinstance(message, ToolMessage) or _is_nudge(message):
+            continue
+        break  # a seed turn: nothing after it was an assistant turn
+    return DraftState.ABSENT
+
+
 def _last_assistant_text(messages: list[BaseMessage]) -> str:
     """Return the last assistant message's text (for salvage), or ``""`` if none."""
     for message in reversed(messages):
@@ -770,6 +889,7 @@ async def _finalize(
     admission: AdmissionRouter,
     deadline: float,
     settings: FinalizeSettings,
+    draft_state: DraftState,
     thinking: bool = True,
 ) -> tuple[AIMessage, TokenUsage] | None:
     """Run one finalize call: a dedicated toolless consolidation, one transport retry.
@@ -791,6 +911,8 @@ async def _finalize(
         admission: The admission router; the finalize call is a ``worker`` role.
         deadline: The run's wall-clock deadline.
         settings: The finalize call parameters from config.
+        draft_state: The loop's draft state, selecting the prompt's draft
+            guidance (the salvage retry reuses the same variant).
         thinking: ``False`` on the salvage attempt, so the admission layer sends
             the placed backend's ``thinking_off_kwargs``.
 
@@ -807,7 +929,7 @@ async def _finalize(
         if not _is_nudge(message) and not isinstance(message, SystemMessage)
     ]
     messages: list[BaseMessage] = [
-        SystemMessage(content=_finalize_system_prompt(schema)),
+        SystemMessage(content=_finalize_system_prompt(schema, draft_state)),
         *_trim_transcript(clean, _FINALIZE_TRANSCRIPT_CHAR_BUDGET),
     ]
     for attempt in range(_FINALIZE_ATTEMPTS):
@@ -841,7 +963,7 @@ class _FinalizeAttempt:
 
     result: WorkerResult
     outcome: FinalizeOutcome
-    parse_path: str
+    parse_path: ParsePath
 
 
 @dataclass(frozen=True)
@@ -865,6 +987,7 @@ def _classify_attempt(
     *,
     attempt: int,
     settings: FinalizeSettings,
+    draft_state: DraftState,
 ) -> _FinalizeAttempt:
     """Parse and classify one finalize response, emitting the ``finalize attempt`` event.
 
@@ -872,6 +995,7 @@ def _classify_attempt(
         response: The finalize call's message and token usage.
         attempt: 1 for the first call, 2 for the salvage retry.
         settings: The finalize settings (the STUB floor).
+        draft_state: The loop's draft state, recorded on the event.
 
     Returns:
         The classified attempt.
@@ -886,6 +1010,7 @@ def _classify_attempt(
         reasoning=reasoning_text or None,
         finish_reason=finish_reason,
         floor=settings.content_floor_chars,
+        parse_path=parse_path,
     )
     logger.info(
         "finalize attempt",
@@ -899,6 +1024,7 @@ def _classify_attempt(
             "completion_tokens": usage.completion_tokens,
             "thinking_off_sent": message.response_metadata.get("thinking_off_sent", False),
             "parse_path": parse_path,
+            "draft_state": draft_state.value,
         },
     )
     return _FinalizeAttempt(result=result, outcome=outcome, parse_path=parse_path)
@@ -910,6 +1036,7 @@ async def _finalize_with_salvage(
     admission: AdmissionRouter,
     deadline: float,
     settings: FinalizeSettings,
+    draft_state: DraftState,
 ) -> _FinalizeFlow | None:
     """Run the finalize flow: attempt 1, classify, at most one thinking-off salvage.
 
@@ -931,29 +1058,44 @@ async def _finalize_with_salvage(
         admission: The admission router.
         deadline: The run's wall-clock deadline.
         settings: The finalize call parameters and salvage switch.
+        draft_state: The loop's draft state; both attempts use its prompt variant.
 
     Returns:
         The flow's resolution, or ``None`` on total transport failure of
         attempt 1 (the caller salvages from the transcript).
     """
     first_response = await _finalize(
-        transcript, admission=admission, deadline=deadline, settings=settings, thinking=True
+        transcript,
+        admission=admission,
+        deadline=deadline,
+        settings=settings,
+        draft_state=draft_state,
+        thinking=True,
     )
     if first_response is None:
         return None
-    first = _classify_attempt(first_response, attempt=1, settings=settings)
+    first = _classify_attempt(
+        first_response, attempt=1, settings=settings, draft_state=draft_state
+    )
     if first.outcome is FinalizeOutcome.OK:
         return _FinalizeFlow(result=first.result, forced=False, salvage=None)
     if not settings.salvage_retry:
         return _FinalizeFlow(result=first.result, forced=True, salvage=None)
 
     second_response = await _finalize(
-        transcript, admission=admission, deadline=deadline, settings=settings, thinking=False
+        transcript,
+        admission=admission,
+        deadline=deadline,
+        settings=settings,
+        draft_state=draft_state,
+        thinking=False,
     )
     if second_response is None:
         # The salvage call itself transport-failed; keep attempt 1's result.
         return _FinalizeFlow(result=first.result, forced=True, salvage=None)
-    second = _classify_attempt(second_response, attempt=2, settings=settings)
+    second = _classify_attempt(
+        second_response, attempt=2, settings=settings, draft_state=draft_state
+    )
     salvage = (first.outcome, second.outcome)
     if second.outcome is FinalizeOutcome.OK:
         return _FinalizeFlow(result=second.result, forced=False, salvage=salvage)
@@ -1041,8 +1183,12 @@ async def run_worker(
     per-run golem.md, then the framed subtask; a fresh zeroed budget; empty
     sources), runs the bounded research loop (phase one), then finalizes (phase
     two): a dedicated toolless consolidation call, tolerant-parsed into a
-    :class:`WorkerResult`, from which the :class:`Finding` is assembled. Gathered
-    sources survive on every termination path, and a single worker's failure never
+    :class:`WorkerResult`, from which the :class:`Finding` is assembled. Phase two
+    runs only when the loop read at least one page: a worker with no sources has
+    nothing a finding could cite, so it returns a contentless finding (ERRORED
+    when the loop itself failed, EMPTY otherwise) without a finalize call, and the
+    supervisor decides whether to retry or accept the gap. Gathered sources
+    survive on every termination path, and a single worker's failure never
     propagates; it is ERRORED only when nothing at all was recovered.
 
     Args:
@@ -1170,15 +1316,57 @@ async def _run_worker_inner(
     # because the loop contains its own failures (ainvoke returns state).
     sources: list[Source] = list(final_state.get("sources", []))
     transcript: list[BaseMessage] = list(final_state["messages"])
-    loop_last = transcript[-1] if transcript else None
-    # Natural end: the model volunteered a final message with no tool calls.
-    # Anything else (pending tool calls, a tool result, a contained failure) means
-    # the loop was cut short -> PARTIAL, not OK.
-    natural_end = isinstance(loop_last, AIMessage) and not loop_last.tool_calls
+    loop_error = bool(final_state.get("loop_error", False))
+    usage: BudgetUsage = final_state["budget_usage"]
+    # Derived once, before the guard, so the skipped event can record it too.
+    draft_state = _draft_state(transcript)
+
+    if not sources:
+        # No page was read, so nothing a finding said could be cited: do not
+        # call finalize at all. Zero sources is a normal outcome (searches that
+        # failed, a budget hit before the first fetch, a model that answered from
+        # memory), and the single status derivation still decides the label:
+        # ERRORED when the loop itself failed, EMPTY otherwise. The transcript's
+        # ToolMessage count is logged as tool_attempts because it includes soft
+        # failures, which budget_usage["tool_calls"] also counts; only
+        # ``sources`` tracks successful reads.
+        status = _derive_status("", [], [], errored=loop_error, stopped=True)
+        logger.info(
+            "finalize skipped",
+            extra={
+                "correlation_id": correlation_id,
+                "subtask_id": subtask_id,
+                "loop_error": loop_error,
+                "draft_state": draft_state.value,
+                "status": status.value,
+                "tool_attempts": sum(isinstance(m, ToolMessage) for m in transcript),
+                "llm_calls": usage["llm_calls"],
+                "tool_calls": usage["tool_calls"],
+                "tokens": usage["total_tokens"],
+            },
+        )
+        return Finding(
+            subtask_id=subtask_id,
+            subtask=subtask.objective,
+            content="",
+            sources=[],
+            status=status,
+            uncovered=[],
+        )
+
+    # Natural end: the loop left a complete draft (a final message with text, no
+    # tool calls, not cut by the per-turn cap). Anything else (pending tool calls,
+    # a tool result, an empty or truncated turn, a contained failure) means the
+    # loop was cut short -> PARTIAL, not OK.
+    natural_end = draft_state is DraftState.COMPLETE
 
     await emitter.emit("synthesizing", "Writing up findings")
     flow = await _finalize_with_salvage(
-        transcript, admission=admission, deadline=deadline, settings=finalize_settings
+        transcript,
+        admission=admission,
+        deadline=deadline,
+        settings=finalize_settings,
+        draft_state=draft_state,
     )
     if flow is not None:
         result = flow.result
@@ -1192,10 +1380,15 @@ async def _run_worker_inner(
         forced = False
 
     content = result.content
+    uncovered = list(result.uncovered)
+    if draft_state is DraftState.TRUNCATED and TRUNCATED_TURN_NOTE not in uncovered:
+        # A code-authored gap, after the model's own entries: the cut turn is a
+        # fact about the run, not something the model had to notice.
+        uncovered.append(TRUNCATED_TURN_NOTE)
     status = _derive_status(
         content,
         sources,
-        result.uncovered,
+        uncovered,
         errored=finalize_failed and not content,
         # A non-OK finalize outcome caps the finding at PARTIAL, the same way a
         # cut-short loop does; the EMPTY/ERRORED floors still apply.
@@ -1211,11 +1404,30 @@ async def _run_worker_inner(
                 "status": status.value,
             },
         )
-    return Finding(
-        subtask_id=subtask_id,
-        subtask=subtask.objective,
-        content=content,
-        sources=sources,
-        status=status,
-        uncovered=result.uncovered,
-    )
+    try:
+        return Finding(
+            subtask_id=subtask_id,
+            subtask=subtask.objective,
+            content=content,
+            sources=sources,
+            status=status,
+            uncovered=uncovered,
+        )
+    except ValidationError as exc:
+        # The Finding invariant (EMPTY and ERRORED carry no content) is a bug
+        # alarm, never control flow: a status derivation that disagrees with it
+        # is contained here as an ERRORED finding that keeps the pages read, and
+        # the run continues. Only the validator's messages are logged; the
+        # offending content is unsourced and never reaches the log.
+        logger.error(
+            "finding invariant violated",
+            extra={
+                "correlation_id": correlation_id,
+                "subtask_id": subtask_id,
+                "status": status.value,
+                "content_chars": len(content),
+                "source_count": len(sources),
+                "error": "; ".join(err["msg"] for err in exc.errors(include_input=False)),
+            },
+        )
+        return _errored_finding(subtask, subtask_id, sources=sources)

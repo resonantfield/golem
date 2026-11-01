@@ -139,3 +139,36 @@ class TestConstructionAndRoundTrip:
         cont = ContinueResearch(plan="p", subtasks=[_subtask()])
         assert cont.kind == "continue"
         assert ContinueResearch.model_validate(cont.model_dump()) == cont
+
+
+class TestFindingInvariant:
+    """EMPTY and ERRORED findings carry no content (decision A)."""
+
+    @pytest.mark.parametrize("status", [FindingStatus.EMPTY, FindingStatus.ERRORED])
+    def test_contentless_status_with_content_raises(self, status: FindingStatus) -> None:
+        with pytest.raises(ValidationError):
+            Finding(subtask_id="id1", subtask="find x", content="text from memory", status=status)
+
+    @pytest.mark.parametrize("status", [FindingStatus.EMPTY, FindingStatus.ERRORED])
+    @pytest.mark.parametrize("content", ["", "  \n"])
+    def test_contentless_status_accepts_empty_and_whitespace(
+        self, status: FindingStatus, content: str
+    ) -> None:
+        finding = Finding(subtask_id="id1", subtask="find x", content=content, status=status)
+        assert finding.status is status
+        assert finding.content == content
+
+    @pytest.mark.parametrize("status", [FindingStatus.OK, FindingStatus.PARTIAL])
+    def test_contentful_statuses_accept_content(self, status: FindingStatus) -> None:
+        finding = Finding(subtask_id="id1", subtask="find x", content="x is 1", status=status)
+        assert finding.content == "x is 1"
+
+    def test_validator_message_omits_content(self) -> None:
+        secret = "an unsourced paragraph that must never be echoed into a log"
+        with pytest.raises(ValidationError) as excinfo:
+            Finding(subtask_id="id1", subtask="find x", content=secret, status=FindingStatus.EMPTY)
+        messages = [err["msg"] for err in excinfo.value.errors(include_input=False)]
+        assert len(messages) == 1
+        assert "empty finding must not carry content" in messages[0]
+        assert f"({len(secret)} chars)" in messages[0]
+        assert secret not in messages[0]

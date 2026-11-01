@@ -73,7 +73,7 @@ def test_full_research_state_shape_roundtrips() -> None:
             Finding(
                 subtask_id="2",
                 subtask="sourceless",
-                content="answer without a source",
+                content="",
                 sources=[],
                 status=FindingStatus.EMPTY,
             ),

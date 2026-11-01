@@ -15,7 +15,14 @@ from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, System
 from pydantic import BaseModel
 
 from golem.agent.prompts import assemble_system_prompt
-from golem.agent.research.models import Finding, FindingStatus, Source, SubtaskSpec, WorkerResult
+from golem.agent.research.models import (
+    DraftState,
+    Finding,
+    FindingStatus,
+    Source,
+    SubtaskSpec,
+    WorkerResult,
+)
 from golem.agent.research.worker import (
     _NUDGE_TEXT,
     WORKER_SYSTEM_PROMPT,
@@ -136,6 +143,22 @@ class _FakeFetch(BaseTool[_NoArgs]):
             data="page content",
             sources=[Source(url=SOURCE_URL, title="Article")],
         )
+
+
+class _FailingWebSearch(BaseTool[_NoArgs]):
+    """A web_search stand-in whose service is down: a soft failure, no source."""
+
+    @property
+    def metadata(self) -> ToolMetadata:
+        return ToolMetadata(
+            name="web_search",
+            description="failing search",
+            args_schema=_NoArgs,
+            tags=frozenset({"research"}),
+        )
+
+    async def execute(self, args: _NoArgs, emitter: Any) -> ToolResult:  # noqa: ANN401
+        return ToolResult(success=False, data="", error="web_search: service unreachable.")
 
 
 class _CountingFetch(BaseTool[_NoArgs]):
@@ -370,23 +393,26 @@ def test_parse_worker_result_prose_fallback_and_empty() -> None:
 
 async def test_run_worker_finalize_output_prose_wraps() -> None:
     # If finalize returns prose (not JSON), the tolerant parser wraps it as content
-    # (no separate repair call). A prose finding is a finding. The prose must clear
-    # the classification floor, or the salvage retry fires (see test_finalize_salvage).
+    # (no separate repair call), but the prose parse path classifies as STUB: the
+    # model did not follow the schema. So the thinking-off salvage retry fires, and
+    # with prose on both attempts the longer content is kept and the status is
+    # capped at PARTIAL (forced). A prose finding is still a finding.
     stub = _StubWorker(
         _final_state(
             last=AIMessage(content="draft notes"),
             sources=[Source(url=SOURCE_URL, title="Article")],
         )
     )
-    admission = FakeAdmission([AIMessage(content=LONG_TEXT)])
+    shorter_prose = LONG_TEXT[: len(LONG_TEXT) // 2]
+    admission = FakeAdmission([AIMessage(content=shorter_prose), AIMessage(content=LONG_TEXT)])
 
     finding = await run_worker(
         SUBTASK, "s1", worker=stub, admission=admission, deadline=_dl(), correlation_id="c"
     )
 
-    assert finding.content == LONG_TEXT
-    assert finding.status is FindingStatus.OK  # content + a source, no uncovered
-    assert len(admission.calls) == 1  # one finalize call, no repair
+    assert finding.content == LONG_TEXT  # the longer of the two prose attempts
+    assert finding.status is FindingStatus.PARTIAL  # a STUB outcome caps at PARTIAL
+    assert len(admission.calls) == 2  # attempt 1 prose -> STUB -> one salvage retry
 
 
 class _CapturingWorker:
@@ -608,6 +634,78 @@ async def test_sources_preserved_when_loop_and_finalize_fail() -> None:
     assert [str(s.url) for s in finding.sources] == [SOURCE_URL]  # sources survived the raise
 
 
+async def test_finding_invariant_violation_is_contained(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The Finding validator is a bug alarm, not control flow: a derivation that
+    labels contentful output EMPTY is contained as an ERRORED finding that keeps
+    the pages read, logged at ERROR, and the worker returns normally."""
+    import golem.agent.research.worker as worker_module
+
+    monkeypatch.setattr(worker_module, "_derive_status", lambda *_a, **_k: FindingStatus.EMPTY)
+    stub = _StubWorker(
+        _final_state(last=AIMessage(content="draft"), sources=[Source(url=SOURCE_URL)])
+    )
+    admission = FakeAdmission([_ok_finalize()])
+
+    with caplog.at_level(logging.ERROR, logger="golem.agent.research.worker"):
+        finding = await run_worker(
+            SUBTASK, "s1", worker=stub, admission=admission, deadline=_dl(), correlation_id="c"
+        )
+
+    assert finding.status is FindingStatus.ERRORED
+    assert finding.content == ""
+    assert [str(s.url) for s in finding.sources] == [SOURCE_URL]  # sources kept
+    record = next(r for r in caplog.records if r.getMessage() == "finding invariant violated")
+    assert record.levelno == logging.ERROR
+    assert record.__dict__["subtask_id"] == "s1"
+    assert record.__dict__["status"] == "empty"
+    assert record.__dict__["content_chars"] == len(LONG_TEXT)
+    assert record.__dict__["source_count"] == 1
+    assert "must not carry content" in record.__dict__["error"]
+    assert LONG_TEXT not in record.__dict__["error"]  # the content never reaches the log
+
+
+async def test_loop_error_on_first_call_is_errored_without_finalize() -> None:
+    """A worker whose first loop call fails has a seed-only transcript and no
+    sources: it is not sent to finalize. One admission call in total."""
+    admission = _RaisingAdmission([])  # raises on call 1
+    worker = build_research_worker(ToolRegistry(), admission, _research_config())
+
+    finding = await run_worker(
+        SUBTASK, "s1", worker=worker, admission=admission, deadline=_dl(), correlation_id="c"
+    )
+
+    assert admission.calls == ["worker"]  # the failed loop call; no finalize attempts
+    assert finding.status is FindingStatus.ERRORED
+    assert finding.content == ""
+    assert finding.sources == []
+
+
+async def test_failed_searches_then_natural_end_skips_finalize() -> None:
+    """Soft tool failures leave no sources: a draft written after them is not
+    finalized, and the finding is EMPTY (a normal outcome, not an error)."""
+    registry = ToolRegistry()
+    registry.register(_FailingWebSearch())
+    admission = FakeAdmission(
+        [
+            _tool_call_message("web_search"),  # loop: a search that soft-fails
+            AIMessage(content="draft from memory"),  # loop: natural end, no sources
+            _ok_finalize(),  # must stay unconsumed
+        ]
+    )
+    worker = build_research_worker(registry, admission, _research_config())
+
+    finding = await run_worker(
+        SUBTASK, "s1", worker=worker, admission=admission, deadline=_dl(), correlation_id="c"
+    )
+
+    assert [role for role, _ in admission.calls] == ["worker", "worker"]
+    assert finding.status is FindingStatus.EMPTY
+    assert finding.content == ""
+    assert finding.sources == []
+
+
 async def test_tool_budget_routes_to_finalize() -> None:
     """Red-first: today the tool-call budget does not stop the worker (it loops to
     a recursion error); the router terminates at the tool budget and finalizes."""
@@ -724,14 +822,17 @@ async def test_finalize_emits_writing_up_findings_under_worker_label() -> None:
 async def test_worker_loop_turn_carries_configured_max_tokens() -> None:
     """Red-first: the worker loop call sends no max_tokens today. It must carry the
     configured worker_turn_max_tokens, while the finalize call keeps its own cap."""
+    registry = ToolRegistry()
+    registry.register(_FakeFetch())  # a read page, so the worker reaches finalize
     admission = FakeAdmission(
         [
+            _tool_call_message(),  # loop call: fetch (records the source)
             AIMessage(content='{"content": "done", "uncovered": []}'),  # loop call (natural end)
             _ok_finalize(),  # finalize call
         ]
     )
     worker = build_research_worker(
-        ToolRegistry(), admission, _research_config(worker_turn_max_tokens=1234)
+        registry, admission, _research_config(worker_turn_max_tokens=1234)
     )
 
     await run_worker(
@@ -786,7 +887,13 @@ async def test_finalize_transcript_excludes_nudge_messages() -> None:
     ]
     admission = FakeAdmission([AIMessage(content='{"content": "c", "uncovered": []}')])
 
-    await _finalize(transcript, admission=admission, deadline=_dl(), settings=FinalizeSettings())  # type: ignore[arg-type]
+    await _finalize(
+        transcript,
+        admission=admission,  # type: ignore[arg-type]
+        deadline=_dl(),
+        settings=FinalizeSettings(),
+        draft_state=DraftState.COMPLETE,
+    )
 
     sent = admission.calls[0][1]
     assert not any(str(m.content).startswith("[budget reminder] ") for m in sent)
@@ -804,12 +911,20 @@ async def test_finalize_drops_worker_system_message_leaving_only_finalize_prompt
     ]
     admission = FakeAdmission([AIMessage(content='{"content": "c", "uncovered": []}')])
 
-    await _finalize(transcript, admission=admission, deadline=_dl(), settings=FinalizeSettings())  # type: ignore[arg-type]
+    await _finalize(
+        transcript,
+        admission=admission,  # type: ignore[arg-type]
+        deadline=_dl(),
+        settings=FinalizeSettings(),
+        draft_state=DraftState.COMPLETE,
+    )
 
     sent = admission.calls[0][1]
     system_positions = [i for i, m in enumerate(sent) if isinstance(m, SystemMessage)]
     assert system_positions == [0]  # exactly one, at the head
-    assert str(sent[0].content) == _finalize_system_prompt(WorkerResult.model_json_schema())
+    assert str(sent[0].content) == _finalize_system_prompt(
+        WorkerResult.model_json_schema(), DraftState.COMPLETE
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -836,6 +951,44 @@ async def test_worker_stop_event_carries_reason_and_usage(
     stop = next(r for r in caplog.records if r.getMessage() == "worker stopping")
     assert stop.__dict__["stop_reason"] == "tool_calls"
     assert stop.__dict__["budget_usage"]["tool_calls"] >= 1
+
+
+@pytest.mark.parametrize(
+    ("loop_turn", "expected_reason"),
+    [
+        (
+            AIMessage(
+                content='{"content": "done", "uncovered": []}',
+                response_metadata={"finish_reason": "stop"},
+            ),
+            "natural end",
+        ),
+        (
+            AIMessage(
+                content="a draft cut off mid", response_metadata={"finish_reason": "length"}
+            ),
+            "turn truncated",
+        ),
+        (AIMessage(content="", response_metadata={"finish_reason": "stop"}), "empty turn"),
+    ],
+)
+async def test_agent_stop_reason_labels_terminal_turns(
+    loop_turn: AIMessage, expected_reason: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A terminal turn without tool calls ends the loop under a label that says
+    what it left behind: a complete draft, a truncated one, or nothing. Routing is
+    the same in all three cases; only the logged reason differs."""
+    admission = FakeAdmission([loop_turn])
+    worker = build_research_worker(ToolRegistry(), admission, _research_config())
+
+    with caplog.at_level(logging.INFO, logger="golem.agent.research.worker"):
+        finding = await run_worker(
+            SUBTASK, "s1", worker=worker, admission=admission, deadline=_dl(), correlation_id="c"
+        )
+
+    stop = next(r for r in caplog.records if r.getMessage() == "worker stopping")
+    assert stop.__dict__["stop_reason"] == expected_reason
+    assert finding.status is FindingStatus.EMPTY  # no page read: finalize skipped
 
 
 async def test_worker_stop_event_reports_natural_end(

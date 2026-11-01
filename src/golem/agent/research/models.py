@@ -7,9 +7,17 @@ graph-assigned (UUID7) at dispatch time and are never produced by these models.
 """
 
 from enum import StrEnum
-from typing import Annotated, Literal
+from typing import Annotated, Final, Literal, Self
 
-from pydantic import BaseModel, ConfigDict, Field, HttpUrl, TypeAdapter, field_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    HttpUrl,
+    TypeAdapter,
+    field_validator,
+    model_validator,
+)
 
 from golem.tools.provenance import SourceOrigin
 
@@ -58,14 +66,36 @@ class Source(BaseModel):
         return str(_HTTP_URL_ADAPTER.validate_python(value))
 
 
+class DraftState(StrEnum):
+    """What the worker loop left as its draft, derived from the transcript.
+
+    Selects the finalize prompt's draft guidance (see
+    :data:`golem.agent.prompts.FINALIZE_DRAFT_GUIDANCE`) and decides whether a
+    loop end counts as natural. Defined here rather than in the worker module
+    because the prompt module must import it without a cycle.
+
+    Attributes:
+        COMPLETE: The last assistant turn has text, no tool calls, and did not
+            stop on ``length``: a draft to restructure.
+        TRUNCATED: The last assistant turn has text and no tool calls but
+            stopped on ``length``: a draft cut by the per-turn token cap.
+        ABSENT: No assistant turn, or the last one has tool calls or empty text:
+            nothing to treat as a draft.
+    """
+
+    COMPLETE = "complete"
+    TRUNCATED = "truncated"
+    ABSENT = "absent"
+
+
 class FindingStatus(StrEnum):
     """How completely a worker covered its subtask.
 
     Attributes:
         OK: The subtask was answered with sources and no material gaps.
-        PARTIAL: Answered, but the worker flagged uncovered angles.
-        EMPTY: No content or no sources were gathered.
-        ERRORED: The worker raised or exhausted its budget with no content.
+        PARTIAL: Answered with sources, but cut short or with uncovered angles.
+        EMPTY: No usable content was produced; carries no content.
+        ERRORED: The worker failed; carries no content.
     """
 
     OK = "ok"
@@ -74,13 +104,30 @@ class FindingStatus(StrEnum):
     ERRORED = "errored"
 
 
+CONTENTLESS_STATUSES: Final[frozenset[FindingStatus]] = frozenset(
+    {FindingStatus.EMPTY, FindingStatus.ERRORED}
+)
+"""The statuses whose findings carry no content.
+
+A finding in one of these statuses answers nothing: it is a gap for the
+supervisor to retry or accept, never material for the report. The
+:class:`Finding` validator enforces it, and the synthesize prompt lists such
+findings only under its gaps section.
+"""
+
+
 class Finding(BaseModel):
     """One worker's result for one subtask, accumulated across rounds.
+
+    Invariant: a finding whose status is in :data:`CONTENTLESS_STATUSES` (EMPTY
+    or ERRORED) carries no content beyond whitespace. The validator rejects a
+    violation at construction so unsourced text can never ride a gap label into
+    the supervisor's prompts. ``uncovered`` is not constrained.
 
     Args:
         subtask_id: Graph-assigned UUID7 tying this finding back to its subtask.
         subtask: The objective the worker was given.
-        content: The worker's summarized answer.
+        content: The worker's summarized answer; empty for EMPTY and ERRORED.
         sources: The pages the worker fetched and may be cited from.
         status: How completely the subtask was covered.
         uncovered: Angles the worker could not close, fuel for a next round.
@@ -94,6 +141,28 @@ class Finding(BaseModel):
     sources: list[Source] = Field(default_factory=list)
     status: FindingStatus = FindingStatus.OK
     uncovered: list[str] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def _contentless_statuses_carry_no_content(self) -> Self:
+        """Reject EMPTY or ERRORED findings that carry non-whitespace content.
+
+        The message names the status and the content length only; the content
+        itself is unsourced by definition and may be large, so it is never
+        echoed into the error (or the log that records it).
+
+        Returns:
+            The validated finding, unchanged.
+
+        Raises:
+            ValueError: If the status is contentless and ``content`` holds
+                anything but whitespace. Pydantic surfaces it as a
+                ``ValidationError``.
+        """
+        if self.status in CONTENTLESS_STATUSES and self.content.strip():
+            raise ValueError(
+                f"{self.status.value} finding must not carry content ({len(self.content)} chars)"
+            )
+        return self
 
 
 class WorkerResult(BaseModel):

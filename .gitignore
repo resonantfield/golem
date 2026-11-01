@@ -1,3 +1,6 @@
+docs/
+recon/
+
 # Byte-compiled / optimized
 __pycache__/
 *.py[codz]
@@ -12,6 +15,7 @@ dist/
 # Container image exports (make save)
 *.tar
 golem-*.tar
+golem-*.zst
 
 # Unit test / coverage
 htmlcov/

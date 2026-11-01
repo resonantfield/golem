@@ -61,8 +61,9 @@ def build_numbered_sources(findings: list[Finding]) -> list[NumberedSource]:
 
     Findings with no content are skipped: a finding that backs no claim cites
     nothing, so the pages it happened to read are residue rather than references.
-    The test is on ``content``, not on ``status``, because a finding can be
-    ``EMPTY`` for having content but no sources, and those sources are legitimate.
+    The test is on ``content``, not on ``status``: EMPTY and ERRORED findings
+    carry no content by invariant, so they are excluded by the same test, and a
+    contentful finding keeps its sources whatever its label.
 
     Args:
         findings: The findings accumulated across all research rounds.

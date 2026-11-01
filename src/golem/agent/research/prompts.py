@@ -18,7 +18,7 @@ from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, System
 
 from golem.agent.prompts import assemble_system_prompt
 from golem.agent.research.citations import NumberedSource
-from golem.agent.research.models import Finding, FindingStatus
+from golem.agent.research.models import CONTENTLESS_STATUSES, Finding, FindingStatus
 
 _DECOMPOSE_PROMPT = (
     "You are the supervisor of a research team. Decide whether the user's query "
@@ -105,6 +105,11 @@ _SYNTHESIZE_PROMPT = (
     "State in the report what could not be determined and why, rather than "
     "papering over it. If no sources were gathered, say so and write the best "
     "report you can from the findings without inline citations.\n\n"
+    "How to read the findings: every finding listed under Findings is usable. "
+    "A finding marked ok is complete. A finding marked partial is usable but "
+    "incomplete, and its Uncovered line names what is missing. The subtasks "
+    "listed under Gaps to surface returned nothing usable; state those gaps "
+    "plainly and do not fill them from your own knowledge.\n\n"
     "Write the report now."
 )
 
@@ -127,7 +132,9 @@ def _format_findings(findings: list[Finding]) -> str:
 
     Returns:
         A plain-text block, one entry per finding, carrying its status, the
-        subtask objective, the content, and any uncovered gaps.
+        subtask objective, the content (``(no content)`` for a contentless
+        finding, which the :class:`Finding` invariant guarantees for EMPTY and
+        ERRORED), and any uncovered gaps.
     """
     if not findings:
         return "(no findings gathered yet)"
@@ -259,6 +266,11 @@ def synthesize_messages(
 ) -> list[BaseMessage]:
     """Build the synthesize call's messages with the numbered citable set.
 
+    The ``Findings:`` block lists only the usable findings (status not in
+    :data:`CONTENTLESS_STATUSES`); it reads ``(none)`` when every finding is
+    contentless. EMPTY and ERRORED findings appear only under ``Gaps to
+    surface:``, so one subtask is never both material and a gap.
+
     Args:
         query: The user's research query.
         findings: The findings to synthesize the report from.
@@ -267,13 +279,15 @@ def synthesize_messages(
 
     Returns:
         A system message (golem.md plus the synthesize instructions) and a human
-        message carrying the query, the findings digest, the numbered sources,
-        and the gaps to surface.
+        message carrying the query, the usable findings digest, the numbered
+        sources, and the gaps to surface.
     """
     system = assemble_system_prompt(_SYNTHESIZE_PROMPT, golem_md or None)
+    usable = [finding for finding in findings if finding.status not in CONTENTLESS_STATUSES]
+    findings_block = _format_findings(usable) if usable else "(none)"
     human = (
         f"Research query:\n\n{query}\n\n"
-        f"Findings:\n\n{_format_findings(findings)}\n\n"
+        f"Findings:\n\n{findings_block}\n\n"
         f"Numbered sources (cite only these, as [n]):\n\n{_format_numbered_sources(numbered)}\n\n"
         f"Gaps to surface:\n\n{_format_gaps(findings)}"
     )

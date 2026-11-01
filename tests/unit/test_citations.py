@@ -196,13 +196,15 @@ def test_finding_with_no_content_contributes_no_sources() -> None:
     assert [str(ns.source.url) for ns in numbered] == ["https://kept.test/"]
 
 
-def test_empty_status_finding_with_content_keeps_its_sources() -> None:
-    """EMPTY means content-but-no-sources; the filter is on content, not status."""
+def test_contentful_finding_keeps_its_sources_whatever_its_status() -> None:
+    """The filter is on content, not status: a PARTIAL finding with content keeps
+    its sources. (EMPTY and ERRORED findings carry no content by invariant, so
+    they are excluded by the content test, not by their label.)"""
     finding = Finding(
         subtask_id="s",
         subtask="o",
         content="a real answer",
         sources=[Source(url="https://kept.test/")],  # type: ignore[arg-type]
-        status=FindingStatus.EMPTY,
+        status=FindingStatus.PARTIAL,
     )
     assert len(build_numbered_sources([finding])) == 1
