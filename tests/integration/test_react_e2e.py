@@ -28,6 +28,7 @@ def _make_golem_config(topology: TopologyConfig) -> GolemConfig:
         url="http://x/v1",
         model_name="m",
         capabilities=frozenset({"text"}),
+        server_type="llama-server",
     )
     return GolemConfig(
         backends={"mock": backend},
@@ -102,6 +103,36 @@ async def test_graph_tool_call_then_final_response(
     assert "4" in last.content
     assert result["budget_usage"]["llm_calls"] == 2
     assert result["budget_usage"]["tool_calls"] == 1
+
+
+# ---------------------------------------------------------------------------
+# Source capture is inert for golem-quick (its tools read no URLs)
+# ---------------------------------------------------------------------------
+
+
+async def test_graph_tool_call_leaves_sources_empty(test_registry: ToolRegistry) -> None:
+    """A golem-quick tool round accumulates no sources: the calculator reads no
+    URLs, so the new sources channel stays empty."""
+    topology = TopologyConfig(
+        display_name="Test",
+        builder="react",
+        role_backends={"default": "mock"},
+        limits=TopologyLimits(),
+    )
+    tool_call_msg = AIMessage(
+        content="",
+        tool_calls=[{"name": "calculator", "args": {"expression": "2+2"}, "id": "tc-1"}],
+    )
+    final_msg = AIMessage(content="The answer is 4.")
+    router = _make_router([tool_call_msg, final_msg])
+    graph = build_react_graph(test_registry, router, topology, _make_golem_config(topology))
+
+    result = await graph.ainvoke(
+        _initial_state("What is 2+2?"),
+        config={"configurable": {"thread_id": "ts"}},
+    )
+
+    assert result.get("sources", []) == []
 
 
 # ---------------------------------------------------------------------------

@@ -3,7 +3,10 @@
 HTTP responses are mocked with respx so no real server is needed.
 """
 
+import asyncio
 import json
+import logging
+from collections.abc import AsyncIterator
 from typing import Any
 
 import httpx
@@ -12,7 +15,7 @@ import respx
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
 
 from golem.config import BackendConfig
-from golem.exceptions import LLMClientError, LLMTimeoutError
+from golem.exceptions import LLMClientError, LLMStallError, LLMTimeoutError
 from golem.health.models import HealthReason, HealthState
 from golem.llm.client import LLMClient
 from golem.llm.models import ToolSchema
@@ -33,6 +36,7 @@ def config() -> BackendConfig:
         url=BASE_URL,
         model_name="test-model",
         capabilities=frozenset({"text"}),
+        server_type="llama-server",
     )
 
 
@@ -44,7 +48,55 @@ def deepseek_config() -> BackendConfig:
         model_name="test-model",
         capabilities=frozenset({"text", "reasoning"}),
         reasoning_format="deepseek",
+        server_type="llama-server",
     )
+
+
+def test_build_payload_carries_structured_output_when_supported() -> None:
+    """The request carries the schema only when the backend declares support."""
+    schema = {"type": "object", "properties": {"content": {"type": "string"}}}
+    supported = LLMClient(
+        name="tr",
+        config=BackendConfig(
+            url=BASE_URL,
+            model_name="m",
+            capabilities=frozenset({"text"}),
+            server_type="vllm",
+            supports_structured_output=True,
+        ),
+    )
+    payload = supported._build_payload(  # noqa: SLF001 -- assert the wired request body
+        [HumanMessage(content="q")], None, 0.2, 3000, schema
+    )
+    assert payload["structured_outputs"] == {"json": schema}
+
+    unsupported = LLMClient(
+        name="spark",
+        config=BackendConfig(
+            url=BASE_URL,
+            model_name="m",
+            capabilities=frozenset({"text"}),
+            server_type="llama-server",
+            supports_structured_output=False,
+        ),
+    )
+    payload_omitted = unsupported._build_payload(  # noqa: SLF001
+        [HumanMessage(content="q")], None, 0.2, 3000, schema
+    )
+    assert "structured_outputs" not in payload_omitted
+
+
+def test_client_timeout_reflects_config_value() -> None:
+    """The client's httpx timeout comes from the backend config, not a constant."""
+    config = BackendConfig(
+        url=BASE_URL,
+        model_name="test-model",
+        capabilities=frozenset({"text"}),
+        server_type="llama-server",
+        llm_request_timeout_seconds=123.0,
+    )
+    client = LLMClient(name="test-backend", config=config)
+    assert client._http.timeout.read == 123.0  # noqa: SLF001 -- assert the wired timeout
 
 
 @pytest.fixture
@@ -301,6 +353,29 @@ async def test_chat_raises_llm_client_error_on_http_404(client: LLMClient) -> No
 
 
 @respx.mock
+async def test_chat_http_error_surfaces_response_body(
+    client: LLMClient, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Red-first: LLMClientError discards the HTTP response body today, which has
+    obscured production incidents. A 400 with a JSON error body must surface that
+    body in the raised error message and in an error log event."""
+    body = {"error": {"message": "System message must be at the beginning", "code": 400}}
+    respx.post(COMPLETIONS_URL).mock(return_value=httpx.Response(400, json=body))
+
+    with (
+        caplog.at_level(logging.ERROR, logger="golem.llm.client"),
+        pytest.raises(LLMClientError) as exc_info,
+    ):
+        await client.chat([HumanMessage(content="hello")])
+
+    assert exc_info.value.status_code == 400
+    assert "System message must be at the beginning" in str(exc_info.value)
+    record = next(r for r in caplog.records if r.getMessage() == "chat request failed")
+    assert "System message must be at the beginning" in record.__dict__["response_body"]
+    assert record.__dict__["status_code"] == 400
+
+
+@respx.mock
 async def test_chat_raises_llm_timeout_error(client: LLMClient) -> None:
     respx.post(COMPLETIONS_URL).mock(side_effect=httpx.TimeoutException("timed out"))
     with pytest.raises(LLMTimeoutError) as exc_info:
@@ -390,3 +465,639 @@ async def test_health_check_strips_v1_suffix(client: LLMClient) -> None:
     await client.health_check()
     assert route.called
     assert str(route.calls[0].request.url) == HEALTH_URL
+
+
+# ---------------------------------------------------------------------------
+# mark_unavailable()
+# ---------------------------------------------------------------------------
+
+
+def test_mark_unavailable_sets_health_without_network(client: LLMClient) -> None:
+    client.mark_unavailable(HealthReason.UNREACHABLE)
+    assert client.health.status is HealthState.UNAVAILABLE
+    assert client.health.reason is HealthReason.UNREACHABLE
+    assert client.health.checked_at is not None
+
+
+def test_mark_unavailable_defaults_to_unreachable(client: LLMClient) -> None:
+    client.mark_unavailable()
+    assert client.health.reason is HealthReason.UNREACHABLE
+
+
+# ---------------------------------------------------------------------------
+# Streaming supervisor path (stall-bounded aggregation) -- section 1
+# ---------------------------------------------------------------------------
+
+
+def _sse(obj: dict[str, Any]) -> bytes:
+    """Encode one OpenAI-style streaming chunk as an SSE ``data:`` frame."""
+    return f"data: {json.dumps(obj)}\n\n".encode()
+
+
+_SSE_DONE = b"data: [DONE]\n\n"
+
+
+class _DelayedSSEStream(httpx.AsyncByteStream):
+    """An async byte stream that yields SSE frames with per-frame delays.
+
+    The delay before a frame lets a test open a silence gap the client's stall
+    clock must catch; ``asyncio.sleep`` is cancelled cleanly when the client
+    aborts the stall.
+    """
+
+    def __init__(self, frames: list[bytes], gaps: list[float]) -> None:
+        self._frames = frames
+        self._gaps = gaps
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        for gap, frame in zip(self._gaps, self._frames, strict=True):
+            if gap:
+                await asyncio.sleep(gap)
+            yield frame
+
+    async def aclose(self) -> None:
+        return None
+
+
+def _stream_response(frames: list[bytes], gaps: list[float] | None = None) -> httpx.Response:
+    """Build a streaming SSE response, optionally pacing frames with gaps."""
+    gaps = gaps if gaps is not None else [0.0] * len(frames)
+    return httpx.Response(
+        200,
+        headers={"content-type": "text/event-stream"},
+        stream=_DelayedSSEStream(frames, gaps),
+    )
+
+
+@respx.mock
+async def test_streaming_aggregates_content_only(deepseek_client: LLMClient) -> None:
+    frames = [
+        _sse({"choices": [{"delta": {"content": "Hel"}, "finish_reason": None}]}),
+        _sse({"choices": [{"delta": {"content": "lo"}, "finish_reason": "stop"}]}),
+        _sse(
+            {
+                "choices": [],
+                "usage": {"prompt_tokens": 3, "completion_tokens": 2, "total_tokens": 5},
+            }
+        ),
+        _SSE_DONE,
+    ]
+    respx.post(COMPLETIONS_URL).mock(return_value=_stream_response(frames))
+
+    msg, usage = await deepseek_client.chat(
+        [HumanMessage(content="hi")], stall_timeout_seconds=5.0
+    )
+
+    assert msg.content == "Hello"
+    assert "reasoning_content" not in msg.additional_kwargs
+    assert msg.tool_calls == []
+    assert (usage.prompt_tokens, usage.completion_tokens, usage.total_tokens) == (3, 2, 5)
+
+
+@respx.mock
+async def test_streaming_aggregates_reasoning_and_content(deepseek_client: LLMClient) -> None:
+    frames = [
+        _sse({"choices": [{"delta": {"reasoning_content": "let me "}}]}),
+        _sse({"choices": [{"delta": {"reasoning_content": "think"}}]}),
+        _sse({"choices": [{"delta": {"content": "The answer."}, "finish_reason": "stop"}]}),
+        _sse({"choices": [], "usage": {"total_tokens": 9}}),
+        _SSE_DONE,
+    ]
+    respx.post(COMPLETIONS_URL).mock(return_value=_stream_response(frames))
+
+    msg, usage = await deepseek_client.chat([HumanMessage(content="q")], stall_timeout_seconds=5.0)
+
+    assert msg.content == "The answer."
+    assert msg.additional_kwargs["reasoning_content"] == "let me think"
+    assert usage.total_tokens == 9
+
+
+@respx.mock
+async def test_streaming_aggregates_multichunk_tool_calls(deepseek_client: LLMClient) -> None:
+    frames = [
+        _sse(
+            {
+                "choices": [
+                    {
+                        "delta": {
+                            "tool_calls": [
+                                {
+                                    "index": 0,
+                                    "id": "call_1",
+                                    "function": {"name": "web_search", "arguments": '{"q": '},
+                                }
+                            ]
+                        }
+                    }
+                ]
+            }
+        ),
+        _sse(
+            {
+                "choices": [
+                    {
+                        "delta": {"tool_calls": [{"index": 0, "function": {"arguments": '"x"}'}}]},
+                        "finish_reason": "tool_calls",
+                    }
+                ]
+            }
+        ),
+        _sse({"choices": [], "usage": {"total_tokens": 4}}),
+        _SSE_DONE,
+    ]
+    respx.post(COMPLETIONS_URL).mock(return_value=_stream_response(frames))
+
+    msg, _ = await deepseek_client.chat([HumanMessage(content="q")], stall_timeout_seconds=5.0)
+
+    assert len(msg.tool_calls) == 1
+    assert msg.tool_calls[0]["id"] == "call_1"
+    assert msg.tool_calls[0]["name"] == "web_search"
+    assert msg.tool_calls[0]["args"] == {"q": "x"}
+
+
+@respx.mock
+async def test_streaming_shape_equals_non_streaming_field_for_field(
+    deepseek_client: LLMClient,
+) -> None:
+    """The streamed result matches the non-streaming parse of the same logical
+    response field for field: text, reasoning, tool_calls, and usage."""
+    tool_call = {
+        "id": "call_1",
+        "type": "function",
+        "function": {"name": "web_search", "arguments": '{"q": "x"}'},
+    }
+    # Non-streaming: one response with inline reasoning and a tool call.
+    respx.post(COMPLETIONS_URL).mock(
+        return_value=httpx.Response(
+            200,
+            json=make_completion_response(
+                "<think>reason</think>Final",
+                tool_calls=[tool_call],
+                prompt_tokens=10,
+                completion_tokens=20,
+            ),
+        )
+    )
+    ns_msg, ns_usage = await deepseek_client.chat([HumanMessage(content="q")])
+
+    # Streaming: the same content split into deltas, reasoning on its own channel.
+    frames = [
+        _sse({"choices": [{"delta": {"reasoning_content": "reason"}}]}),
+        _sse({"choices": [{"delta": {"content": "Final"}}]}),
+        _sse(
+            {
+                "choices": [
+                    {
+                        "delta": {
+                            "tool_calls": [
+                                {
+                                    "index": 0,
+                                    "id": "call_1",
+                                    "function": {"name": "web_search", "arguments": '{"q": "x"}'},
+                                }
+                            ]
+                        },
+                        "finish_reason": "tool_calls",
+                    }
+                ]
+            }
+        ),
+        _sse(
+            {
+                "choices": [],
+                "usage": {"prompt_tokens": 10, "completion_tokens": 20, "total_tokens": 30},
+            }
+        ),
+        _SSE_DONE,
+    ]
+    respx.post(COMPLETIONS_URL).mock(return_value=_stream_response(frames))
+    s_msg, s_usage = await deepseek_client.chat(
+        [HumanMessage(content="q")], stall_timeout_seconds=5.0
+    )
+
+    assert s_msg.content == ns_msg.content
+    assert s_msg.additional_kwargs.get("reasoning_content") == ns_msg.additional_kwargs.get(
+        "reasoning_content"
+    )
+    assert s_msg.tool_calls == ns_msg.tool_calls
+    assert s_usage == ns_usage
+
+
+@respx.mock
+async def test_streaming_stall_raises_with_progress_payload(deepseek_client: LLMClient) -> None:
+    """A stream silent past the threshold raises LLMStallError carrying the gap
+    and the progress aggregated before the silence."""
+    frames = [
+        _sse({"choices": [{"delta": {"content": "partial"}}]}),
+        _sse({"choices": [{"delta": {"content": "never arrives"}}]}),
+    ]
+    # The second frame is delayed far past the stall threshold.
+    respx.post(COMPLETIONS_URL).mock(return_value=_stream_response(frames, gaps=[0.0, 5.0]))
+
+    with pytest.raises(LLMStallError) as exc_info:
+        await deepseek_client.chat([HumanMessage(content="q")], stall_timeout_seconds=0.2)
+
+    err = exc_info.value
+    assert err.backend_name == "test-backend"
+    assert err.events_received == 1
+    assert err.chars_aggregated == len("partial")
+    assert err.seconds_since_last_event >= 0.2
+
+
+@respx.mock
+async def test_streaming_slow_but_ticking_completes(deepseek_client: LLMClient) -> None:
+    """A stream whose events keep ticking under the threshold completes, even
+    though its total duration exceeds the per-event threshold: the bound is
+    liveness, not duration."""
+    frames = [_sse({"choices": [{"delta": {"content": str(i)}}]}) for i in range(6)]
+    frames.append(_sse({"choices": [], "usage": {"total_tokens": 6}}))
+    frames.append(_SSE_DONE)
+    # Six 0.03s gaps sum to ~0.18s, well over the 0.1s per-event threshold, yet
+    # no single gap trips it.
+    gaps = [0.03] * len(frames)
+    respx.post(COMPLETIONS_URL).mock(return_value=_stream_response(frames, gaps=gaps))
+
+    msg, usage = await deepseek_client.chat([HumanMessage(content="q")], stall_timeout_seconds=0.1)
+
+    assert msg.content == "012345"
+    assert usage.total_tokens == 6
+
+
+# ---------------------------------------------------------------------------
+# Reasoning-strip hardening at the client seam -- section 4
+# ---------------------------------------------------------------------------
+
+
+def test_extract_reasoning_strips_stray_leading_close_tag(deepseek_client: LLMClient) -> None:
+    """Red-first: a template-pre-opened reasoning block leaves a stray leading
+    </think> with no opening <think>. Today the closed-pair regex misses it and
+    the contamination (with a JSON decoy inside) flows into brace extraction; the
+    real object after </think> must survive as clean content."""
+    text = (
+        'weigh {"kind": "answer"} versus a plan, decide to plan.'
+        '</think>{"kind": "plan", "plan": "p", "subtasks": []}'
+    )
+    cleaned, reasoning = deepseek_client._extract_reasoning(text)  # noqa: SLF001
+
+    assert cleaned == '{"kind": "plan", "plan": "p", "subtasks": []}'
+    assert reasoning is not None
+    assert "decide to plan" in reasoning
+
+
+def test_extract_reasoning_strips_unterminated_open_tag(deepseek_client: LLMClient) -> None:
+    """An unterminated <think> (opened, never closed) strips from the tag to the
+    end of text into reasoning."""
+    text = "prefix<think>reasoning that runs to the very end with no close"
+    cleaned, reasoning = deepseek_client._extract_reasoning(text)  # noqa: SLF001
+
+    assert cleaned == "prefix"
+    assert reasoning == "reasoning that runs to the very end with no close"
+
+
+def test_extract_reasoning_wellformed_pair_unchanged(deepseek_client: LLMClient) -> None:
+    """A well-formed pair strips exactly as before."""
+    cleaned, reasoning = deepseek_client._extract_reasoning(  # noqa: SLF001
+        "<think>the reasoning</think>the answer"
+    )
+    assert cleaned == "the answer"
+    assert reasoning == "the reasoning"
+
+
+def test_extract_reasoning_idempotent_on_clean_text(deepseek_client: LLMClient) -> None:
+    """Stripping already-clean text is a no-op, and stays a no-op when repeated."""
+    clean = "a normal answer with no tags at all"
+    once = deepseek_client._extract_reasoning(clean)  # noqa: SLF001
+    assert once == (clean, None)
+    twice = deepseek_client._extract_reasoning(once[0])  # noqa: SLF001
+    assert twice == (clean, None)
+
+
+@respx.mock
+async def test_streaming_strips_contaminated_reasoning_at_the_seam(
+    deepseek_client: LLMClient,
+) -> None:
+    """The streaming aggregator normalizes the assembled text after completion, so
+    contaminated model output (a stray leading close-tag with a JSON decoy) is
+    stripped at the seam. Whatever the graph resends downstream (the repair turn)
+    is therefore already clean."""
+    frames = [
+        _sse({"choices": [{"delta": {"content": 'musing {"decoy": 1} then decide.</think>'}}]}),
+        _sse({"choices": [{"delta": {"content": '{"kind": "plan"}'}}]}),
+        _sse({"choices": [], "usage": {"total_tokens": 3}}),
+        _SSE_DONE,
+    ]
+    respx.post(COMPLETIONS_URL).mock(return_value=_stream_response(frames))
+
+    msg, _ = await deepseek_client.chat([HumanMessage(content="q")], stall_timeout_seconds=5.0)
+
+    assert msg.content == '{"kind": "plan"}'  # clean, ready for brace extraction
+    assert "decoy" in msg.additional_kwargs["reasoning_content"]  # decoy quarantined in reasoning
+
+
+# ---------------------------------------------------------------------------
+# Dual-key reasoning capture
+#
+# llama.cpp emits `reasoning_content`; vLLM 0.22.1 renamed it to `reasoning` to
+# follow OpenAI's chain-of-thought guidance. Both serve the worker pool, so both
+# keys are read, `reasoning` first. The internal key on additional_kwargs stays
+# `reasoning_content` so no caller changes.
+# ---------------------------------------------------------------------------
+
+
+def _with_reasoning(
+    content: str,
+    tool_calls: list[dict[str, Any]] | None = None,
+    **reasoning_fields: str,
+) -> dict[str, Any]:
+    """Build a completion response carrying reasoning under the given wire key(s)."""
+    payload = make_completion_response(content, tool_calls=tool_calls)
+    payload["choices"][0]["message"].update(reasoning_fields)
+    return payload
+
+
+_TOOL_CALL = [
+    {
+        "id": "call_1",
+        "type": "function",
+        "function": {"name": "web_search", "arguments": '{"query": "baltic dry index"}'},
+    }
+]
+
+
+def _reasoning_records(caplog: pytest.LogCaptureFixture) -> list[logging.LogRecord]:
+    """Return the reasoning log records, selected by field rather than message text."""
+    return [r for r in caplog.records if hasattr(r, "wire_reasoning_key")]
+
+
+@respx.mock
+async def test_non_streaming_reads_the_vllm_reasoning_key(deepseek_client: LLMClient) -> None:
+    respx.post(COMPLETIONS_URL).mock(
+        return_value=httpx.Response(
+            200, json=_with_reasoning("Answer.", reasoning="vLLM thought.")
+        )
+    )
+    msg, _ = await deepseek_client.chat([HumanMessage(content="q")])
+
+    assert msg.additional_kwargs["reasoning_content"] == "vLLM thought."
+    assert msg.content == "Answer."
+
+
+@respx.mock
+async def test_non_streaming_reads_the_llamacpp_reasoning_key(
+    deepseek_client: LLMClient,
+) -> None:
+    respx.post(COMPLETIONS_URL).mock(
+        return_value=httpx.Response(
+            200, json=_with_reasoning("Answer.", reasoning_content="llama.cpp thought.")
+        )
+    )
+    msg, _ = await deepseek_client.chat([HumanMessage(content="q")])
+
+    assert msg.additional_kwargs["reasoning_content"] == "llama.cpp thought."
+
+
+@respx.mock
+async def test_reasoning_key_wins_when_both_are_present(deepseek_client: LLMClient) -> None:
+    """A server emitting both is emitting the new name authoritatively."""
+    respx.post(COMPLETIONS_URL).mock(
+        return_value=httpx.Response(
+            200,
+            json=_with_reasoning("Answer.", reasoning="new key", reasoning_content="old key"),
+        )
+    )
+    msg, _ = await deepseek_client.chat([HumanMessage(content="q")])
+
+    assert msg.additional_kwargs["reasoning_content"] == "new key"
+
+
+@respx.mock
+async def test_streaming_accumulates_the_vllm_reasoning_key(deepseek_client: LLMClient) -> None:
+    frames = [
+        _sse({"choices": [{"delta": {"reasoning": "let me "}}]}),
+        _sse({"choices": [{"delta": {"reasoning": "think"}}]}),
+        _sse({"choices": [{"delta": {"content": "Answer."}, "finish_reason": "stop"}]}),
+        _SSE_DONE,
+    ]
+    respx.post(COMPLETIONS_URL).mock(return_value=_stream_response(frames))
+
+    msg, _ = await deepseek_client.chat([HumanMessage(content="q")], stall_timeout_seconds=5.0)
+
+    assert msg.additional_kwargs["reasoning_content"] == "let me think"
+    assert msg.content == "Answer."
+
+
+@respx.mock
+async def test_streaming_accumulates_the_llamacpp_reasoning_key(
+    deepseek_client: LLMClient,
+) -> None:
+    frames = [
+        _sse({"choices": [{"delta": {"reasoning_content": "let me "}}]}),
+        _sse({"choices": [{"delta": {"reasoning_content": "think"}}]}),
+        _sse({"choices": [{"delta": {"content": "Answer."}, "finish_reason": "stop"}]}),
+        _SSE_DONE,
+    ]
+    respx.post(COMPLETIONS_URL).mock(return_value=_stream_response(frames))
+
+    msg, _ = await deepseek_client.chat([HumanMessage(content="q")], stall_timeout_seconds=5.0)
+
+    assert msg.additional_kwargs["reasoning_content"] == "let me think"
+
+
+@respx.mock
+async def test_server_reasoning_survives_without_deepseek_format(client: LLMClient) -> None:
+    """The gate defect: reasoning_format governs the inline strip, not a server field.
+
+    Inert today because every research backend sets deepseek, but it would
+    silently drop reasoning on any backend added without it.
+    """
+    respx.post(COMPLETIONS_URL).mock(
+        return_value=httpx.Response(200, json=_with_reasoning("Answer.", reasoning="server side"))
+    )
+    msg, _ = await client.chat([HumanMessage(content="q")])
+
+    assert msg.additional_kwargs["reasoning_content"] == "server side"
+
+
+@respx.mock
+async def test_inline_strip_stays_gated_while_the_server_field_is_not(
+    client: LLMClient,
+) -> None:
+    """The restructure must ungate only the server field.
+
+    With a non-deepseek format the <think> tags stay in content, and only the
+    server-supplied reasoning is captured.
+    """
+    respx.post(COMPLETIONS_URL).mock(
+        return_value=httpx.Response(
+            200,
+            json=_with_reasoning("<think>inline</think>Answer.", reasoning="server side"),
+        )
+    )
+    msg, _ = await client.chat([HumanMessage(content="q")])
+
+    assert "<think>inline</think>" in str(msg.content)  # not stripped
+    assert msg.additional_kwargs["reasoning_content"] == "server side"  # inline not merged in
+
+
+@respx.mock
+async def test_reasoning_log_names_the_vllm_wire_key(
+    deepseek_client: LLMClient, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The logged key is what makes a future rename visible as a change."""
+    respx.post(COMPLETIONS_URL).mock(
+        return_value=httpx.Response(
+            200, json=_with_reasoning("Answer.", tool_calls=_TOOL_CALL, reasoning="why I searched")
+        )
+    )
+    with caplog.at_level(logging.DEBUG, logger="golem.llm.client"):
+        await deepseek_client.chat([HumanMessage(content="q")])
+
+    records = _reasoning_records(caplog)
+    assert len(records) == 1
+    assert records[0].wire_reasoning_key == "reasoning"
+    assert records[0].reasoning == "why I searched"
+    assert records[0].levelno == logging.DEBUG
+    # The decision the reasoning produced rides the same record.
+    assert "web_search" in str(records[0].tool_calls)
+    assert "baltic dry index" in str(records[0].tool_calls)
+
+
+@respx.mock
+async def test_reasoning_log_names_the_llamacpp_wire_key(
+    deepseek_client: LLMClient, caplog: pytest.LogCaptureFixture
+) -> None:
+    respx.post(COMPLETIONS_URL).mock(
+        return_value=httpx.Response(
+            200, json=_with_reasoning("Answer.", reasoning_content="spark thought")
+        )
+    )
+    with caplog.at_level(logging.DEBUG, logger="golem.llm.client"):
+        await deepseek_client.chat([HumanMessage(content="q")])
+
+    records = _reasoning_records(caplog)
+    assert len(records) == 1
+    assert records[0].wire_reasoning_key == "reasoning_content"
+
+
+@respx.mock
+async def test_streaming_log_names_the_observed_wire_key_not_the_synthetic_one(
+    deepseek_client: LLMClient, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The streaming path rebuilds a synthetic message keyed reasoning_content.
+
+    Without the observed key threaded through, a vLLM stream would be logged as
+    llama.cpp-shaped and the rename would stay invisible.
+    """
+    frames = [
+        _sse({"choices": [{"delta": {"reasoning": "streamed thought"}}]}),
+        _sse({"choices": [{"delta": {"content": "Answer."}, "finish_reason": "stop"}]}),
+        _SSE_DONE,
+    ]
+    respx.post(COMPLETIONS_URL).mock(return_value=_stream_response(frames))
+
+    with caplog.at_level(logging.DEBUG, logger="golem.llm.client"):
+        await deepseek_client.chat([HumanMessage(content="q")], stall_timeout_seconds=5.0)
+
+    records = _reasoning_records(caplog)
+    assert len(records) == 1
+    assert records[0].wire_reasoning_key == "reasoning"
+
+
+@respx.mock
+async def test_response_without_reasoning_logs_nothing(
+    deepseek_client: LLMClient, caplog: pytest.LogCaptureFixture
+) -> None:
+    respx.post(COMPLETIONS_URL).mock(
+        return_value=httpx.Response(200, json=make_completion_response("Plain answer."))
+    )
+    with caplog.at_level(logging.DEBUG, logger="golem.llm.client"):
+        msg, _ = await deepseek_client.chat([HumanMessage(content="q")])
+
+    assert _reasoning_records(caplog) == []
+    assert "reasoning_content" not in msg.additional_kwargs
+
+
+# ---------------------------------------------------------------------------
+# Finalize-salvage request fields and finish_reason surfacing
+# ---------------------------------------------------------------------------
+
+
+def test_build_payload_carries_sampling_and_template_kwargs_only_when_set(
+    client: LLMClient,
+) -> None:
+    """top_p/top_k/presence_penalty/chat_template_kwargs serialize only when not None."""
+    with_fields = client._build_payload(  # noqa: SLF001 -- assert the wired request body
+        [HumanMessage(content="q")],
+        None,
+        0.7,
+        8192,
+        top_p=0.95,
+        top_k=20,
+        presence_penalty=1.0,
+        chat_template_kwargs={"enable_thinking": False},
+    )
+    assert with_fields["top_p"] == 0.95
+    assert with_fields["top_k"] == 20
+    assert with_fields["presence_penalty"] == 1.0
+    assert with_fields["chat_template_kwargs"] == {"enable_thinking": False}
+
+    without = client._build_payload([HumanMessage(content="q")], None, 0.7, None)  # noqa: SLF001
+    for field in ("top_p", "top_k", "presence_penalty", "chat_template_kwargs"):
+        assert field not in without
+
+
+@respx.mock
+async def test_chat_sends_new_fields_on_the_wire_only_when_set(client: LLMClient) -> None:
+    route = respx.post(COMPLETIONS_URL).mock(
+        return_value=httpx.Response(200, json=make_completion_response("ok"))
+    )
+    await client.chat(
+        [HumanMessage(content="q")],
+        presence_penalty=1.0,
+        chat_template_kwargs={"enable_thinking": False},
+    )
+    body = json.loads(route.calls[0].request.content)
+    assert body["presence_penalty"] == 1.0
+    assert body["chat_template_kwargs"] == {"enable_thinking": False}
+    assert "top_p" not in body and "top_k" not in body
+
+    await client.chat([HumanMessage(content="q")])
+    body_default = json.loads(route.calls[1].request.content)
+    for field in ("top_p", "top_k", "presence_penalty", "chat_template_kwargs"):
+        assert field not in body_default
+
+
+@respx.mock
+async def test_chat_surfaces_finish_reason_on_response_metadata(client: LLMClient) -> None:
+    respx.post(COMPLETIONS_URL).mock(
+        return_value=httpx.Response(200, json=make_completion_response("ok"))
+    )
+    msg, usage = await client.chat([HumanMessage(content="q")])
+    assert msg.response_metadata["finish_reason"] == "stop"
+    assert usage.completion_tokens == 20
+
+
+@respx.mock
+async def test_chat_finish_reason_none_when_backend_omits_it(client: LLMClient) -> None:
+    response = make_completion_response("ok")
+    del response["choices"][0]["finish_reason"]
+    del response["usage"]
+    respx.post(COMPLETIONS_URL).mock(return_value=httpx.Response(200, json=response))
+    msg, usage = await client.chat([HumanMessage(content="q")])
+    assert msg.response_metadata["finish_reason"] is None
+    assert usage.completion_tokens == 0  # the established TokenUsage shape
+
+
+@respx.mock
+async def test_streaming_surfaces_finish_reason_on_response_metadata(
+    deepseek_client: LLMClient,
+) -> None:
+    frames = [
+        _sse({"choices": [{"delta": {"content": "Hi"}, "finish_reason": "length"}]}),
+        _sse({"choices": [], "usage": {"completion_tokens": 2, "total_tokens": 5}}),
+        _SSE_DONE,
+    ]
+    respx.post(COMPLETIONS_URL).mock(return_value=_stream_response(frames))
+    msg, usage = await deepseek_client.chat([HumanMessage(content="q")], stall_timeout_seconds=5.0)
+    assert msg.response_metadata["finish_reason"] == "length"
+    assert usage.completion_tokens == 2

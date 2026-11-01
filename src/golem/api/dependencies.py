@@ -7,14 +7,19 @@ startup via ``setup_dependencies`` and stored on ``app.state``.
 import asyncio
 import contextlib
 import logging
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
 from fastapi import FastAPI, HTTPException
 
 from golem.agent.graph import build_react_graph
-from golem.config import GolemConfig, load_config
+from golem.agent.research.graph import build_research_graph
+from golem.config import GolemConfig, ResearchLimits, load_config
+from golem.exceptions import ConfigurationError
 from golem.health.monitor import HealthMonitor
+from golem.health.probes import BackendProbe, build_probe
+from golem.llm.admission import AdmissionRouter
 from golem.llm.client import LLMClient
 from golem.llm.router import ModelRouter
 from golem.tools.external import ExternalTool
@@ -23,22 +28,46 @@ from golem.tools.registry import ToolRegistry
 logger = logging.getLogger(__name__)
 
 
+def _resolve_role_backends(
+    role_backends: dict[str, str | list[str]],
+) -> dict[str, list[str]]:
+    """Normalize every role's backend reference to a list for the admission layer.
+
+    The config keeps ``supervisor`` as a single name and ``worker`` as a list;
+    the :class:`AdmissionRouter` wants every role as a (priority-ordered) list.
+
+    Args:
+        role_backends: A topology's role-to-backend mapping.
+
+    Returns:
+        The mapping with every value as a list of backend names.
+    """
+    return {
+        role: ([ref] if isinstance(ref, str) else list(ref)) for role, ref in role_backends.items()
+    }
+
+
 async def setup_dependencies(
     app: FastAPI,
     config: GolemConfig | None = None,
     yaml_path: Path = Path("golem.yaml"),
+    *,
+    probe_factory: Callable[[str], BackendProbe] = build_probe,
 ) -> None:
     """Create and store all shared resources on ``app.state``.
 
     Creates ``LLMClient`` instances, a ``ModelRouter``, a ``ToolRegistry``
-    from the tools manifest, and compiled graphs for every topology whose
-    builder is ``"react"``.
+    from the tools manifest, a ``HealthMonitor``, and compiled graphs for every
+    topology with a supported builder (``"react"`` or ``"research"``).
 
     Args:
         app: The FastAPI application instance.
         config: Pre-built config to use instead of loading from disk.
             Useful for tests.
         yaml_path: Path to ``golem.yaml``; ignored when ``config`` is given.
+        probe_factory: Builds the health-probe strategy for a backend's
+            ``server_type``; defaults to the real registry. Tests inject a
+            no-network strategy here.
     """
     if config is None:
         config = load_config(yaml_path)
@@ -56,28 +85,51 @@ async def setup_dependencies(
         extra={"count": len(registry.list_tools()), "tools": config.tools_manifest},
     )
 
-    graphs: dict[str, Any] = {}  # noqa: ANN401
-    for name, topology in config.topologies.items():
-        if topology.builder != "react":
-            logger.info(
-                "Skipping non-react topology",
-                extra={"topology": name, "builder": topology.builder},
-            )
-            continue
-        graphs[name] = build_react_graph(registry, router, topology, config)
-        logger.info("Built graph", extra={"topology": name})
-
-    # One health monitor covers backends and external tools. The initial probe
-    # is awaited (superseding the M1 one-shot backend check) so health is
-    # populated before serving; the periodic task keeps it fresh. The monitor
-    # never raises, so a down dependency does not block startup.
+    # One health monitor covers backends and external tools. It is built before
+    # the graphs so the research builder's admission layer can consult it for
+    # live placement. The initial probe is awaited (superseding the M1 one-shot
+    # backend check) so health is populated before serving; the periodic task
+    # keeps it fresh. The monitor never raises, so a down dependency does not
+    # block startup.
     external_tools = [t for t in registry.list_tools() if isinstance(t, ExternalTool)]
     monitor = HealthMonitor(
         router.backends(),
         external_tools,
         interval=config.health_interval,
         timeout=config.health_timeout,
+        probe_factory=probe_factory,
     )
+
+    # Dispatch on the topology builder: react builds the M1 graph; research
+    # builds the supervisor graph over an AdmissionRouter sized from this
+    # topology's role backends and retry budget. Other builders are skipped and
+    # 400 at request time via get_graph.
+    graphs: dict[str, Any] = {}
+    for name, topology in config.topologies.items():
+        if topology.builder == "react":
+            graphs[name] = build_react_graph(registry, router, topology, config)
+            logger.info("Built graph", extra={"topology": name, "builder": "react"})
+        elif topology.builder == "research":
+            if not isinstance(topology.limits, ResearchLimits):
+                raise ConfigurationError(
+                    f"Topology '{name}' uses the 'research' builder but its limits are "
+                    f"not the nested research shape (ResearchLimits)."
+                )
+            admission = AdmissionRouter(
+                router,
+                monitor,
+                _resolve_role_backends(topology.role_backends),
+                max_call_retries=topology.limits.max_call_retries,
+                supervisor_stall_timeout_seconds=topology.limits.supervisor_stall_timeout_seconds,
+            )
+            graphs[name] = build_research_graph(registry, admission, topology)
+            logger.info("Built graph", extra={"topology": name, "builder": "research"})
+        else:
+            logger.info(
+                "Skipping topology with unsupported builder",
+                extra={"topology": name, "builder": topology.builder},
+            )
+
     await monitor.check_all()
     health_task = asyncio.create_task(monitor.run_periodic())
 
@@ -108,7 +160,7 @@ async def teardown_dependencies(app: FastAPI) -> None:
         logger.info("Closed LLM client", extra={"backend": name})
 
 
-def get_graph(app: FastAPI, model_name: str) -> Any:  # noqa: ANN401
+def get_graph(app: FastAPI, model_name: str) -> Any:  # noqa: ANN401 -- compiled LangGraph type is not exported from the public API
     """Return the compiled graph for the requested topology.
 
     Args:
@@ -117,16 +169,16 @@ def get_graph(app: FastAPI, model_name: str) -> Any:  # noqa: ANN401
 
     Raises:
         HTTPException: 404 if the topology is not known; 400 if it exists
-            in config but has no compiled graph (non-react builder).
+            in config but has no compiled graph (unsupported builder).
     """
     config: GolemConfig = app.state.golem_config
-    graphs: dict[str, Any] = app.state.graphs  # noqa: ANN401
+    graphs: dict[str, Any] = app.state.graphs
 
     if model_name not in config.topologies:
         raise HTTPException(status_code=404, detail=f"Model '{model_name}' not found.")
     if model_name not in graphs:
         raise HTTPException(
             status_code=400,
-            detail=f"Topology '{model_name}' has no runnable graph in M1.",
+            detail=f"Topology '{model_name}' has no runnable graph (unsupported builder).",
         )
     return graphs[model_name]

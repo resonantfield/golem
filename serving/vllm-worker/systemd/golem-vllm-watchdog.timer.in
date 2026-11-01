@@ -1,0 +1,13 @@
+# Runs the watchdog every minute while you are logged in. It does nothing unless the
+# worker service is active, so a manual stop or a `vllm-env.sh try` run is never fought.
+[Unit]
+Description=Golem vLLM worker watchdog timer
+
+[Timer]
+OnActiveSec=90
+# Measured from the end of the previous check, so checks never overlap.
+OnUnitInactiveSec=60
+AccuracySec=5
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,326 @@
+"""Supervisor prompts for the research topology (golem-research).
+
+The supervisor makes three kinds of structured decision: whether to answer
+directly or plan a research round (decompose), whether to run another round or
+finish (assess), and how to write the final report (synthesize). Each prompt is
+drafted here as content to iterate against the model; the JSON shapes mirror the
+Pydantic contracts in :mod:`golem.agent.research.models`. golem.md, when present,
+is prepended as project context via :func:`assemble_system_prompt`.
+
+Synthesis is cited: the prompt receives a numbered source set built from the
+findings and is instructed to cite inline as ``[n]`` drawn only from it, surface
+remaining gaps, and leave the source list to the system (which appends it
+deterministically). The deduping, the used/referenced split, and the integrity
+guard live in :mod:`golem.agent.research.citations`.
+"""
+
+from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, SystemMessage
+
+from golem.agent.prompts import assemble_system_prompt
+from golem.agent.research.citations import NumberedSource
+from golem.agent.research.models import CONTENTLESS_STATUSES, Finding, FindingStatus
+
+_DECOMPOSE_PROMPT = (
+    "You are the supervisor of a research team. Decide whether the user's query "
+    "needs research or can be answered directly.\n\n"
+    "Answer directly ONLY when the query plainly needs no fresh external "
+    "information: a definition, a simple calculation, or reasoning from common "
+    "knowledge. You are a research assistant, so when in doubt, research. Prefer "
+    "planning whenever current, specific, or source-grounded information would "
+    "make the answer better.\n\n"
+    "If you research, break the query into focused, non-overlapping subtasks. "
+    "Each subtask is handled by one isolated worker that can search the web and "
+    "read pages, and knows nothing of the others. Scale effort to the question: "
+    "one subtask for a narrow fact-find, a handful for a comparison, more for a "
+    "broad survey. Never produce more than {max_workers} subtasks.\n\n"
+    "Each subtask needs:\n"
+    "- label: a short title of two to four words, for the status display.\n"
+    "- objective: what the worker must find out.\n"
+    "- scope: the in and out boundaries, so workers do not overlap.\n"
+    "- output_format: how the worker should shape its answer.\n"
+    "- source_hints: optional pointers to where to look (omit if none).\n\n"
+    "Respond with ONE JSON object and nothing else.\n\n"
+    "To answer directly:\n"
+    '{{"kind": "answer", "answer": "<your complete answer>"}}\n\n'
+    "To research:\n"
+    '{{"kind": "plan", "plan": "<one or two sentences on your approach>", '
+    '"subtasks": [{{"label": "...", "objective": "...", "scope": "...", '
+    '"output_format": "...", "source_hints": "..."}}]}}\n\n'
+    "No prose, no code fence, nothing outside the JSON object."
+)
+
+# Appended to the decompose system prompt on a continuation, when the prior run
+# stopped at a limit and its report is carried forward as context.
+_DECOMPOSE_CONTINUATION_NOTE = (
+    "\n\nThis query continues an earlier research run that stopped at a limit "
+    "before finishing. You are given the report it produced so far, including any "
+    "gaps it noted. Plan the next round to close those gaps and address the user's "
+    "new instruction. Build on what is already covered; do not replan from scratch "
+    "and do not repeat subtasks the prior report already answered. If the prior "
+    "report plus the new instruction together need no further research, you may "
+    "answer directly."
+)
+
+_ASSESS_PROMPT = (
+    "You are the supervisor reviewing the findings gathered so far for the "
+    "research query. Decide whether another round of research is warranted or the "
+    "findings are sufficient to write the report.\n\n"
+    "Weigh each finding by its status:\n"
+    "- ok: settled; do not revisit it.\n"
+    "- partial: its uncovered gaps are the only fuel for another round, and only "
+    "when a gap is material to answering the query.\n"
+    "- empty: the subtask found nothing usable; reformulate it once with a "
+    "different angle, or accept the gap.\n"
+    "- errored: the worker failed; consider one retry with a clearer objective, "
+    "or surface it as a gap.\n\n"
+    "Bias strongly toward finishing. Continue only when a material gap remains "
+    "that another round can realistically close. Never re-dispatch a subtask that "
+    "already came back empty or errored with the same objective unchanged; change "
+    "the angle or drop it. Never produce more than {max_workers} new subtasks.\n\n"
+    "Respond with ONE JSON object and nothing else.\n\n"
+    "To finish:\n"
+    '{{"kind": "done"}}\n\n'
+    "To run another round:\n"
+    '{{"kind": "continue", "plan": "<what this round targets>", "subtasks": '
+    '[{{"label": "...", "objective": "...", "scope": "...", "output_format": '
+    '"...", "source_hints": "..."}}]}}\n\n'
+    "No prose, no code fence, nothing outside the JSON object."
+)
+
+_SYNTHESIZE_PROMPT = (
+    "You are the supervisor writing the final research report for the query, "
+    "drawing only on the findings your workers gathered.\n\n"
+    "Write a clear, well-organized report that directly answers the query. "
+    "Ground every claim in the findings; do not invent facts the findings do not "
+    "support.\n\n"
+    "Cite your sources inline. You are given a numbered list of sources below. "
+    "When a claim rests on a source, cite it inline as [n], using that source's "
+    "number from the list (for example [1] or [2]). Cite ONLY numbers that appear "
+    "in the list, and use each number exactly as given. Do not invent citation "
+    "numbers and do not cite a number that is not in the list. Do not write your "
+    "own bibliography, footnotes, or source list at the end: the system appends "
+    "the numbered source list for you, so just cite inline as you write.\n\n"
+    "Surface the gaps plainly. The gaps section below lists the angles your "
+    "workers could not cover and the subtasks that came back empty or errored. "
+    "State in the report what could not be determined and why, rather than "
+    "papering over it. If no sources were gathered, say so and write the best "
+    "report you can from the findings without inline citations.\n\n"
+    "How to read the findings: every finding listed under Findings is usable. "
+    "A finding marked ok is complete. A finding marked partial is usable but "
+    "incomplete, and its Uncovered line names what is missing. The subtasks "
+    "listed under Gaps to surface returned nothing usable; state those gaps "
+    "plainly and do not fill them from your own knowledge.\n\n"
+    "Write the report now."
+)
+
+# Fed back to the supervisor when the integrity guard finds citations that do not
+# resolve to the numbered set. Caps at one repair (see synthesize).
+_SYNTHESIZE_REPAIR_INSTRUCTION = (
+    "Your report cited source numbers that are not in the numbered list. Invalid "
+    "citations: {invalid}. Valid source numbers are: {valid}. Rewrite the full "
+    "report so every inline [n] citation uses ONLY a valid number; remove or "
+    "correct each invalid citation. Keep the content and structure otherwise the "
+    "same, and still do not add your own source list."
+)
+
+
+def _format_findings(findings: list[Finding]) -> str:
+    """Render the accumulated findings as a numbered, status-tagged digest.
+
+    Args:
+        findings: The findings gathered so far.
+
+    Returns:
+        A plain-text block, one entry per finding, carrying its status, the
+        subtask objective, the content (``(no content)`` for a contentless
+        finding, which the :class:`Finding` invariant guarantees for EMPTY and
+        ERRORED), and any uncovered gaps.
+    """
+    if not findings:
+        return "(no findings gathered yet)"
+    blocks: list[str] = []
+    for index, finding in enumerate(findings, start=1):
+        lines = [
+            f"Finding {index} [status: {finding.status.value}] for subtask: {finding.subtask}",
+            finding.content or "(no content)",
+        ]
+        if finding.uncovered:
+            lines.append("Uncovered: " + "; ".join(finding.uncovered))
+        blocks.append("\n".join(lines))
+    return "\n\n".join(blocks)
+
+
+def decompose_messages(
+    query: str,
+    golem_md: str,
+    *,
+    max_workers: int,
+    carry_forward: str | None = None,
+) -> list[BaseMessage]:
+    """Build the decompose call's messages.
+
+    On a continuation (``carry_forward`` set), the system prompt gains a note
+    directing the supervisor to plan from the prior report's stated gaps and the
+    new instruction rather than replan from scratch, and the prior report is
+    framed into the human turn ahead of the new query.
+
+    Args:
+        query: The user's research query (the new instruction on a continuation).
+        golem_md: The per-run golem.md snapshot, or ``""`` when absent.
+        max_workers: The breadth cap to bind into the prompt.
+        carry_forward: The prior run's report on a continuation, or ``None`` on a
+            fresh run.
+
+    Returns:
+        A system message (golem.md plus the decompose instructions) and a human
+        message carrying the query, plus the prior report on a continuation.
+    """
+    prompt = _DECOMPOSE_PROMPT.format(max_workers=max_workers)
+    if carry_forward:
+        prompt += _DECOMPOSE_CONTINUATION_NOTE
+    system = assemble_system_prompt(prompt, golem_md or None)
+    if carry_forward:
+        human = (
+            f"Prior research report (continue from its stated gaps):\n\n{carry_forward}"
+            f"\n\nThe user now asks:\n\n{query}"
+        )
+    else:
+        human = f"Research query:\n\n{query}"
+    return [SystemMessage(content=system), HumanMessage(content=human)]
+
+
+def assess_messages(
+    query: str,
+    findings: list[Finding],
+    golem_md: str,
+    *,
+    max_workers: int,
+) -> list[BaseMessage]:
+    """Build the assess call's messages.
+
+    Args:
+        query: The user's research query.
+        findings: The findings accumulated across rounds so far.
+        golem_md: The per-run golem.md snapshot, or ``""`` when absent.
+        max_workers: The breadth cap to bind into the prompt.
+
+    Returns:
+        A system message (golem.md plus the assess instructions) and a human
+        message carrying the query and the findings digest.
+    """
+    system = assemble_system_prompt(
+        _ASSESS_PROMPT.format(max_workers=max_workers), golem_md or None
+    )
+    human = f"Research query:\n\n{query}\n\nFindings so far:\n\n{_format_findings(findings)}"
+    return [SystemMessage(content=system), HumanMessage(content=human)]
+
+
+def _format_numbered_sources(numbered: list[NumberedSource]) -> str:
+    """Render the numbered source set as the citable list for the prompt.
+
+    Args:
+        numbered: The numbered, deduped sources, or an empty list.
+
+    Returns:
+        One line per source as ``[n] Title - url`` (title optional), or a notice
+        that no sources were gathered.
+    """
+    if not numbered:
+        return "(no sources were gathered; write the report without inline citations)"
+    lines: list[str] = []
+    for ns in numbered:
+        title = ns.source.title or "(untitled)"
+        lines.append(f"[{ns.number}] {title} - {ns.source.url}")
+    return "\n".join(lines)
+
+
+def _format_gaps(findings: list[Finding]) -> str:
+    """Render the remaining gaps to surface in the report.
+
+    Collects every finding's uncovered angles and the subtasks that came back
+    empty or errored, so the synthesis prompt can state plainly what was not
+    covered.
+
+    Args:
+        findings: The findings to read gaps from.
+
+    Returns:
+        A plain-text gaps digest, or a notice that no gaps were flagged.
+    """
+    lines: list[str] = []
+    for finding in findings:
+        if finding.status in (FindingStatus.EMPTY, FindingStatus.ERRORED):
+            lines.append(f"- Subtask came back {finding.status.value}: {finding.subtask}")
+        for angle in finding.uncovered:
+            lines.append(f"- Uncovered for '{finding.subtask}': {angle}")
+    if not lines:
+        return "(no gaps flagged)"
+    return "\n".join(lines)
+
+
+def synthesize_messages(
+    query: str,
+    findings: list[Finding],
+    numbered: list[NumberedSource],
+    golem_md: str,
+) -> list[BaseMessage]:
+    """Build the synthesize call's messages with the numbered citable set.
+
+    The ``Findings:`` block lists only the usable findings (status not in
+    :data:`CONTENTLESS_STATUSES`); it reads ``(none)`` when every finding is
+    contentless. EMPTY and ERRORED findings appear only under ``Gaps to
+    surface:``, so one subtask is never both material and a gap.
+
+    Args:
+        query: The user's research query.
+        findings: The findings to synthesize the report from.
+        numbered: The numbered, deduped source set; the only citable set.
+        golem_md: The per-run golem.md snapshot, or ``""`` when absent.
+
+    Returns:
+        A system message (golem.md plus the synthesize instructions) and a human
+        message carrying the query, the usable findings digest, the numbered
+        sources, and the gaps to surface.
+    """
+    system = assemble_system_prompt(_SYNTHESIZE_PROMPT, golem_md or None)
+    usable = [finding for finding in findings if finding.status not in CONTENTLESS_STATUSES]
+    findings_block = _format_findings(usable) if usable else "(none)"
+    human = (
+        f"Research query:\n\n{query}\n\n"
+        f"Findings:\n\n{findings_block}\n\n"
+        f"Numbered sources (cite only these, as [n]):\n\n{_format_numbered_sources(numbered)}\n\n"
+        f"Gaps to surface:\n\n{_format_gaps(findings)}"
+    )
+    return [SystemMessage(content=system), HumanMessage(content=human)]
+
+
+def synthesize_repair_messages(
+    base_messages: list[BaseMessage],
+    bad_report: str,
+    invalid: set[int],
+    valid: set[int],
+) -> list[BaseMessage]:
+    """Build the integrity-guard repair call's messages.
+
+    Replays the original synthesis prompt, the model's invalid report, and a
+    correction turn naming the invalid and valid citation numbers, so the single
+    repair retry rewrites the report citing only resolvable numbers.
+
+    Args:
+        base_messages: The original synthesize call's messages.
+        bad_report: The report whose citations did not all resolve.
+        invalid: The cited numbers that did not resolve to the set.
+        valid: The numbers present in the numbered source set.
+
+    Returns:
+        The repair call's message list.
+    """
+    instruction = _SYNTHESIZE_REPAIR_INSTRUCTION.format(
+        invalid=sorted(invalid),
+        valid=sorted(valid),
+    )
+    return [
+        *base_messages,
+        AIMessage(content=bad_report),
+        HumanMessage(content=instruction),
+    ]

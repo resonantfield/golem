@@ -1,7 +1,8 @@
 """FastAPI application factory and endpoint definitions."""
 
+import asyncio
 import logging
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from typing import Any
@@ -11,6 +12,8 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import HTMLResponse, StreamingResponse
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, SystemMessage
 
+from golem.agent.prompts import resolve_golem_md
+from golem.agent.research.graph import parse_continuation, research_recursion_limit
 from golem.agent.state import BudgetUsage
 from golem.api.dependencies import get_graph, setup_dependencies, teardown_dependencies
 from golem.api.models import (
@@ -21,12 +24,25 @@ from golem.api.models import (
     ModelObject,
 )
 from golem.api.status_page import render_status_page
-from golem.api.streaming import format_done, format_status_event, format_token
-from golem.config import GolemConfig
+from golem.api.streaming import (
+    format_done,
+    format_status_event,
+    format_token,
+    neutralize_reasoning_tags,
+)
+from golem.config import GolemConfig, ResearchLimits, load_config
 from golem.health.monitor import HealthMonitor
+from golem.logging_config import configure_logging
 from golem.status import StatusEvent, current_correlation_id, new_correlation_id
+from golem.tools.provenance import activate, deactivate
+from golem.urls import extract_urls
 
 logger = logging.getLogger(__name__)
+
+# An SSE comment line (starts with ':'). Clients ignore it for content but it
+# keeps the connection alive; used to collapse repeated heartbeat status lines to
+# a single visible line per phase.
+_SSE_KEEPALIVE = ": keepalive\n\n"
 
 # Minimal ASGI type aliases. Pure ASGI (not BaseHTTPMiddleware) so the bound
 # correlation ID propagates into the endpoint, graph nodes, and SSE generator,
@@ -124,7 +140,13 @@ def _convert_messages(raw: list[dict[str, Any]]) -> list[Any]:  # noqa: ANN401
 
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
-    """Startup: load config, build clients and graphs. Shutdown: close clients.
+    """Startup: configure logging, build clients and graphs. Shutdown: close clients.
+
+    Config is loaded here so logging is configured from ``log_level`` before any
+    component logs. This is the entry point the container uses (uvicorn
+    ``--factory``); the ``python -m golem`` entry point also configures logging
+    before serving, and ``configure_logging`` is idempotent, so configuring twice
+    is harmless.
 
     Args:
         app: The FastAPI application instance.
@@ -132,11 +154,43 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     Yields:
         Control to the running application.
     """
-    await setup_dependencies(app)
+    config = load_config()
+    configure_logging(
+        config.log_level,
+        log_format=config.log_format,
+        third_party_level=config.log_third_party_level,
+    )
+    await setup_dependencies(app, config=config)
     logger.info("Golem startup complete")
     yield
     await teardown_dependencies(app)
     logger.info("Golem shutdown complete")
+
+
+def _supervisor_backends(app: FastAPI) -> frozenset[str]:
+    """Return the backend names used in a ``supervisor`` role across topologies.
+
+    The status page flags a nonzero waiting count on these single-slot backends,
+    where a queue means double-dispatch. Returns an empty set if no config is
+    present yet.
+
+    Args:
+        app: The FastAPI application instance.
+
+    Returns:
+        The set of supervisor backend names.
+    """
+    config: GolemConfig | None = getattr(app.state, "golem_config", None)
+    if config is None:
+        return frozenset()
+    names: set[str] = set()
+    for topology in config.topologies.values():
+        ref = topology.role_backends.get("supervisor")
+        if isinstance(ref, str):
+            names.add(ref)
+        elif isinstance(ref, list):
+            names.update(ref)
+    return frozenset(names)
 
 
 def create_app(config: GolemConfig | None = None) -> FastAPI:
@@ -203,9 +257,10 @@ def create_app(config: GolemConfig | None = None) -> FastAPI:
         else:
             body = render_status_page(
                 degraded=monitor.is_degraded(),
-                backends=monitor.backend_components(),
+                backends=monitor.backend_rows(),
                 tools=monitor.tool_components(),
                 now=now,
+                supervisor_backends=_supervisor_backends(request.app),
             )
         return HTMLResponse(body)
 
@@ -250,6 +305,7 @@ def create_app(config: GolemConfig | None = None) -> FastAPI:
 
         # Resolve model name: try display_name first, then internal key.
         topology_key = _resolve_topology(cfg, body.model)
+        topology = cfg.topologies[topology_key]
         graph = get_graph(request.app, topology_key)
 
         # Reuse the ID the middleware bound for logging so logs, agent state,
@@ -258,29 +314,78 @@ def create_app(config: GolemConfig | None = None) -> FastAPI:
         messages = _convert_messages(body.messages)
         if not messages:
             raise HTTPException(status_code=400, detail="No messages provided.")
+        user_urls = react_user_urls(messages)
 
-        initial_budget: BudgetUsage = {"llm_calls": 0, "tool_calls": 0, "total_tokens": 0}
-        initial_state = {
-            "messages": messages,
-            "status_updates": [],
-            "correlation_id": correlation_id,
-            "budget_usage": initial_budget,
-        }
-        thread_id = correlation_id
+        # The research topology runs over ResearchState with a per-run golem.md
+        # snapshot, a wall-clock deadline, and a recursion limit sized to its
+        # round cap; every other (react) topology runs over the flat AgentState.
+        # Both read the final answer the same way: result["messages"][-1].
+        recursion_limit: int | None = None
+        if topology.builder == "research" and isinstance(topology.limits, ResearchLimits):
+            golem_md = resolve_golem_md(cfg.project_context_file)
+            initial_state = _seed_research_state(
+                messages, topology.limits, correlation_id, golem_md
+            )
+            recursion_limit = research_recursion_limit(topology.limits)
+        else:
+            initial_budget: BudgetUsage = {"llm_calls": 0, "tool_calls": 0, "total_tokens": 0}
+            initial_state = {
+                "messages": messages,
+                "status_updates": [],
+                "correlation_id": correlation_id,
+                "budget_usage": initial_budget,
+            }
+        # The checkpointer thread_id is a fresh server-generated id per
+        # invocation, never the client-supplied correlation id. State identity
+        # must not be client-controllable: a reused x-request-id must not alias a
+        # live MemorySaver thread (the degrade-then-research state bleed). The
+        # correlation id stays the observability label; these are separate
+        # concepts and both are kept.
+        thread_id = new_correlation_id()
+        # One invoke event per graph run: keys only, never values, so a state-bleed
+        # variant can be read off a single log line.
+        logger.info(
+            "graph invoke",
+            extra={
+                "thread_id": thread_id,
+                "topology": topology_key,
+                "state_keys": sorted(initial_state.keys()),
+            },
+        )
 
         if body.stream:
             return StreamingResponse(
-                _stream_graph(graph, initial_state, thread_id, correlation_id),
+                _stream_graph(
+                    graph,
+                    initial_state,
+                    thread_id,
+                    correlation_id,
+                    recursion_limit=recursion_limit,
+                    user_urls=None if topology.builder == "research" else user_urls,
+                ),
                 media_type="text/event-stream",
             )
 
         # Blocking mode
-        result = await graph.ainvoke(
-            initial_state,
-            config={"configurable": {"thread_id": thread_id}},
-        )
+        config: dict[str, Any] = {"configurable": {"thread_id": thread_id}}
+        if recursion_limit is not None:
+            config["recursion_limit"] = recursion_limit
+        # Research seeds its registry per worker (each round dispatches its own);
+        # ReAct has no such boundary, so the whole run shares one registry
+        # installed here. A ContextVar set inside a graph node would not survive
+        # to the next node, and ReAct records a search in one tools turn and
+        # fetches in a later one.
+        react_token = None if topology.builder == "research" else activate(user_urls)
+        try:
+            result = await graph.ainvoke(initial_state, config=config)
+        finally:
+            if react_token is not None:
+                deactivate(react_token)
         final_message = result["messages"][-1]
-        content = final_message.content if hasattr(final_message, "content") else ""
+        content: str = final_message.content if hasattr(final_message, "content") else ""
+        # Same neutralization the streaming path applies in format_token, so
+        # both modes return the same text (spec-m2-status-escape, section 3).
+        content = neutralize_reasoning_tags(content)
 
         return ChatCompletionResponse(
             id=f"chatcmpl-{correlation_id}",
@@ -289,6 +394,89 @@ def create_app(config: GolemConfig | None = None) -> FastAPI:
         )
 
     return app
+
+
+def _seed_research_state(
+    messages: list[BaseMessage],
+    limits: ResearchLimits,
+    correlation_id: str,
+    golem_md: str,
+) -> dict[str, Any]:
+    """Seed the initial ``ResearchState`` for a research run.
+
+    Sets the wall-clock deadline on the running loop's clock (the same base the
+    admission layer waits against), zeroes the supervisor budget and round, and
+    carries the per-run golem.md snapshot so every node and worker reads one
+    consistent project context.
+
+    Continuation is detected from the request history: when the latest assistant
+    turn carries the continuation marker (a prior run that stopped at a limit),
+    the prior report is carried forward as decompose context and only the new
+    user turn is kept as the query, so context stays bounded. Budgets, deadline,
+    round, and findings always start fresh, so each continuation is its own
+    bounded run. A request without the marker seeds a fresh run unchanged.
+
+    Args:
+        messages: The converted request messages (the conversation history).
+        limits: The research topology's nested limits.
+        correlation_id: The request's correlation id.
+        golem_md: The resolved golem.md snapshot for this run.
+
+    Returns:
+        A fully populated ``ResearchState`` as a plain dict.
+    """
+    deadline = asyncio.get_running_loop().time() + limits.max_wall_clock_seconds
+    carry_forward = parse_continuation(messages)
+    if carry_forward is not None:
+        latest_user = next((m for m in reversed(messages) if isinstance(m, HumanMessage)), None)
+        seeded_messages = [latest_user] if latest_user is not None else messages
+    else:
+        seeded_messages = messages
+    return {
+        "messages": seeded_messages,
+        "findings": [],
+        "plan": None,
+        "direct": False,
+        "round": 0,
+        "deadline": deadline,
+        "budget_usage": {"llm_calls": 0, "tool_calls": 0, "total_tokens": 0},
+        "stopped_on_limit": False,
+        "stop_reason": None,
+        "report": None,
+        "carry_forward": carry_forward,
+        "correlation_id": correlation_id,
+        "golem_md": golem_md,
+        "status_updates": [],
+    }
+
+
+def react_user_urls(messages: Sequence[BaseMessage]) -> list[str]:
+    """Return the URLs to attribute to the user for a ReAct run.
+
+    Reads every human turn, not just the latest: ReAct is multi-turn, so a URL
+    pasted in turn 1 and followed up on in turn 4 must still classify as ``USER``
+    when it is fetched. This deliberately differs from the research topology,
+    which seeds from the latest query plus the carried-forward report because a
+    continuation discards prior history.
+
+    Args:
+        messages: The converted request messages (full conversation history).
+
+    Returns:
+        The URLs to seed the provenance registry with, deduplicated in order.
+    """
+    urls: list[str] = []
+    seen: set[str] = set()
+    for message in messages:
+        if not isinstance(message, HumanMessage):
+            continue
+        content = message.content
+        text = content if isinstance(content, str) else str(content)
+        for url in extract_urls(text):
+            if url not in seen:
+                seen.add(url)
+                urls.append(url)
+    return urls
 
 
 def _resolve_topology(config: GolemConfig, model_name: str) -> str:
@@ -319,6 +507,9 @@ async def _stream_graph(
     initial_state: dict[str, Any],  # noqa: ANN401
     thread_id: str,
     correlation_id: str,
+    *,
+    recursion_limit: int | None = None,
+    user_urls: Sequence[str] | None = None,
 ) -> AsyncIterator[str]:
     """Drive the graph and yield SSE chunks in real time.
 
@@ -333,19 +524,38 @@ async def _stream_graph(
         initial_state: Initial agent state dict.
         thread_id: LangGraph thread identifier.
         correlation_id: Request-scoped ID for log correlation.
+        recursion_limit: LangGraph supersteps budget for this run; ``None`` keeps
+            the default (the research topology sets one sized to its round cap).
+        user_urls: URLs from the user's own turns, seeding a provenance registry
+            for the whole run. ``None`` for research, which seeds per worker.
 
     Yields:
         SSE-formatted strings.
     """
-    config = {"configurable": {"thread_id": thread_id}}
+    config: dict[str, Any] = {"configurable": {"thread_id": thread_id}}
+    if recursion_limit is not None:
+        config["recursion_limit"] = recursion_limit
     logger.debug(
         "Starting stream",
         extra={"correlation_id": correlation_id, "thread_id": thread_id},
     )
     saw_status = False
+    last_visible: tuple[str, str, str] | None = None
+    # Torn down in a finally rather than after the loop, so an early client
+    # disconnect (which closes this generator with GeneratorExit, not an
+    # Exception) cannot leave a registry installed to misattribute a later request.
+    token = None if user_urls is None else activate(user_urls)
     try:
         async for event in graph.astream(initial_state, config, stream_mode="custom"):
             if isinstance(event, StatusEvent):
+                # One visible line per phase. A status identical to the last
+                # visible one (a heartbeat re-emitting the same line) becomes an
+                # SSE keepalive comment, not another stacked visible line.
+                key = (event.agent_name, event.event_type, event.summary)
+                if key == last_visible:
+                    yield _SSE_KEEPALIVE
+                    continue
+                last_visible = key
                 saw_status = True
                 yield format_status_event(event)
         snapshot = await graph.aget_state(config)
@@ -361,4 +571,7 @@ async def _stream_graph(
             exc_info=exc,
             extra={"correlation_id": correlation_id},
         )
+    finally:
+        if token is not None:
+            deactivate(token)
     yield format_done()

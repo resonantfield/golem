@@ -24,6 +24,7 @@ def make_config(capabilities: frozenset[str]) -> BackendConfig:
         url="http://localhost:8080/v1",
         model_name="test-model",
         capabilities=capabilities,
+        server_type="llama-server",
     )
 
 
@@ -117,6 +118,22 @@ def test_get_raises_for_unknown_name(router: ModelRouter) -> None:
 def test_get_error_message_names_backend(router: ModelRouter) -> None:
     with pytest.raises(NoCapableBackendError, match="no-such-backend"):
         router.get("no-such-backend")
+
+
+# ---------------------------------------------------------------------------
+# backend_config()
+# ---------------------------------------------------------------------------
+
+
+def test_backend_config_returns_named_config(router: ModelRouter) -> None:
+    config = router.backend_config("text-backend")
+    assert config.capabilities == frozenset({"text"})
+    assert config.slots == 1  # default when unset
+
+
+def test_backend_config_raises_for_unknown_name(router: ModelRouter) -> None:
+    with pytest.raises(NoCapableBackendError, match="no-such-backend"):
+        router.backend_config("no-such-backend")
 
 
 # ---------------------------------------------------------------------------

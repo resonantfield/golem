@@ -1,3 +1,7 @@
+GIT_DESC    := $(shell git describe --tags --always --dirty)
+PKG_VERSION ?= $(shell echo $(GIT_DESC) | sed -E 's/^v//; s/-([0-9]+)-g([0-9a-f]+)/.post\1+g\2/; s/\+g([0-9a-f]+)-dirty/+g\1.dirty/; s/-dirty$$/+dirty/')
+IMG_TAG = $(subst +,-,$(PKG_VERSION))
+
 .DEFAULT_GOAL := help
 .PHONY: install install-dev lint fmt fmt-check type-check test check coverage clean help
 
@@ -61,12 +65,12 @@ PKG_VERSION ?= $(shell git describe --tags --abbrev=0 2>/dev/null | sed 's/^v//'
 .PHONY: build save up down logs
 
 build: ## Build the image (override with `make build PKG_VERSION=0.2.0)
-	sudo docker build --network=host \
+	sudo docker build --network=host --no-cache \
 		--build-arg VERSION=$(PKG_VERSION) \
-		-t $(IMAGE):$(PKG_VERSION) -t $(IMAGE):latest .
+		-t $(IMAGE):$(IMG_TAG) -t $(IMAGE):latest .
 
 save: ## Export the image to a tarball for docker load (override with `make save PKG_VERSION=0.2.0`)
-	sudo docker save $(IMAGE):$(PKG_VERSION) $(IMAGE):latest -o golem-$(PKG_VERSION).tar
+	sudo docker save $(IMAGE):$(IMG_TAG) $(IMAGE):latest | zstd -T0 -o golem-$(PKG_VERSION).tar.zst
 
 up: ## Start Golem via docker compose
 	VERSION=$(PKG_VERSION) sudo docker compose up -d

@@ -1,0 +1,29 @@
+# Golem vLLM worker on the dedicated (non-display) GPU. Rendered by install-units.sh.
+# Starts with your login session when enabled (WantedBy=default.target); no linger.
+[Unit]
+Description=Golem vLLM worker (dedicated GPU)
+Documentation=file://@ROOT@/README.md
+# A crash loop lands in a visible failed state instead of thrashing the GPU.
+StartLimitIntervalSec=900
+StartLimitBurst=4
+
+[Service]
+Type=exec
+Environment=GOLEM_VLLM_ENV=@ENV_FILE@
+ExecStart=@ROOT@/bin/launch-worker.sh
+ExecStopPost=@ROOT@/bin/post-stop.sh
+Restart=on-failure
+RestartSec=15
+# Stop the whole cgroup (API server, EngineCore child, tee, readiness waiter), then
+# SIGKILL whatever is left after TimeoutStopSec. An orphaned EngineCore holding VRAM is
+# the failure this guards against.
+KillMode=control-group
+KillSignal=SIGTERM
+TimeoutStopSec=45
+SendSIGKILL=yes
+# Type=exec: "started" means the launcher exec'd. Model load readiness is tracked by the
+# launcher's READY marker and the watchdog's startup grace, not by systemd.
+TimeoutStartSec=120
+
+[Install]
+WantedBy=default.target

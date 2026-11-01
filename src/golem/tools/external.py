@@ -9,15 +9,17 @@ and reports ``NOT_CONFIGURED`` at probe and invoke time, so
 ``ToolRegistry.from_manifest`` keeps calling ``cls()`` with no arguments.
 """
 
+import asyncio
 from abc import ABC, abstractmethod
 from datetime import UTC, datetime
 
 from pydantic import BaseModel
 
+from golem.agent.research.models import Source
 from golem.health.checkable import probe_http_health
 from golem.health.models import HealthReason, HealthState, HealthStatus
 from golem.status import StatusEmitter
-from golem.tools.base import BaseTool, ToolResult
+from golem.tools.base import BaseTool, ToolError, ToolResult
 
 # Fixed re-probe budget for a cached-unavailable tool at invoke time, in seconds.
 REPROBE_TIMEOUT: float = 5.0
@@ -48,11 +50,32 @@ class ExternalTool[ArgsT: BaseModel](BaseTool[ArgsT], ABC):
     # Subclass sets this, e.g. "/healthz" or "/active".
     health_path: str
 
+    max_concurrency: int = 64
+    """Maximum concurrent in-flight calls for this tool, across all callers.
+
+    Tool instances are process singletons shared by every worker, so this bounds
+    total outbound concurrency for the tool. The base default is deliberately
+    non-binding: with ``max_workers: 9`` and a handful of tool calls per turn,
+    observed fan-out cannot reach it. Subclasses that talk to rate-sensitive
+    upstreams override it with a measured value.
+    """
+
+    acquire_timeout: float = 60.0
+    """Seconds to wait for a concurrency permit before failing the call.
+
+    Queue depth is bounded by ``max_workers`` times tool calls per turn, and hold
+    time is bounded by the subclass request timeout, so a permit always becomes
+    available in finite time. This is insurance against the pathological case
+    where every holder runs to timeout, not a routine path.
+    """
+
     def __init__(self, base_url: str | None = None, token: str | None = None) -> None:
         super().__init__()
         self._base_url = base_url
         self._token = token
         self._health = HealthStatus()  # UNKNOWN until first probe
+        # Read through self, not the class, so a subclass override takes effect.
+        self._gate = asyncio.Semaphore(self.max_concurrency)
 
     # ------------------------------------------------------------------
     # HealthCheckable
@@ -95,35 +118,76 @@ class ExternalTool[ArgsT: BaseModel](BaseTool[ArgsT], ABC):
     # ------------------------------------------------------------------
 
     async def execute(self, args: ArgsT, emitter: StatusEmitter) -> ToolResult:
-        """Run the availability gate, then delegate to :meth:`_execute`.
+        """Take a concurrency permit, run the availability gate, then :meth:`_execute`.
+
+        The permit bounds this tool's total outbound concurrency at
+        :attr:`max_concurrency` (see the attribute docstring for why the instance
+        scope is the right one). It is taken before the availability check
+        because :meth:`_ensure_available` issues its own outbound re-probe, so
+        every outbound call this tool makes is covered. A caller that waits
+        longer than :attr:`acquire_timeout` gets a failed result and takes no
+        permit; every other exit path releases in the ``finally``.
 
         Soft results (gate messages, per-call failures, informational empty
         results) are returned as ``success=True`` so the agent reads them as
-        content. Unexpected exceptions propagate to :meth:`BaseTool.run`.
+        content. A :class:`ToolError` raised by :meth:`_execute` is a typed
+        failure: it becomes ``success=False`` with the error's exact message
+        (distinct from a soft result, and without the generic wrapper). Any other
+        unexpected exception propagates to :meth:`BaseTool.run`.
 
         Args:
             args: Validated tool arguments.
             emitter: Status emitter (unused; external tools are status-silent).
 
         Returns:
-            A :class:`ToolResult` wrapping the operation or soft message.
+            A :class:`ToolResult` wrapping the operation text and any citable
+            sources, the soft unavailable message, a typed failure, or the
+            at-capacity failure when no permit became available in time.
         """
-        gate = await self._ensure_available()
-        if gate is not None:
-            return ToolResult(success=True, data=gate)
-        return ToolResult(success=True, data=await self._execute(args))
+        # Acquire sits outside the try/finally on purpose: a timed-out acquire
+        # took no permit, so releasing it would corrupt the count. Timing out the
+        # wait alone (rather than `async with self._gate` inside the timeout)
+        # keeps a cancellation from reaching the tool body.
+        try:
+            async with asyncio.timeout(self.acquire_timeout):
+                await self._gate.acquire()
+        except TimeoutError:
+            return ToolResult(
+                success=False,
+                data="",
+                error=(
+                    f"{self.metadata.name} is at capacity "
+                    f"({self.max_concurrency} concurrent calls); "
+                    f"timed out after {self.acquire_timeout}s waiting for a slot"
+                ),
+            )
+
+        try:
+            gate = await self._ensure_available()
+            if gate is not None:
+                return ToolResult(success=True, data=gate)
+            try:
+                text, sources = await self._execute(args)
+            except ToolError as exc:
+                return ToolResult(success=False, data="", error=exc.message)
+            return ToolResult(success=True, data=text, sources=sources)
+        finally:
+            self._gate.release()
 
     @abstractmethod
-    async def _execute(self, args: ArgsT) -> str:
+    async def _execute(self, args: ArgsT) -> tuple[str, list[Source]]:
         """Perform the actual operation against the external service.
 
         Args:
             args: Validated tool arguments.
 
         Returns:
-            The textual result for the agent. Implementations apply the
-            per-call error handling in :meth:`_mark_unavailable` and return
-            soft message strings on known failures.
+            A ``(text, sources)`` pair: the textual result for the agent and the
+            citable :class:`~golem.agent.research.models.Source` pages the call
+            read. Tools that read no citable page return an empty source list.
+            Implementations apply the per-call error handling in
+            :meth:`_mark_unavailable` and return ``(soft_message, [])`` on known
+            failures, recording a source only on a genuine successful read.
         """
 
     # ------------------------------------------------------------------

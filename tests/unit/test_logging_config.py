@@ -70,3 +70,68 @@ def test_unbound_log_record_has_no_correlation_id(
     output = buffer.getvalue()
     assert "no context here" in output
     assert "correlation_id" not in output
+
+
+def test_trafilatura_noise_is_silenced_and_page_content_never_leaks(
+    restore_logging: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Trafilatura silencing: the extraction loggers are pinned to ERROR, so a
+    WARNING-level line (which leaks fetched page content, e.g. 'missing link
+    attribute: <text>') is dropped and never reaches golem's log output."""
+    buffer = io.StringIO()
+    monkeypatch.setattr(sys, "stdout", buffer)
+
+    # DEBUG for golem's own loggers: the trafilatura pin must be independent.
+    configure_logging("DEBUG")
+
+    assert logging.getLogger("trafilatura").getEffectiveLevel() == logging.ERROR
+    logging.getLogger("trafilatura").warning("missing link attribute: SECRET_PAGE_CONTENT")
+
+    output = buffer.getvalue()
+    assert "SECRET_PAGE_CONTENT" not in output  # page content never leaks via this path
+
+
+def _emit(level: str, log_format: str) -> str:
+    """Configure logging and emit one INFO line, returning the rendered output."""
+    buffer = io.StringIO()
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(sys, "stdout", buffer)
+        configure_logging(level, log_format=log_format)
+        logging.getLogger("golem.llm.client").info("render probe")
+    return buffer.getvalue()
+
+
+def _is_json(output: str) -> bool:
+    """JSON output carries the quoted ``event`` key; the console renderer does not."""
+    return '"event"' in output
+
+
+def test_log_format_json_stays_json_even_at_debug(restore_logging: None) -> None:
+    assert _is_json(_emit("DEBUG", "json"))
+
+
+def test_log_format_console_is_human_readable_even_at_info(restore_logging: None) -> None:
+    output = _emit("INFO", "console")
+    assert not _is_json(output)
+    assert "render probe" in output
+
+
+def test_log_format_auto_tracks_level(restore_logging: None) -> None:
+    # auto: JSON at INFO, console at DEBUG (the legacy coupling, preserved).
+    assert _is_json(_emit("INFO", "auto"))
+    assert not _is_json(_emit("DEBUG", "auto"))
+
+
+def test_third_party_level_is_applied_independently(restore_logging: None) -> None:
+    # Golem at INFO, but the httpcore firehose explicitly opted into at DEBUG.
+    configure_logging("INFO", third_party_level="DEBUG")
+    for name in ("httpx", "httpcore", "uvicorn.access"):
+        assert logging.getLogger(name).level == logging.DEBUG
+
+
+def test_third_party_level_defaults_to_warning(restore_logging: None) -> None:
+    # Even at DEBUG verbosity, third-party loggers stay quiet unless asked.
+    configure_logging("DEBUG")
+    for name in ("httpx", "httpcore", "uvicorn.access"):
+        assert logging.getLogger(name).level == logging.WARNING

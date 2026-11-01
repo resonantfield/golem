@@ -1,0 +1,1115 @@
+"""The supervisor research graph for the research topology (golem-research).
+
+The supervisor runs end to end: decompose the query, dispatch a round of
+isolated workers, assess the findings over bounded rounds, then synthesize a
+cited report. The structure is::
+
+    START -> decompose
+    decompose --answer--> finalize_direct -> END
+    decompose --plan----> run_round
+    run_round -> assess
+    assess --continue---> run_round
+    assess --done-------> synthesize -> END
+
+Nodes are plain async functions with dependency injection via keyword arguments,
+matching the M1 pattern in :mod:`golem.agent.nodes`; the builder wraps each in a
+closure that injects the LangGraph ``writer`` and the closed-over dependencies.
+Every supervisor LLM call routes through the :class:`AdmissionRouter` as the
+``supervisor`` role and increments the run's ``budget_usage``.
+
+Synthesis is cited and the run is continuable: synthesis builds a numbered
+citable set from the findings' sources, instructs inline ``[n]`` citation, guards
+citation integrity with one repair retry, splits used from referenced sources,
+and surfaces gaps. A hard-limit stop (the round cap, the deadline, or the
+supervisor budget) sets ``stopped_on_limit`` and ends the report with a
+deterministic continuation offer; :func:`parse_continuation` detects that offer
+on a follow-up request so the run carries the prior report forward.
+"""
+
+import asyncio
+import logging
+from collections.abc import Callable, Coroutine, Iterable
+from typing import Any
+
+from langchain_core.messages import AIMessage, BaseMessage, HumanMessage
+from langgraph.checkpoint.memory import MemorySaver
+from langgraph.graph import END, StateGraph
+from langgraph.types import StreamWriter
+from pydantic import TypeAdapter, ValidationError
+from uuid_utils import uuid7
+
+from golem.agent.research.citations import (
+    NumberedSource,
+    build_numbered_sources,
+    find_invalid_citations,
+    render_sources_section,
+    split_used_referenced,
+    strip_invalid_citations,
+)
+from golem.agent.research.models import (
+    AssessDecision,
+    ContinueResearch,
+    DirectAnswer,
+    Finding,
+    FindingStatus,
+    FinishResearch,
+    ResearchDecision,
+    ResearchPlan,
+    Source,
+    SubtaskSpec,
+)
+from golem.agent.research.prompts import (
+    assess_messages,
+    decompose_messages,
+    synthesize_messages,
+    synthesize_repair_messages,
+)
+from golem.agent.research.state import ResearchState
+
+# These two parsers are shared with the worker boundary; reuse them so the
+# supervisor and the workers tolerate fenced or prose-wrapped JSON identically.
+from golem.agent.research.worker import (
+    _extract_json_object,
+    _message_text,
+    build_research_worker,
+    run_worker,
+)
+from golem.agent.state import BudgetUsage
+from golem.config import ResearchLimits, ResearchRoleBudget, TopologyConfig
+from golem.exceptions import (
+    BackendsExhaustedError,
+    ConfigurationError,
+    DeadlineExceededError,
+    LLMClientError,
+)
+from golem.llm.admission import AdmissionRouter
+from golem.llm.models import TokenUsage
+from golem.status import StatusEmitter, StreamingStatusEmitter
+from golem.tools.provenance import SourceOrigin
+from golem.tools.registry import ToolRegistry
+from golem.urls import extract_urls
+
+logger = logging.getLogger(__name__)
+
+# Discriminated-union adapters for the two supervisor decisions.
+_RESEARCH_DECISION: TypeAdapter[DirectAnswer | ResearchPlan] = TypeAdapter(ResearchDecision)
+_ASSESS_DECISION: TypeAdapter[ContinueResearch | FinishResearch] = TypeAdapter(AssessDecision)
+
+# Synthesis is the wrap-up, not part of the bounded research iteration. It is
+# deadline-exempt: its calls pass deadline=None so the admission layer waits for a
+# slot under its own fixed window instead of an already-expired run remainder (a
+# deadline or budget stop routes here with the run deadline passed). The report
+# must always be produced.
+
+# While a (streaming) synthesis call runs, re-emit the synthesis status at most
+# this often so the SSE stream never sits silent through a multi-minute report.
+_SYNTHESIS_HEARTBEAT_SECONDS: float = 15.0
+
+# Runaway-generation caps for supervisor calls, sized as backstops far above
+# healthy behavior, not as tight budgets. Healthy generations observed across the
+# campaign: decompose/assess ~1-5K tokens including thinking; synthesize up to
+# ~11K. A length-stop on any of these parses whatever arrived (the tolerant paths
+# already exist) rather than erroring; the caps only bound a runaway (one repair
+# generated for ~887s until the run deadline killed it).
+_DECOMPOSE_ASSESS_MAX_TOKENS: int = 8192
+_SUPERVISOR_REPAIR_MAX_TOKENS: int = 3072
+_SYNTHESIZE_MAX_TOKENS: int = 16384
+
+# How much of an unparseable supervisor reply to log so the model's actual
+# output is finally visible when the decompose/assess parse lottery hits.
+_RAW_TEXT_LOG_CHARS: int = 500
+
+# Leads the modelless terminal report when synthesis is unreachable after a retry.
+_SYNTHESIS_DEGRADED_PREAMBLE = (
+    "Note: this report could not be generated by the report-writing model, which "
+    "was unreachable after a retry. The findings gathered during this run are "
+    "compiled below directly, without model synthesis or inline citations."
+)
+
+# The recognizable marker that ends a continuation offer. It is appended in
+# plain text (not by the model) to every limit-stopped report, and detected on
+# the prior assistant turn to seed a continuation (see _seed_research_state). It
+# is non-numeric, so it never collides with an inline [n] citation marker.
+CONTINUATION_MARKER = "[golem:continue]"
+
+# Stop-reason phrases. The continuation footer and the modelless preamble
+# draw from this one source (via state["stop_reason"]), so they never disagree
+# the way the old constant footer did (it always said "round cap, time budget, or
+# call budget" even when synthesis had degraded because the model was unreachable).
+_STOP_ROUND_CAP = "the round cap was reached"
+_STOP_DEADLINE = "the time budget ran out"
+_STOP_LOW_CLOCK = "the time budget was nearly spent"
+_STOP_BUDGET = "the supervisor call budget was spent"
+_STOP_STEP_FAILURE = "a supervisor step failed"
+_STOP_MODEL_UNREACHABLE = "the report-writing model was unreachable after a retry"
+
+# Below this much remaining wall clock, a new round is not worth dispatching (it
+# would deadline-stop mid-flight and waste a call); assess routes to synthesize
+# instead.
+_DISPATCH_FLOOR_SECONDS: float = 120.0
+
+# Fed back to the supervisor on a parse failure so it can repair its decision.
+_SUPERVISOR_REPAIR_INSTRUCTION = (
+    "Your previous answer could not be parsed as the required JSON object. Reply "
+    "with ONLY a single corrected JSON object matching the schema you were given "
+    "and nothing else: no prose, no code fence, no extra keys."
+)
+
+# Used when decompose cannot be parsed even after one repair: degrade rather than
+# crash the run. Honest about the internal cause: the prompt is not blamed,
+# since it may have succeeded on prior runs; the fault is a parse failure.
+_DECOMPOSE_FALLBACK = (
+    "I hit an internal problem planning this research (the planning model's "
+    "response could not be parsed twice). Please resubmit; if this recurs, the "
+    "logs have details."
+)
+
+# Used when decompose degrades on a transport/admission failure (not a parse
+# failure), so the message names the real cause rather than a parse.
+_DECOMPOSE_TRANSPORT_FALLBACK = (
+    "I hit an internal problem reaching the planning model. Please resubmit; if "
+    "this recurs, the logs have details."
+)
+
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+
+
+def _supervisor_emitter(writer: StreamWriter, correlation_id: str) -> StatusEmitter:
+    """Build the supervisor status emitter labelled ``Supervisor``."""
+    return StreamingStatusEmitter(
+        writer=writer,
+        agent_name="Supervisor",
+        agent_role="supervisor",
+        correlation_id=correlation_id,
+    )
+
+
+def parse_continuation(messages: list[BaseMessage]) -> str | None:
+    """Return the prior report to carry forward, if this is a continuation.
+
+    A continuation is detected from the request's message history: the most
+    recent assistant turn carrying :data:`CONTINUATION_MARKER` is a limit-stopped
+    report the user chose to continue. Thread identity is per-request (the
+    ``thread_id`` is the correlation id), so no checkpoint persists across turns;
+    the resent history is the only signal. The carried-forward text is the report
+    with its trailing continuation offer stripped, so the boilerplate does not
+    accumulate across continuations.
+
+    Args:
+        messages: The converted request messages (full conversation history).
+
+    Returns:
+        The prior report to carry forward, or ``None`` when the latest assistant
+        turn is absent, carries no marker (a fresh research run), or leaves no
+        report body once the offer is stripped.
+    """
+    for message in reversed(messages):
+        if isinstance(message, AIMessage):
+            text = _message_text(message)
+            if CONTINUATION_MARKER not in text:
+                return None
+            body = text[: text.rfind(CONTINUATION_MARKER)].rstrip()
+            if body.endswith("---"):
+                body = body[: -len("---")].rstrip()
+            return body or None
+    return None
+
+
+def _continuation_offer(reason: str) -> str:
+    """Return the continuation offer naming the real stop reason.
+
+    Ends with :data:`CONTINUATION_MARKER` so a follow-up turn is detectable, and
+    interpolates ``reason`` so the footer states why the run actually stopped
+    instead of a fixed guess.
+
+    Args:
+        reason: A short phrase naming why the run stopped.
+
+    Returns:
+        The continuation-offer text to append to a report.
+    """
+    return (
+        f"{CONTINUATION_MARKER} This research run stopped ({reason}), so the "
+        "findings above may be incomplete. To pick up where this left off and "
+        "close the remaining gaps, reply with what you would like investigated "
+        'next (or simply "continue").'
+    )
+
+
+def research_user_urls(query: str, carry_forward: str | None) -> list[str]:
+    """Return the URLs a research run should attribute to the user.
+
+    Taken from the user's own text, never from anything the supervisor wrote: the
+    supervisor may paraphrase or drop a link, and a user-supplied URL must
+    classify as ``USER`` regardless.
+
+    ``carry_forward`` is included because a continuation seed keeps only the
+    latest human turn (the approval message) and carries the prior report
+    separately. Without this, a URL the user pasted in their first message would
+    look model-originated on the continuation. It closes the case whenever the
+    URL survived into the report text.
+
+    Args:
+        query: The latest human turn.
+        carry_forward: The prior run's report on a continuation, else ``None``.
+
+    Returns:
+        The URLs to seed the provenance registry with, deduplicated in order.
+    """
+    urls = extract_urls(query)
+    if carry_forward:
+        seen = set(urls)
+        urls.extend(url for url in extract_urls(carry_forward) if url not in seen)
+    return urls
+
+
+def _latest_query(messages: list[BaseMessage]) -> str:
+    """Return the most recent human turn as the research query.
+
+    Args:
+        messages: The run's message log.
+
+    Returns:
+        The latest ``HumanMessage`` content, or the last message's text as a
+        fallback, or ``""`` when there are no messages.
+    """
+    for message in reversed(messages):
+        if isinstance(message, HumanMessage):
+            return _message_text(message)
+    return _message_text(messages[-1]) if messages else ""
+
+
+def _add_supervisor_usage(usage: BudgetUsage, calls: int, tokens: int) -> BudgetUsage:
+    """Return ``usage`` advanced by ``calls`` supervisor LLM calls and ``tokens``."""
+    return {
+        "llm_calls": usage["llm_calls"] + calls,
+        "tool_calls": usage["tool_calls"],
+        "total_tokens": usage["total_tokens"] + tokens,
+    }
+
+
+def _supervisor_budget_spent(usage: BudgetUsage, budget: ResearchRoleBudget) -> bool:
+    """Return whether the supervisor has spent its LLM-call or token budget."""
+    return (
+        usage["llm_calls"] >= budget.max_llm_calls
+        or usage["total_tokens"] >= budget.max_total_tokens
+    )
+
+
+# The supervisor-step failures contained the way run_worker contains a worker's:
+# a transport/admission failure costs one step, never the run.
+_SUPERVISOR_STEP_FAILURES = (DeadlineExceededError, BackendsExhaustedError, LLMClientError)
+
+
+def _log_step_degraded(step: str, exc: Exception, round_no: int) -> None:
+    """Emit the structured 'supervisor step degraded' event (worker-stopping shape).
+
+    Args:
+        step: The supervisor step that degraded (``"decompose"`` or ``"assess"``).
+        exc: The contained transport/admission failure.
+        round_no: The current round number, for the log payload.
+    """
+    logger.info(
+        "supervisor step degraded",
+        extra={"step": step, "error_type": type(exc).__name__, "round": round_no},
+    )
+
+
+def _finding_census(findings: list[Finding]) -> str:
+    """Render the round's finding counts, naming every status.
+
+    Shape ``"N ok, M partial, K empty, E errored"``, omitting zero-count
+    categories so no finding is left unaccounted (a lone errored finding reads
+    "1 errored", not "0 ok, 0 partial"). Empty when there are no findings.
+
+    Args:
+        findings: The round's findings.
+
+    Returns:
+        The comma-joined census, or ``""`` when there are no findings.
+    """
+    counts = [
+        ("ok", sum(1 for f in findings if f.status is FindingStatus.OK)),
+        ("partial", sum(1 for f in findings if f.status is FindingStatus.PARTIAL)),
+        ("empty", sum(1 for f in findings if f.status is FindingStatus.EMPTY)),
+        ("errored", sum(1 for f in findings if f.status is FindingStatus.ERRORED)),
+    ]
+    return ", ".join(f"{n} {label}" for label, n in counts if n)
+
+
+def _origin_counts(sources: Iterable[Source]) -> dict[str, int]:
+    """Count sources by how their URL was obtained, as structured log fields.
+
+    The ``sources_model`` count is the fabrication signal: URLs a worker produced
+    from nothing, having neither searched for them nor followed a link. Counting
+    only; nothing gates on the result and nothing aggregates across runs.
+
+    Args:
+        sources: The sources to tally.
+
+    Returns:
+        ``sources_total`` plus one ``sources_<origin>`` key per
+        :class:`~golem.tools.provenance.SourceOrigin` member, zeros included so
+        the field set is stable across log lines.
+    """
+    counts = {f"sources_{origin.value}": 0 for origin in SourceOrigin}
+    total = 0
+    for source in sources:
+        counts[f"sources_{source.origin.value}"] += 1
+        total += 1
+    return {"sources_total": total, **counts}
+
+
+def _cap_subtasks(subtasks: list[SubtaskSpec], max_workers: int) -> list[SubtaskSpec]:
+    """Trim a subtask list to the ``max_workers`` breadth cap, logging any trim.
+
+    The cap is config-driven and deferred to parse time here (it is not enforced
+    in the model). Trimming is preferred over rejection so a slightly oversized
+    plan still runs rather than forcing another supervisor round.
+
+    Args:
+        subtasks: The subtasks the supervisor proposed.
+        max_workers: The breadth cap.
+
+    Returns:
+        The subtasks, trimmed to at most ``max_workers`` entries.
+    """
+    if len(subtasks) > max_workers:
+        logger.warning(
+            "plan exceeds max_workers; trimming",
+            extra={"proposed": len(subtasks), "max_workers": max_workers},
+        )
+        return subtasks[:max_workers]
+    return subtasks
+
+
+async def _decide[DecisionT](
+    validate: Callable[[str], DecisionT],
+    messages: list[BaseMessage],
+    *,
+    admission: AdmissionRouter,
+    deadline: float,
+    max_tokens: int,
+    repair_max_tokens: int,
+) -> tuple[DecisionT | None, int, int]:
+    """Run one supervisor decision call, repairing once on a parse failure.
+
+    The validator is a bound ``TypeAdapter.validate_json`` (passed as a callable
+    so its covariant return type infers cleanly, unlike the invariant adapter).
+    Both calls carry a runaway cap, and every parse/repair failure logs the
+    stripped-but-unparseable text truncated to :data:`_RAW_TEXT_LOG_CHARS` so
+    the model's actual output is visible (llama-server logs no request body).
+
+    Args:
+        validate: Parses a JSON string into the decision model, raising
+            ``ValidationError``/``ValueError`` on a bad reply.
+        messages: The decision call's messages (system plus framing).
+        admission: The admission router; the call is placed as ``supervisor``.
+        deadline: The run's wall-clock deadline, bounding the slot wait.
+        max_tokens: Runaway cap for the initial decision call.
+        repair_max_tokens: Runaway cap for the (smaller) repair call.
+
+    Returns:
+        A ``(decision, calls, tokens)`` triple. ``decision`` is ``None`` when both
+        the initial parse and the single repair failed; ``calls`` is the number of
+        supervisor LLM calls made (1 or 2); ``tokens`` is their summed token usage.
+    """
+    ai_message, usage = await admission.chat(
+        "supervisor", list(messages), deadline=deadline, max_tokens=max_tokens
+    )
+    total_tokens = usage.total_tokens
+    text = _message_text(ai_message)
+    try:
+        return validate(_extract_json_object(text)), 1, total_tokens
+    except (ValidationError, ValueError):
+        logger.warning(
+            "supervisor decision failed to parse; attempting one repair",
+            extra={"raw_text": text[:_RAW_TEXT_LOG_CHARS]},
+        )
+
+    repair_messages: list[BaseMessage] = [
+        *messages,
+        AIMessage(content=text),
+        HumanMessage(content=_SUPERVISOR_REPAIR_INSTRUCTION),
+    ]
+    ai_repair, usage_repair = await admission.chat(
+        "supervisor",
+        repair_messages,
+        deadline=deadline,
+        temperature=0.0,
+        max_tokens=repair_max_tokens,
+    )
+    total_tokens += usage_repair.total_tokens
+    repair_text = _message_text(ai_repair)
+    try:
+        repaired = validate(_extract_json_object(repair_text))
+    except (ValidationError, ValueError):
+        logger.warning(
+            "supervisor decision repair failed",
+            extra={"raw_text": repair_text[:_RAW_TEXT_LOG_CHARS]},
+        )
+        return None, 2, total_tokens
+    return repaired, 2, total_tokens
+
+
+# ---------------------------------------------------------------------------
+# Nodes (DI via kwargs; the builder closes over the dependencies)
+# ---------------------------------------------------------------------------
+
+
+async def decompose(
+    state: ResearchState,
+    *,
+    admission: AdmissionRouter,
+    limits: ResearchLimits,
+    emitter: StatusEmitter,
+) -> dict[str, Any]:  # noqa: ANN401 -- LangGraph partial-state update
+    """Decide whether to answer directly or plan a research round.
+
+    A :class:`DirectAnswer` stores the answer in ``report`` and leaves ``plan``
+    unset so routing goes to ``finalize_direct``; a :class:`ResearchPlan` is
+    capped to ``max_workers`` and stored so routing goes to ``run_round``. An
+    unparseable decision degrades to a direct fallback answer.
+
+    Args:
+        state: The current research state.
+        admission: The admission router for the supervisor call.
+        limits: The research topology's nested limits.
+        emitter: The supervisor status emitter.
+
+    Returns:
+        A partial state update setting ``plan``/``report`` and ``budget_usage``.
+    """
+    await emitter.emit("thinking", "Deciding whether to answer directly or plan research.")
+    query = _latest_query(state["messages"])
+    messages = decompose_messages(
+        query,
+        state["golem_md"],
+        max_workers=limits.max_workers,
+        carry_forward=state["carry_forward"],
+    )
+    try:
+        decision, calls, tokens = await _run_with_heartbeat(
+            _decide(
+                _RESEARCH_DECISION.validate_json,
+                messages,
+                admission=admission,
+                deadline=state["deadline"],
+                max_tokens=_DECOMPOSE_ASSESS_MAX_TOKENS,
+                repair_max_tokens=_SUPERVISOR_REPAIR_MAX_TOKENS,
+            ),
+            emitter,
+            event_type="thinking",
+            summary="Planning the research",
+        )
+    except _SUPERVISOR_STEP_FAILURES as exc:
+        # Contain a transport/admission failure the way run_worker does: degrade
+        # to a direct fallback answer rather than propagating and killing the run.
+        _log_step_degraded("decompose", exc, state["round"])
+        return {
+            "plan": None,
+            "direct": True,
+            "report": _DECOMPOSE_TRANSPORT_FALLBACK,
+            "budget_usage": state["budget_usage"],
+        }
+    usage = _add_supervisor_usage(state["budget_usage"], calls, tokens)
+
+    if decision is None:
+        logger.warning("decompose could not be parsed; degrading to a direct answer")
+        return {"plan": None, "direct": True, "report": _DECOMPOSE_FALLBACK, "budget_usage": usage}
+    if isinstance(decision, DirectAnswer):
+        await emitter.emit("speaking", "Answering directly; no research needed.")
+        return {"plan": None, "direct": True, "report": decision.answer, "budget_usage": usage}
+
+    subtasks = _cap_subtasks(decision.subtasks, limits.max_workers)
+    plan = ResearchPlan(plan=decision.plan, subtasks=subtasks)
+    await emitter.emit("delegating", f"Planned {len(subtasks)} subtask(s).")
+    return {"plan": plan, "budget_usage": usage}
+
+
+async def run_round(
+    state: ResearchState,
+    *,
+    worker: Any,  # noqa: ANN401 -- the compiled worker graph from build_research_worker
+    admission: AdmissionRouter,
+    writer: StreamWriter,
+    limits: ResearchLimits,
+) -> dict[str, Any]:  # noqa: ANN401 -- LangGraph partial-state update
+    """Dispatch one round of workers and barrier on their findings.
+
+    Each subtask in the current plan is given a fresh UUID7 at dispatch and run
+    through :func:`run_worker` with the run's deadline, correlation id, golem.md,
+    and a writer threaded through config so worker status reaches the run's
+    stream. The workers are gathered with ``return_exceptions=True``: a straggler
+    exception that escaped ``run_worker``'s own containment becomes an errored
+    Finding so one worker can never fail the round.
+
+    Args:
+        state: The current research state (must carry a plan).
+        worker: The compiled worker graph reused across rounds.
+        admission: The admission router (passed to workers for repair calls).
+        writer: The run's status writer, threaded to each worker.
+        limits: The research topology's nested limits; the worker call budget
+            sizes each worker's recursion_limit.
+
+    Returns:
+        A partial state update appending ``findings`` and incrementing ``round``.
+    """
+    emitter = _supervisor_emitter(writer, state["correlation_id"])
+    plan = state["plan"]
+    if plan is None:
+        logger.error("run_round reached without a plan")
+        return {"round": state["round"] + 1}
+
+    round_no = state["round"] + 1
+    dispatched: list[tuple[SubtaskSpec, str]] = [(st, str(uuid7())) for st in plan.subtasks]
+    await emitter.emit(
+        "delegating", f"Dispatching {len(dispatched)} researcher(s) for round {round_no}."
+    )
+
+    # Resolved once per round and handed to every worker, which installs it in
+    # its own provenance registry.
+    user_urls = research_user_urls(_latest_query(state["messages"]), state["carry_forward"])
+
+    tasks = [
+        run_worker(
+            subtask,
+            subtask_id,
+            worker=worker,
+            admission=admission,
+            deadline=state["deadline"],
+            correlation_id=state["correlation_id"],
+            project_context=state["golem_md"] or None,
+            status_writer=writer,
+            worker_max_llm_calls=limits.worker.max_llm_calls,
+            user_urls=user_urls,
+            finalize_settings=limits.finalize,
+        )
+        for subtask, subtask_id in dispatched
+    ]
+    results = await asyncio.gather(*tasks, return_exceptions=True)
+
+    findings: list[Finding] = []
+    for (subtask, subtask_id), result in zip(dispatched, results, strict=True):
+        if isinstance(result, Finding):
+            findings.append(result)
+            continue
+        # An exception that escaped run_worker's own containment (e.g. an
+        # uncontained tool error, a programming error, or a cancellation) lands
+        # here. Log its type, message, and traceback so this errored Finding is
+        # diagnosable; the round still completes.
+        logger.warning(
+            "worker raised past run_worker containment; recording an errored finding",
+            extra={
+                "correlation_id": state["correlation_id"],
+                "subtask_id": subtask_id,
+                "error_type": type(result).__name__,
+            },
+            exc_info=result,
+        )
+        findings.append(
+            Finding(
+                subtask_id=subtask_id,
+                subtask=subtask.objective,
+                content="",
+                sources=[],
+                status=FindingStatus.ERRORED,
+                uncovered=[],
+            )
+        )
+
+    logger.info(
+        "round source provenance",
+        extra={
+            "correlation_id": state["correlation_id"],
+            "round": round_no,
+            **_origin_counts(source for finding in findings for source in finding.sources),
+        },
+    )
+
+    census = _finding_census(findings)
+    summary = f"Round {round_no} complete: {len(findings)} finding(s)"
+    summary = f"{summary}, {census}." if census else f"{summary}."
+    await emitter.emit("synthesizing", summary)
+    return {"findings": findings, "round": round_no}
+
+
+async def assess(
+    state: ResearchState,
+    *,
+    admission: AdmissionRouter,
+    limits: ResearchLimits,
+    emitter: StatusEmitter,
+) -> dict[str, Any]:  # noqa: ANN401 -- LangGraph partial-state update
+    """Decide whether to run another round or synthesize, behind hard guards.
+
+    The hard guards run first and give the model no vote past the bounds: the
+    round cap, the wall-clock deadline, and the supervisor budget each route
+    straight to synthesize. All three are hard-limit stops, so each sets
+    ``stopped_on_limit``, which drives the continuation offer at synthesis. Only a
+    model-chosen finish (FinishResearch) leaves the flag False. Otherwise the
+    supervisor weighs the findings and either continues with a new capped plan or
+    finishes. An unparseable assess decision finishes (bias to done).
+
+    Args:
+        state: The current research state.
+        admission: The admission router for the supervisor call.
+        limits: The research topology's nested limits.
+        emitter: The supervisor status emitter.
+
+    Returns:
+        A partial state update setting ``plan`` (and ``stopped_on_limit`` /
+        ``budget_usage`` as applicable).
+    """
+    if state["round"] >= limits.max_rounds:
+        await emitter.emit("synthesizing", f"Round cap ({limits.max_rounds}) reached.")
+        return {"plan": None, "stopped_on_limit": True, "stop_reason": _STOP_ROUND_CAP}
+    remaining = state["deadline"] - asyncio.get_running_loop().time()
+    if remaining <= 0:
+        await emitter.emit("synthesizing", "Wall-clock deadline reached; synthesizing.")
+        return {"plan": None, "stopped_on_limit": True, "stop_reason": _STOP_DEADLINE}
+    if remaining < _DISPATCH_FLOOR_SECONDS:
+        # Too little wall clock left to finish another round; do not dispatch
+        # workers that would deadline-stop mid-flight and waste calls.
+        await emitter.emit(
+            "synthesizing",
+            f"Under {int(_DISPATCH_FLOOR_SECONDS)}s of wall clock remaining; "
+            "synthesizing instead of another round.",
+        )
+        return {"plan": None, "stopped_on_limit": True, "stop_reason": _STOP_LOW_CLOCK}
+    if _supervisor_budget_spent(state["budget_usage"], limits.supervisor):
+        await emitter.emit("synthesizing", "Supervisor budget spent; synthesizing.")
+        return {"plan": None, "stopped_on_limit": True, "stop_reason": _STOP_BUDGET}
+
+    await emitter.emit("thinking", "Assessing the findings gathered so far.")
+    query = _latest_query(state["messages"])
+    messages = assess_messages(
+        query, state["findings"], state["golem_md"], max_workers=limits.max_workers
+    )
+    try:
+        decision, calls, tokens = await _run_with_heartbeat(
+            _decide(
+                _ASSESS_DECISION.validate_json,
+                messages,
+                admission=admission,
+                deadline=state["deadline"],
+                max_tokens=_DECOMPOSE_ASSESS_MAX_TOKENS,
+                repair_max_tokens=_SUPERVISOR_REPAIR_MAX_TOKENS,
+            ),
+            emitter,
+            event_type="thinking",
+            summary="Assessing findings",
+        )
+    except _SUPERVISOR_STEP_FAILURES as exc:
+        # Contain a transport/admission failure: route to synthesize with the
+        # limit flag set. An assess failure costs one planning round, never the
+        # run; the flag drives the continuation offer.
+        _log_step_degraded("assess", exc, state["round"])
+        return {"plan": None, "stopped_on_limit": True, "stop_reason": _STOP_STEP_FAILURE}
+    usage = _add_supervisor_usage(state["budget_usage"], calls, tokens)
+
+    if isinstance(decision, ContinueResearch):
+        subtasks = _cap_subtasks(decision.subtasks, limits.max_workers)
+        await emitter.emit("delegating", f"Continuing research with {len(subtasks)} subtask(s).")
+        return {"plan": ResearchPlan(plan=decision.plan, subtasks=subtasks), "budget_usage": usage}
+
+    # FinishResearch, or an unparseable decision (after the one repair): bias to
+    # done. An unparseable decision is treated as a clean finish, not a hard-limit
+    # stop, so it does not set stopped_on_limit: the run completed its rounds and a
+    # garbled assess reply is not a reason to offer continuation.
+    await emitter.emit("synthesizing", "Findings are sufficient; synthesizing.")
+    return {"plan": None, "budget_usage": usage}
+
+
+async def _run_with_heartbeat[T](
+    coro: Coroutine[Any, Any, T],
+    emitter: StatusEmitter,
+    *,
+    event_type: str,
+    summary: str,
+) -> T:
+    """Await ``coro``, emitting a throttled status heartbeat while it runs.
+
+    The supervisor calls stream internally (section 1), so a multi-minute
+    generation would otherwise leave the SSE stream silent. While awaiting the
+    call, re-emit ``summary`` at most every :data:`_SYNTHESIS_HEARTBEAT_SECONDS`.
+    (Implementation latitude: a timer while awaiting the streaming call, rather
+    than a per-delta callback threaded through the client; the observable contract
+    -- a heartbeat at least every interval during a long generation -- is
+    identical and stays in the graph layer. Repeated identical beats are collapsed
+    to SSE keepalives downstream, D4.)
+
+    Args:
+        coro: The awaitable to run to completion (a supervisor call).
+        emitter: The supervisor status emitter for the heartbeat.
+        event_type: The status event type for the heartbeat.
+        summary: The heartbeat text, re-emitted on each throttle tick.
+
+    Returns:
+        The result of ``coro``.
+    """
+    task = asyncio.ensure_future(coro)
+    try:
+        while not task.done():
+            done, _pending = await asyncio.wait({task}, timeout=_SYNTHESIS_HEARTBEAT_SECONDS)
+            if not done:
+                await emitter.emit(event_type, summary)
+        return await task
+    except asyncio.CancelledError:
+        task.cancel()
+        raise
+
+
+async def _synthesis_call_with_heartbeat(
+    admission: AdmissionRouter,
+    emitter: StatusEmitter,
+    messages: list[BaseMessage],
+    *,
+    temperature: float = 0.7,
+    max_tokens: int,
+) -> tuple[AIMessage, TokenUsage]:
+    """Run one deadline-exempt synthesis call, emitting a throttled heartbeat.
+
+    Deadline-exempt (``deadline=None``) and runaway-capped by ``max_tokens``.
+
+    Args:
+        admission: The admission router; the call is placed as ``supervisor``.
+        emitter: The supervisor status emitter for the heartbeat.
+        messages: The synthesis (or repair) messages.
+        temperature: Sampling temperature.
+        max_tokens: The synthesis runaway cap.
+
+    Returns:
+        The ``(AIMessage, TokenUsage)`` from the call.
+    """
+    return await _run_with_heartbeat(
+        admission.chat(
+            "supervisor", messages, deadline=None, temperature=temperature, max_tokens=max_tokens
+        ),
+        emitter,
+        event_type="synthesizing",
+        summary="Writing the research report.",
+    )
+
+
+async def _synthesize_with_retry(
+    admission: AdmissionRouter,
+    emitter: StatusEmitter,
+    messages: list[BaseMessage],
+) -> tuple[AIMessage, TokenUsage, int] | None:
+    """Run the synthesis call with one retry; return the result or ``None``.
+
+    Each attempt is a fresh deadline-exempt streaming call with a heartbeat. Any
+    admission/client failure (a stall included, since :class:`LLMStallError` is an
+    :class:`LLMClientError`) is contained. Returns ``(message, usage, calls)`` on
+    success, or ``None`` when both attempts failed, signaling the modelless
+    fallback so the node never raises.
+
+    Args:
+        admission: The admission router.
+        emitter: The supervisor status emitter.
+        messages: The synthesis messages.
+
+    Returns:
+        ``(AIMessage, TokenUsage, calls_made)`` on success, else ``None``.
+    """
+    last_exc: Exception | None = None
+    for attempt in (1, 2):
+        try:
+            ai_message, usage = await _synthesis_call_with_heartbeat(
+                admission, emitter, messages, max_tokens=_SYNTHESIZE_MAX_TOKENS
+            )
+            return ai_message, usage, attempt
+        except (BackendsExhaustedError, DeadlineExceededError, LLMClientError) as exc:
+            last_exc = exc
+            logger.warning(
+                "synthesis call failed",
+                extra={"attempt": attempt, "error_type": type(exc).__name__},
+            )
+    logger.error(
+        "synthesis unreachable after retry; rendering a modelless report",
+        extra={"error_type": type(last_exc).__name__ if last_exc else None},
+    )
+    return None
+
+
+def _build_modelless_report(findings: list[Finding], numbered: list[NumberedSource]) -> str:
+    """Build a terminal report from the findings alone, without calling the model.
+
+    Used when synthesis is unreachable after a retry. Compiles each finding's
+    content under its subtask heading, surfaces open gaps and empty/errored
+    subtasks, and lists every gathered source via the same citation helper as
+    normal synthesis (all as consulted, since there is no model text to cite
+    from). Leads with an honest degradation preamble and always appends the
+    continuation offer, since a modelless degradation is itself a reason to
+    continue. With PR-1 landed the findings carry real content, so this is a
+    genuinely useful document rather than a stub.
+
+    Args:
+        findings: The findings accumulated across the run.
+        numbered: The numbered, deduped citable source set.
+
+    Returns:
+        The complete modelless report text.
+    """
+    parts: list[str] = [_SYNTHESIS_DEGRADED_PREAMBLE]
+    for finding in findings:
+        heading = f"## {finding.subtask}"
+        if finding.content:
+            parts.append(f"{heading}\n\n{finding.content}")
+        else:
+            parts.append(
+                f"{heading}\n\n(No usable content was gathered for this subtask: "
+                f"{finding.status.value}.)"
+            )
+        if finding.uncovered:
+            parts.append("Open gaps: " + "; ".join(finding.uncovered))
+    sources_section = render_sources_section(numbered)
+    if sources_section:
+        parts.append(sources_section)
+    # The footer names the same stop reason as the preamble: the model was
+    # unreachable, not whatever limit may also have been in play.
+    return "\n\n".join(parts) + f"\n\n{_continuation_offer(_STOP_MODEL_UNREACHABLE)}"
+
+
+async def synthesize(
+    state: ResearchState,
+    *,
+    admission: AdmissionRouter,
+    emitter: StatusEmitter,
+) -> dict[str, Any]:  # noqa: ANN401 -- LangGraph partial-state update
+    """Write the cited report from the findings and return it as the answer.
+
+    Builds the numbered, deduped citable set from all findings' sources and
+    instructs inline ``[n]`` citation only from it. The synthesis call is
+    deadline-exempt and streams with a heartbeat, and it is bounded by a failure
+    ladder: on any admission/client failure (a stall included) it retries once,
+    and on a second failure it degrades to a modelless report built directly from
+    the findings. Synthesize never raises out of the node. On success the
+    integrity guard checks every ``[n]`` resolves to the set; an unresolved
+    citation gets one repair retry (itself contained), and any marker still
+    dangling is stripped so the report never ships a citation that points
+    nowhere. The used/referenced split is then computed from the report text, the
+    sources section is appended, and on a hard-limit stop the deterministic
+    continuation offer is appended last.
+
+    Args:
+        state: The current research state.
+        admission: The admission router for the supervisor call.
+        emitter: The supervisor status emitter.
+
+    Returns:
+        A partial state update setting ``report``, the final ``messages``, and
+        ``budget_usage``.
+    """
+    await emitter.emit("synthesizing", "Writing the research report.")
+    query = _latest_query(state["messages"])
+    findings = state["findings"]
+    numbered = build_numbered_sources(findings)
+    valid = {ns.number for ns in numbered}
+    logger.info(
+        "citable source provenance",
+        extra={
+            "correlation_id": state["correlation_id"],
+            **_origin_counts(ns.source for ns in numbered),
+        },
+    )
+
+    messages = synthesize_messages(query, findings, numbered, state["golem_md"])
+    attempt = await _synthesize_with_retry(admission, emitter, messages)
+    if attempt is None:
+        # Both attempts failed: degrade to a modelless terminal report. No model
+        # tokens were produced, so the supervisor budget is unchanged.
+        report = _build_modelless_report(findings, numbered)
+        return {
+            "report": report,
+            "messages": [AIMessage(content=report)],
+            "budget_usage": state["budget_usage"],
+        }
+
+    ai_message, token_usage, calls = attempt
+    report = _message_text(ai_message)
+    tokens = token_usage.total_tokens
+
+    # Integrity guard: one repair retry on an unresolved citation, then strip any
+    # marker that still dangles so the report never ships a dead citation. The
+    # repair call is itself contained: a failure there degrades to stripping, not
+    # a raise.
+    invalid = find_invalid_citations(report, valid)
+    if invalid:
+        logger.warning(
+            "synthesis emitted unresolved citations; one repair retry",
+            extra={"invalid": sorted(invalid)},
+        )
+        repair_messages = synthesize_repair_messages(messages, report, invalid, valid)
+        try:
+            repair_message, repair_usage = await _synthesis_call_with_heartbeat(
+                admission,
+                emitter,
+                repair_messages,
+                temperature=0.0,
+                max_tokens=_SYNTHESIZE_MAX_TOKENS,
+            )
+            report = _message_text(repair_message)
+            calls += 1
+            tokens += repair_usage.total_tokens
+        except (BackendsExhaustedError, DeadlineExceededError, LLMClientError) as exc:
+            logger.warning(
+                "citation repair call failed; stripping dangling markers instead",
+                extra={"error_type": type(exc).__name__},
+            )
+        if find_invalid_citations(report, valid):
+            logger.warning("citations still unresolved after repair; stripping dangling markers")
+            report = strip_invalid_citations(report, valid)
+
+    # Only the cited half is rendered: a gathered-but-uncited page backed no
+    # claim. When nothing survived as a citation (the model cited none, or the
+    # integrity guard stripped the last marker), the body is in the same state as
+    # a modelless report, so fall back to listing everything rather than shipping
+    # a report with no sources at all. Everything in the numbered set has already
+    # survived rejection, so that fallback is real pages, not error pages.
+    used, _uncited = split_used_referenced(report, numbered)
+    sources_section = render_sources_section(used or numbered)
+    if sources_section:
+        report = f"{report}\n\n{sources_section}"
+    if state["stopped_on_limit"]:
+        reason = state.get("stop_reason") or _STOP_ROUND_CAP
+        report = f"{report}\n\n{_continuation_offer(reason)}"
+
+    usage = _add_supervisor_usage(state["budget_usage"], calls, tokens)
+    return {"report": report, "messages": [AIMessage(content=report)], "budget_usage": usage}
+
+
+async def finalize_direct(
+    state: ResearchState,
+    *,
+    emitter: StatusEmitter,
+) -> dict[str, Any]:  # noqa: ANN401 -- LangGraph partial-state update
+    """Return the direct answer (stored in ``report``) as the final message."""
+    await emitter.emit("speaking", "Returning the direct answer.")
+    return {"messages": [AIMessage(content=state["report"] or "")]}
+
+
+# ---------------------------------------------------------------------------
+# Routers
+# ---------------------------------------------------------------------------
+
+
+def route_after_decompose(state: ResearchState) -> str:
+    """Route to ``answer`` (finalize_direct) on a direct/degraded decompose, else ``plan``.
+
+    Keys on the explicit ``direct`` signal first, then falls back to ``plan is
+    None`` (belt and suspenders, in that order). Routing to the answer whenever
+    ``direct`` is set holds even if a non-None ``plan`` is present in the state,
+    so a degrade can never fall through into a research round.
+    """
+    if state.get("direct") or state["plan"] is None:
+        return "answer"
+    return "plan"
+
+
+def route_after_assess(state: ResearchState) -> str:
+    """Route to ``continue`` (run_round) when assess set a new plan, else ``done``."""
+    return "continue" if state["plan"] is not None else "done"
+
+
+# ---------------------------------------------------------------------------
+# Builder
+# ---------------------------------------------------------------------------
+
+
+def research_recursion_limit(limits: ResearchLimits) -> int:
+    """Return a LangGraph recursion limit that fits ``max_rounds`` rounds.
+
+    The longest path is decompose, then ``max_rounds`` of run_round plus assess,
+    then synthesize. Headroom keeps the default 25-step limit from cutting the
+    loop short.
+
+    Args:
+        limits: The research topology's nested limits.
+
+    Returns:
+        A supersteps budget sized to the configured round cap.
+    """
+    return 2 * limits.max_rounds + 5
+
+
+def build_research_graph(
+    registry: ToolRegistry,
+    admission: AdmissionRouter,
+    config: TopologyConfig,
+) -> Any:  # noqa: ANN401 -- CompiledGraph type not exported from langgraph public API
+    """Build and compile the supervisor research graph over ``ResearchState``.
+
+    The worker graph is built once via :func:`build_research_worker` and reused
+    across rounds. Each node is a closure that injects the LangGraph ``writer``
+    and the closed-over dependencies into the module-level node functions. The
+    graph is compiled with ``MemorySaver`` so the request ``thread_id`` works as
+    it does for the react topology.
+
+    Args:
+        registry: The tool registry; ``research``-tagged tools reach the workers.
+        admission: The admission router for supervisor and worker LLM calls.
+        config: The research topology config (nested limits, stream flag).
+
+    Returns:
+        A compiled LangGraph ready for ``ainvoke`` / ``astream``.
+
+    Raises:
+        ConfigurationError: If ``config.limits`` is not the nested research shape.
+    """
+    limits = config.limits
+    if not isinstance(limits, ResearchLimits):
+        raise ConfigurationError(
+            "The 'research' builder requires the nested limits shape (ResearchLimits), "
+            f"got: {type(limits).__name__}"
+        )
+    worker = build_research_worker(registry, admission, config)
+
+    async def decompose_node(state: ResearchState, writer: StreamWriter) -> dict[str, Any]:  # noqa: ANN401
+        emitter = _supervisor_emitter(writer, state["correlation_id"])
+        return await decompose(state, admission=admission, limits=limits, emitter=emitter)
+
+    async def run_round_node(state: ResearchState, writer: StreamWriter) -> dict[str, Any]:  # noqa: ANN401
+        return await run_round(
+            state, worker=worker, admission=admission, writer=writer, limits=limits
+        )
+
+    async def assess_node(state: ResearchState, writer: StreamWriter) -> dict[str, Any]:  # noqa: ANN401
+        emitter = _supervisor_emitter(writer, state["correlation_id"])
+        return await assess(state, admission=admission, limits=limits, emitter=emitter)
+
+    async def synthesize_node(state: ResearchState, writer: StreamWriter) -> dict[str, Any]:  # noqa: ANN401
+        emitter = _supervisor_emitter(writer, state["correlation_id"])
+        return await synthesize(state, admission=admission, emitter=emitter)
+
+    async def finalize_direct_node(state: ResearchState, writer: StreamWriter) -> dict[str, Any]:  # noqa: ANN401
+        emitter = _supervisor_emitter(writer, state["correlation_id"])
+        return await finalize_direct(state, emitter=emitter)
+
+    workflow = StateGraph(ResearchState)
+    workflow.add_node("decompose", decompose_node)
+    workflow.add_node("run_round", run_round_node)
+    workflow.add_node("assess", assess_node)
+    workflow.add_node("synthesize", synthesize_node)
+    workflow.add_node("finalize_direct", finalize_direct_node)
+
+    workflow.set_entry_point("decompose")
+    workflow.add_conditional_edges(
+        "decompose",
+        route_after_decompose,
+        {"plan": "run_round", "answer": "finalize_direct"},
+    )
+    workflow.add_edge("run_round", "assess")
+    workflow.add_conditional_edges(
+        "assess",
+        route_after_assess,
+        {"continue": "run_round", "done": "synthesize"},
+    )
+    workflow.add_edge("finalize_direct", END)
+    workflow.add_edge("synthesize", END)
+
+    return workflow.compile(checkpointer=MemorySaver())

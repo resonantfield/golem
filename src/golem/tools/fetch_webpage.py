@@ -1,22 +1,136 @@
 """External tool: fetch and extract a web page via Browserless + trafilatura."""
 
 import asyncio
+import json
+import logging
 import os
+import re
+import urllib.parse
+from enum import StrEnum
 
 import httpx
 import trafilatura
 from pydantic import BaseModel, Field, HttpUrl
 
+from golem.agent.research.models import Source
 from golem.health.models import HealthReason
-from golem.tools.base import ToolMetadata
+from golem.tools.base import ToolError, ToolMetadata
 from golem.tools.external import ExternalTool
+from golem.tools.provenance import (
+    SourceOrigin,
+    classify,
+    record_derived,
+    record_rejected,
+    was_rejected,
+)
+from golem.urls import extract_links, normalize_url
+
+logger = logging.getLogger(__name__)
 
 CONTENT_TIMEOUT: float = 30.0  # below Browserless's 60s session timeout, a deliberate latency cap
 MAX_CHARS_CEILING: int = 50_000
 
+# Browserless v2 removed DEFAULT_STEALTH and DEFAULT_LAUNCH_ARGS, so stealth is
+# per-request and cannot be set in compose. Measured 2026-08-26: without it,
+# Browserless advertises HeadlessChrome/151.0.0.0 and bls.gov serves a bot-block
+# page; with it the same URL returns real content and the wire headers are fully
+# browser-shaped. Do NOT also pass a --user-agent arg: stealth overrides it, so
+# the arg would be dead weight that falsely implies Golem controls the UA.
+_LAUNCH = urllib.parse.quote(json.dumps({"stealth": True}))
+
 # HTTP status codes used for classification (named to satisfy ruff's magic-value rule).
 _UNAUTHORIZED = 401
 _FORBIDDEN = 403
+
+# Below this many extracted chars from a non-empty page, treat the result as an
+# interstitial rather than content. A secondary net only: the Wikipedia
+# no-such-article page clears it by two orders of magnitude.
+_MIN_CONTENT_CHARS: int = 200
+
+# How much of the extracted markdown to scan for content signatures.
+_SIGNATURE_SCAN_CHARS: int = 2000
+
+
+class RejectReason(StrEnum):
+    """Why a fetched page was refused rather than returned as content.
+
+    Attributes:
+        NOT_FOUND: The document does not exist; retrying variants is pointless.
+        BOT_BLOCK: The site refused automated access; another source is needed.
+        NO_CONTENT: Too little extractable text to be a real page.
+    """
+
+    NOT_FOUND = "not_found"
+    BOT_BLOCK = "bot_block"
+    NO_CONTENT = "no_content"
+
+
+# Messages the worker sees. NOT_FOUND names the futility of retrying variants,
+# because a worker permuting .htm/.html/.pdf across seven guesses was the
+# observed failure. NO_CONTENT keeps its original wording.
+# Raised when a URL classifies as MODEL: the model produced the address itself,
+# having neither searched for it nor followed a link to it. Named so the tool node
+# can recognize a rejection that cost no network call and skip charging the
+# tool-call budget for it.
+PROVENANCE_REJECTION = (
+    "this URL did not come from a search result, a page you have already read, or "
+    "the request itself, so it cannot be fetched. Search for the page instead. If "
+    "search is unavailable, record this in `uncovered` rather than guessing an address."
+)
+
+# Raised when a URL that was already refused this run is attempted again. The
+# first rejection tells the worker to search instead, which it does, and then it
+# still wants the recalled URL; retrying was free, so it looped. Distinct from
+# PROVENANCE_REJECTION so the tool node bills the repeat.
+PROVENANCE_REPEAT_REJECTION = (
+    "you already tried this URL in this run and it was refused. Do not retry it or "
+    "variants of it. Use a URL from your search results, or record this angle in "
+    "`uncovered`."
+)
+
+_REJECT_MESSAGES: dict[RejectReason, str] = {
+    RejectReason.NOT_FOUND: (
+        "the page does not exist; the site returned a not-found page. "
+        "Do not retry variants of this URL."
+    ),
+    RejectReason.BOT_BLOCK: "the site blocked automated access; choose another source",
+    RejectReason.NO_CONTENT: "page is behind an anti-bot challenge; choose another source",
+}
+
+# Anchored title patterns. Anchoring is what keeps a real article titled
+# "Understanding the 404 Error" from matching; a substring search would reject it.
+# The patterns are the titles observed verbatim in the 2026-08-26 run.
+_TITLE_PATTERNS: tuple[tuple[re.Pattern[str], RejectReason], ...] = (
+    (re.compile(r"^\s*page not found\s*(\|.*)?$", re.IGNORECASE), RejectReason.NOT_FOUND),
+    (re.compile(r"^\s*(error\s*)?404!?\s*(\|.*)?$", re.IGNORECASE), RejectReason.NOT_FOUND),
+    (
+        re.compile(
+            r"^\s*there was a problem providing the content you requested\s*$", re.IGNORECASE
+        ),
+        RejectReason.BOT_BLOCK,
+    ),
+)
+
+# Verbatim content markers, checked against the first _SIGNATURE_SCAN_CHARS of
+# extracted markdown. The first four entries are the pre-existing anti-bot
+# markers; the rest are the cases observed in the 2026-08-26 run.
+_CONTENT_MARKERS: tuple[tuple[str, RejectReason], ...] = (
+    ("Verification successful", RejectReason.BOT_BLOCK),
+    ("Enable JavaScript and cookies to continue", RejectReason.BOT_BLOCK),
+    ("Just a moment...", RejectReason.BOT_BLOCK),
+    ("Checking your browser", RejectReason.BOT_BLOCK),
+    ("Automated retrieval programs", RejectReason.BOT_BLOCK),
+    ("bot activity that doesn't conform to BLS usage policy", RejectReason.BOT_BLOCK),
+    ("This website is using a security service to protect itself", RejectReason.BOT_BLOCK),
+    ("There was a problem providing the content you requested", RejectReason.BOT_BLOCK),
+    ("Wikipedia does not have an article with this exact name", RejectReason.NOT_FOUND),
+    ("The page you were looking for has been moved or no longer exists", RejectReason.NOT_FOUND),
+)
+
+# Trailing junk to strip from a URL argument: HTML entities (named or
+# numeric) and stray quotes/angle brackets, but never legitimate URL punctuation
+# such as the parentheses in Wikipedia article URLs.
+_URL_TRAILING_JUNK_RE = re.compile(r"""(?:&[a-zA-Z][a-zA-Z0-9]*;|&\#[0-9]+;|["'<>])+$""")
 
 
 class FetchWebpageArgs(BaseModel):
@@ -44,6 +158,15 @@ class FetchWebpageTool(ExternalTool[FetchWebpageArgs]):
     """Fetch a page through a real browser and return its content as markdown."""
 
     health_path = "/active"
+
+    max_concurrency = 3
+    """Browserless is configured CONCURRENT=5, QUEUED=5, so 10 requests are
+    accepted and the rest are refused with HTTP 429. A research round issuing 9
+    workers times 3 parallel fetches demands 27 slots at once; the 2026-08-26 run
+    took 14 such rejections. 3 leaves headroom for Open WebUI sharing the same
+    instance. This value is reasoned from the Browserless configuration, not
+    measured against it like web_search's.
+    """
 
     def __init__(self, base_url: str | None = None, token: str | None = None) -> None:
         """Resolve Browserless connection config from arguments or the environment.
@@ -76,42 +199,226 @@ class FetchWebpageTool(ExternalTool[FetchWebpageArgs]):
             tags=frozenset({"research"}),
         )
 
-    async def _execute(self, args: FetchWebpageArgs) -> str:
+    async def _execute(self, args: FetchWebpageArgs) -> tuple[str, list[Source]]:
         """Render the page via Browserless and extract markdown, or soft-fail.
+
+        A successful read of a page is a citable source, so the returned source
+        list carries one :class:`~golem.agent.research.models.Source` for the
+        fetched URL. Soft-failure and no-extraction paths read no usable page
+        and return an empty source list.
 
         Args:
             args: Validated fetch arguments.
 
         Returns:
-            Extracted markdown (possibly truncated with a marker), an
-            informational no-extraction message, or a soft failure message on
-            a known network or HTTP error.
+            A ``(text, sources)`` pair. ``text`` is extracted markdown (possibly
+            truncated with a marker), an informational no-extraction message, or
+            a soft failure message on a known network or HTTP error. ``sources``
+            holds the read page only on a successful extraction.
         """
         # The availability gate guarantees a base URL before _execute runs.
         assert self._base_url is not None
-        url = f"{self._base_url.rstrip('/')}/content"
-        params = {"token": self._token} if self._token is not None else None
+        # Sanitize the URL argument: models occasionally append a trailing HTML
+        # entity or stray quote (e.g. "...development.html&quot;").
+        target_url = self._sanitize_url(str(args.url))
+
+        # Provenance is decided once, here, before any network call: a URL the
+        # model invented is refused without spending a Browserless slot. The same
+        # value is reused when minting the Source, because this call mutates the
+        # derived set below and a second classify() could then disagree with the
+        # one that gated the request.
+        origin = classify(target_url)
+        if origin is SourceOrigin.MODEL:
+            if was_rejected(target_url):
+                # No second warning: the log counts distinct URLs attempted, and
+                # counting retries too would inflate that metric.
+                raise ToolError(PROVENANCE_REPEAT_REJECTION)
+            # Recorded before raising, or the first attempt is never remembered
+            # and no retry is ever recognized.
+            record_rejected(target_url)
+            # Warning, not info: attempting to fabricate a citation is not
+            # routine, and enforcement drives the sources_model count to zero by
+            # construction, so this line is the only remaining measure of how
+            # often it is tried. The correlation id rides the module logger's
+            # existing contextvar plumbing.
+            logger.warning(
+                "fetch_webpage: rejected a model-originated URL",
+                extra={"url": target_url, "origin": origin.value},
+            )
+            raise ToolError(PROVENANCE_REJECTION)
+        if origin is SourceOrigin.UNKNOWN:
+            # Both topologies activate a registry, so this should not happen.
+            # Failing open keeps an unwired path visible as noise, not an outage.
+            logger.warning(
+                "fetch_webpage: no provenance registry active",
+                extra={"url": target_url},
+            )
+
+        # The query is built by hand rather than passed as ``params``: httpx
+        # replaces an existing query string instead of merging into it, which
+        # would drop the pre-encoded launch parameter.
+        url = f"{self._base_url.rstrip('/')}/content?launch={_LAUNCH}"
+        if self._token is not None:
+            url = f"{url}&token={urllib.parse.quote(self._token)}"
         try:
             async with httpx.AsyncClient(timeout=CONTENT_TIMEOUT) as client:
-                resp = await client.post(url, params=params, json={"url": str(args.url)})
+                resp = await client.post(url, json={"url": target_url})
         except httpx.TimeoutException:
             self._mark_unavailable(HealthReason.TIMEOUT)
-            return f"{self.name} timed out."
+            return f"{self.name} timed out.", []
         except httpx.RequestError:
             self._mark_unavailable(HealthReason.UNREACHABLE)
-            return f"{self.name}: service unreachable."
+            return f"{self.name}: service unreachable.", []
 
         if resp.status_code in (_UNAUTHORIZED, _FORBIDDEN):
             self._mark_unavailable(HealthReason.AUTH)
-            return f"{self.name}: authentication failed."
+            return f"{self.name}: authentication failed.", []
         if not resp.is_success:
             self._mark_unavailable(HealthReason.ERROR)
-            return f"{self.name}: request failed (HTTP {resp.status_code})."
+            return f"{self.name}: request failed (HTTP {resp.status_code}).", []
 
-        html = resp.text
         # Run lxml parsing off the event loop so it does not block other tasks.
-        markdown = await asyncio.to_thread(
-            trafilatura.extract,
+        markdown, title, canonical = await asyncio.to_thread(self._extract, resp.text)
+        if not markdown:
+            return f"Could not extract readable content from {target_url}", []
+        rejection = self._reject_reason(markdown, title)
+        if rejection is not None:
+            reason, detail = rejection
+            logger.warning(
+                "fetch_webpage: rejected page",
+                extra={
+                    "url": target_url,
+                    "extracted_chars": len(markdown),
+                    "reason": reason.value,
+                    "signature": detail,
+                },
+            )
+            raise ToolError(_REJECT_MESSAGES[reason])
+        # Attribute the citation to the page that was actually served. Many sites
+        # soft-redirect an unknown path to a section landing page and return 200
+        # with genuine content, so three guessed addresses can be one document.
+        accepted = self._accept_canonical(canonical, target_url)
+        final_url = accepted or target_url
+        if accepted and normalize_url(accepted) != normalize_url(target_url):
+            logger.info(
+                "fetch_webpage: canonical differs from requested URL",
+                extra={"requested": target_url, "canonical": accepted},
+            )
+        # Derived links are recorded only for a page actually read (a rejected page
+        # must not license a later fetch) and resolved against the URL the content
+        # actually came from.
+        record_derived(extract_links(markdown, final_url))
+        source = Source(url=final_url, title=title, origin=origin)
+        return self._truncate(markdown, args.max_chars), [source]
+
+    @staticmethod
+    def _accept_canonical(canonical: str | None, requested: str) -> str | None:
+        """Return the canonical URL if it is safe to attribute to, else ``None``.
+
+        The canonical is attacker-influenced content from a third-party page, so
+        two guards apply: it must be an absolute http(s) URL, and it must be on
+        the same host as the requested URL. Without the second, a page could
+        relabel its citation onto another domain. Host equality is deliberately
+        exact, with no public-suffix parsing, which also means a ``www`` to apex
+        canonical is declined; that case is logged at debug so the fallback is
+        diagnosable rather than silent.
+
+        Args:
+            canonical: The canonical URL the page declared, or ``None``.
+            requested: The URL that was fetched.
+
+        Returns:
+            The canonical URL when both guards pass, else ``None``.
+        """
+        if not canonical:
+            return None
+        try:
+            parsed = urllib.parse.urlsplit(canonical)
+            requested_host = urllib.parse.urlsplit(requested).hostname
+        except ValueError:
+            return None
+        if parsed.scheme.lower() not in ("http", "https") or not parsed.hostname:
+            return None
+        if requested_host is None or parsed.hostname.lower() != requested_host.lower():
+            logger.debug(
+                "fetch_webpage: ignoring cross-host canonical",
+                extra={"requested": requested, "canonical": canonical},
+            )
+            return None
+        return canonical
+
+    @staticmethod
+    def _sanitize_url(raw: str) -> str:
+        """Strip trailing HTML entities and stray quotes/angle brackets from a URL.
+
+        Logs at debug when the URL changed. Leaves legitimate trailing URL
+        punctuation (e.g. a Wikipedia ``..._(disambiguation)``) untouched.
+
+        Args:
+            raw: The URL string from the (already HttpUrl-validated) argument.
+
+        Returns:
+            The sanitized URL, unchanged when there was nothing to strip.
+        """
+        cleaned = _URL_TRAILING_JUNK_RE.sub("", raw)
+        if cleaned != raw:
+            logger.debug(
+                "fetch_webpage: sanitized url", extra={"raw_url": raw, "clean_url": cleaned}
+            )
+        return cleaned
+
+    @staticmethod
+    def _reject_reason(markdown: str, title: str | None) -> tuple[RejectReason, str] | None:
+        """Return why this page must be refused, or ``None`` to accept it.
+
+        Three checks in order: anchored title patterns, verbatim content markers
+        over the first :data:`_SIGNATURE_SCAN_CHARS`, then the length floor. The
+        title and marker families do the real work; the floor is a secondary net,
+        since a not-found page can be enormous (Wikipedia's sister-project
+        boilerplate ran to 13,128 characters).
+
+        Signatures are specific rather than fuzzy on purpose. A false rejection
+        destroys a real source; a false acceptance costs the worker one turn of
+        reading.
+
+        Args:
+            markdown: The extracted markdown (already known non-empty).
+            title: The extracted page title, if any.
+
+        Returns:
+            A ``(reason, signature)`` pair naming what matched, else ``None``.
+        """
+        if title:
+            for pattern, reason in _TITLE_PATTERNS:
+                if pattern.match(title):
+                    return reason, f"title: {title}"
+        head = markdown[:_SIGNATURE_SCAN_CHARS]
+        for marker, reason in _CONTENT_MARKERS:
+            if marker in head:
+                return reason, marker
+        if len(markdown) < _MIN_CONTENT_CHARS:
+            return RejectReason.NO_CONTENT, f"only {len(markdown)} chars extracted"
+        return None
+
+    @staticmethod
+    def _extract(html: str) -> tuple[str | None, str | None, str | None]:
+        """Extract markdown content, the page title, and the canonical URL.
+
+        Runs in a worker thread (lxml parsing blocks). The title and canonical URL
+        are best-effort metadata read from one ``extract_metadata`` call, which
+        trafilatura populates from ``<link rel="canonical">`` or ``og:url``;
+        neither costs an extra parse. Extraction is skipped when there is no main
+        content to read.
+
+        Args:
+            html: The raw HTML returned by Browserless.
+
+        Returns:
+            A ``(markdown, title, canonical)`` triple. ``markdown`` is ``None``
+            when no main content could be extracted; ``title`` and ``canonical``
+            are ``None`` when the page declares neither.
+        """
+        markdown = trafilatura.extract(
             html,
             output_format="markdown",
             include_tables=True,
@@ -120,8 +427,11 @@ class FetchWebpageTool(ExternalTool[FetchWebpageArgs]):
             include_links=True,
         )
         if not markdown:
-            return f"Could not extract readable content from {args.url}"
-        return self._truncate(markdown, args.max_chars)
+            return None, None, None
+        metadata = trafilatura.extract_metadata(html)
+        title = metadata.title if metadata is not None else None
+        canonical = metadata.url if metadata is not None else None
+        return markdown, title, canonical
 
     @staticmethod
     def _truncate(markdown: str, max_chars: int) -> str:

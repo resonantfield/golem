@@ -1,0 +1,1433 @@
+"""The research worker: an isolated ReAct subgraph and its Finding assembly.
+
+A worker investigates one :class:`~golem.agent.research.models.SubtaskSpec` in
+isolation. It reuses the M1 ReAct loop (the ``execute_tools`` node and the
+``should_continue`` router) but swaps the model node for one that routes through
+the :class:`~golem.llm.admission.AdmissionRouter` as a ``worker`` role, filters
+tools to the ``research`` tag, and is compiled with no checkpointer so it nests
+cleanly under the research graph.
+
+The graph is built once via :func:`build_research_worker` and reused across
+rounds; the per-run wall-clock deadline and the worker's display label ride the
+invocation ``RunnableConfig`` rather than build-time closures.
+:func:`run_worker` drives one worker end to end and assembles a
+:class:`~golem.agent.research.models.Finding`, never propagating a single
+worker's failure.
+"""
+
+import asyncio
+import json
+import logging
+import re
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from enum import StrEnum
+from typing import Any, Final, Literal
+
+from langchain_core.messages import (
+    AIMessage,
+    BaseMessage,
+    HumanMessage,
+    SystemMessage,
+    ToolMessage,
+)
+from langchain_core.runnables import RunnableConfig
+from langgraph.graph import END, StateGraph
+from langgraph.managed import RemainingSteps
+from langgraph.types import StreamWriter
+from pydantic import ValidationError
+
+from golem.agent.nodes import execute_tools
+from golem.agent.prompts import (
+    FINALIZE_DRAFT_GUIDANCE,
+    FINALIZE_SYSTEM_PROMPT,
+    assemble_system_prompt,
+)
+from golem.agent.research.models import (
+    DraftState,
+    Finding,
+    FindingStatus,
+    Source,
+    SubtaskSpec,
+    WorkerResult,
+)
+from golem.agent.state import AgentState, BudgetUsage
+from golem.config import FinalizeSettings, ResearchLimits, TopologyConfig, TopologyLimits
+from golem.exceptions import (
+    BackendsExhaustedError,
+    ConfigurationError,
+    DeadlineExceededError,
+    LLMClientError,
+)
+from golem.llm.admission import AdmissionRouter
+from golem.llm.models import TokenUsage, ToolSchema
+from golem.status import StatusEmitter, StreamingStatusEmitter
+from golem.tools.provenance import activate, deactivate
+from golem.tools.registry import ToolRegistry
+
+logger = logging.getLogger(__name__)
+
+RESEARCH_TAG = "research"
+
+# Static worker instructions. golem.md is injected per-invocation as the project
+# context (kept short, since it rides into every worker) by run_worker; this
+# string carries only the role, the tools, and the WorkerResult contract.
+WORKER_SYSTEM_PROMPT = (
+    "You are a Golem research worker. You investigate one focused subtask and "
+    "report what you found, grounded in pages you actually read.\n\n"
+    "You have two tools:\n"
+    "- web_search: find candidate sources (titles, URLs, snippets). This is "
+    "discovery only; a search hit is not a citable source.\n"
+    "- fetch_webpage: read a specific page in full as markdown. A page you "
+    "successfully read becomes a source; a fetch that comes back missing or "
+    "blocked produces nothing, so fetching is not itself how sources are made.\n\n"
+    "Never guess a URL. Fetch only addresses that appeared in a search result, in "
+    "a page you already read, or in the request itself. Source hints name the "
+    "kind of site worth looking for; they are not permission to invent an address "
+    "on that domain. If search is unavailable, say so in `uncovered` rather than "
+    "guessing addresses.\n\n"
+    "Do not retry variants. If a URL comes back not-found, do not try other "
+    "spellings, extensions, or paths for the same document: search for it, or "
+    "report it in `uncovered`.\n\n"
+    "Work the subtask: search for the most relevant pages, read them with "
+    "fetch_webpage, and base your answer on what you read. Conclude and report "
+    "as soon as you can usefully address the subtask, or when further searching "
+    "yields diminishing returns. A focused answer built on a few well-read "
+    "sources beats exhaustive coverage. List anything you did not cover in the "
+    "`uncovered` field rather than continuing to research it. Do not pad the "
+    "answer with unverified claims.\n\n"
+    "Your tool and token budget is limited. You will not be told when it is "
+    "nearly spent, so favor concluding over marginal additional searches.\n\n"
+    "When you are done, send ONE final message with NO tool call: a single JSON "
+    "object matching this schema and nothing else.\n\n"
+    '{"content": "<your summarized findings for the subtask>", "uncovered": []}\n\n'
+    "- content: your answer to the subtask, grounded in the pages you read.\n"
+    "- uncovered: gaps you genuinely tried and could not close. Default to an "
+    "empty list; only add an entry for a real gap you attempted and failed to "
+    'reach, for example ["could not find 2025 figures"]. Do not invent gaps.\n\n'
+    "Emit that JSON object as your final answer, once, with no surrounding prose "
+    "and no tool call."
+)
+
+# Fallback worker call budget used to size a worker's recursion_limit when the
+# caller does not pass its own. Mirrors the shipped research worker role budget
+# (golem.yaml); callers that hold the live budget should pass worker_max_llm_calls.
+_DEFAULT_WORKER_MAX_LLM_CALLS = 12
+
+# Recursion headroom at which the loop routes to termination so the finalize
+# phase (a plain awaited call in run_worker, outside the graph's step budget) can
+# always run before the recursion ceiling fires.
+_REMAINING_STEPS_FLOOR = 2
+
+# Transport attempts per finalize call: one retry on a transport/admission
+# failure, then salvage from the transcript. Distinct from the thinking-off
+# salvage retry, which is a second full finalize call on a classified failure.
+# Call parameters (sampling, cap, floor, salvage switch) live in
+# FinalizeSettings (golem.yaml research limits), not module constants.
+_FINALIZE_ATTEMPTS = 2
+
+# Point-of-need wrap-up nudge: appended to a loop call when exactly
+# one LLM call of headroom remains, or token headroom drops below this floor.
+# Delivered as a user-role message prefixed with _NUDGE_PREFIX, never a
+# mid-conversation system message: vLLM's qwen3 chat template rejects a system
+# message after the first position with HTTP 400 ("System message must be at the
+# beginning"), which poisons the nudge-bearing call and every finalize replaying
+# the transcript. The prefix also lets the finalize builder strip nudge turns
+# regardless of their role.
+_NUDGE_TOKEN_FLOOR = 12000
+_NUDGE_PREFIX = "[budget reminder] "
+_NUDGE_TEXT = "Budget nearly exhausted. Consolidate now: finish this turn without tool calls."
+
+# Appended to a finding's uncovered list when the loop's terminal turn was cut
+# by the per-turn token cap (DraftState.TRUNCATED): the supervisor sees the
+# coverage gap as a code-authored fact, not something the model had to notice.
+TRUNCATED_TURN_NOTE: Final = (
+    "The research turn was cut off at the per-turn token limit; coverage may be incomplete."
+)
+
+# Loop-end labels for a terminal turn without tool calls, by its draft state.
+# All three end the loop the same way; only the logged stop reason differs.
+_TERMINAL_STOP_REASONS: Final[Mapping[DraftState, str]] = {
+    DraftState.COMPLETE: "natural end",
+    DraftState.TRUNCATED: "turn truncated",
+    DraftState.ABSENT: "empty turn",
+}
+
+# Char ceiling for the finalize transcript (worker prompt budget minus a
+# completion reserve). Over this, trim from the middle, keeping the subtask seed
+# and the newest turns.
+_FINALIZE_TRANSCRIPT_CHAR_BUDGET = 48000
+
+
+class WorkerState(AgentState):
+    """Worker graph state: the M1 :class:`AgentState` plus LangGraph's managed
+    ``remaining_steps`` and a ``loop_error`` flag.
+
+    The loop routers read ``remaining_steps`` to terminate before the recursion
+    ceiling can fire, so the finalize phase always gets to run. ``loop_error`` is
+    set by the agent node when it contains a loop-call failure, so the router can
+    attribute the stop to ``loop_error`` in the loop-end telemetry rather than
+    mislabelling it a natural end.
+    """
+
+    remaining_steps: RemainingSteps
+    loop_error: bool
+
+
+def _finalize_system_prompt(schema: dict[str, Any], draft_state: DraftState) -> str:  # noqa: ANN401
+    """Build the finalize call's system instruction for one draft state.
+
+    Args:
+        schema: The WorkerResult JSON schema, embedded verbatim.
+        draft_state: Selects the draft-guidance paragraph; chosen in code from
+            the transcript, never by the model.
+
+    Returns:
+        The formatted system prompt.
+    """
+    return FINALIZE_SYSTEM_PROMPT.format(
+        schema=json.dumps(schema), draft_guidance=FINALIZE_DRAFT_GUIDANCE[draft_state]
+    )
+
+
+type ParsePath = Literal["strict", "fenced", "brace", "prose"]
+"""Which stage of the tolerant parser produced a WorkerResult.
+
+``strict`` is a whole-text JSON parse, ``fenced`` a JSON code block, ``brace``
+the first balanced object inside prose, and ``prose`` the fallback that wraps
+any text (or empty text) as ``content`` because no stage parsed.
+"""
+
+
+class FinalizeOutcome(StrEnum):
+    """Classification of one finalize attempt's result.
+
+    There is no parse-failure outcome: the tolerant parser is total, so an
+    unparseable body with text prose-wraps into ``content`` and reaches the
+    classifier, which treats the ``prose`` parse path as a STUB.
+    """
+
+    OK = "ok"
+    REASONING_ONLY = "reasoning_only"  # no usable content; model spent the budget thinking
+    STUB = "stub"  # content parsed but is a stub
+
+
+# A content tail that marks an answer cut off mid-structure: a colon or a
+# bullet opener (a truncated production finding ended in a colon). Deliberately
+# no digits-plus-period alternative: ordinary prose ends in a year or figure
+# ("...in 2025.", "...at 4,500.") and must not classify as a stub.
+STUB_TAIL = re.compile(r"(:|[-*•])\s*$")
+
+
+def classify_finalize(
+    result: WorkerResult,
+    *,
+    reasoning: str | None,
+    finish_reason: str | None,
+    floor: int,
+    parse_path: ParsePath,
+) -> FinalizeOutcome:
+    """Classify one finalize attempt's parsed result. Pure, no I/O.
+
+    Decision order, which is load-bearing because the parser reports ``prose``
+    for empty text as well as for unparseable text:
+
+    1. Empty (whitespace-only) content is REASONING_ONLY: the attempt produced
+       no answer text at all, whatever the mechanism (``reasoning`` and
+       ``finish_reason`` name the observed one, the model spending its budget
+       thinking or a length stop, and ride the finalize-attempt log either way).
+    2. A ``prose`` parse path is a STUB: the model did not follow the schema,
+       however long or clean the text (run 10 produced tool-call markup through
+       this path), so the salvage retry gets its turn.
+    3. Non-empty content below ``floor`` characters, or ending in a
+       :data:`STUB_TAIL` (a colon or a bullet opener), is a STUB: the failure
+       shape where a model under a JSON grammar closed the content string at
+       the first illegal raw newline.
+    4. Otherwise OK.
+
+    Args:
+        result: The attempt's parsed result (never ``None``; the parser is total).
+        reasoning: The attempt's reasoning text, if any.
+        finish_reason: The attempt's finish reason, if reported.
+        floor: ``FinalizeSettings.content_floor_chars``.
+        parse_path: Which parser stage produced ``result``.
+
+    Returns:
+        The attempt's :class:`FinalizeOutcome`.
+    """
+    del reasoning, finish_reason  # for the record (logged by the caller), not the decision
+    content = result.content.strip()
+    if not content:
+        return FinalizeOutcome.REASONING_ONLY
+    if parse_path == "prose":
+        return FinalizeOutcome.STUB
+    if len(content) < floor or STUB_TAIL.search(content):
+        return FinalizeOutcome.STUB
+    return FinalizeOutcome.OK
+
+
+def _frame_subtask(subtask: SubtaskSpec) -> str:
+    """Render a subtask spec as the worker's opening human turn.
+
+    Args:
+        subtask: The subtask to investigate.
+
+    Returns:
+        A plain-text framing of the subtask's objective, scope, output format,
+        and optional source hints.
+    """
+    parts = [
+        f"Objective: {subtask.objective}",
+        f"Scope: {subtask.scope}",
+        f"Output format: {subtask.output_format}",
+    ]
+    if subtask.source_hints:
+        parts.append(f"Source hints: {subtask.source_hints}")
+    return "\n\n".join(parts)
+
+
+def _worker_limits(limits: ResearchLimits) -> TopologyLimits:
+    """Adapt the nested per-worker budget to the flat shape the M1 nodes read.
+
+    The M1 ``call_model``/``execute_tools`` budget checks take a
+    :class:`~golem.config.TopologyLimits`; the research config carries the
+    worker budget as a :class:`~golem.config.ResearchRoleBudget`. The wall-clock
+    field is unused by those soft checks and is carried over for coherence only.
+
+    Args:
+        limits: The research topology's nested limits.
+
+    Returns:
+        A :class:`TopologyLimits` holding the per-worker call/token/tool caps.
+    """
+    return TopologyLimits(
+        max_llm_calls=limits.worker.max_llm_calls,
+        max_tool_calls=limits.worker.max_tool_calls,
+        max_total_tokens=limits.worker.max_total_tokens,
+        max_wall_clock_seconds=limits.max_wall_clock_seconds,
+    )
+
+
+def _worker_emitter(
+    writer: StreamWriter,
+    config: RunnableConfig,
+    correlation_id: str,
+) -> StatusEmitter:
+    """Build a worker status emitter labelled ``Researcher:<label>``.
+
+    The display label rides the invocation config so one reused graph can emit
+    under a different label per subtask.
+
+    Args:
+        writer: The LangGraph stream writer injected into the node.
+        config: The invocation config carrying ``worker_label`` and, when the
+            worker runs nested under the research graph, ``status_writer``.
+        correlation_id: The run's correlation id.
+
+    Returns:
+        A :class:`StreamingStatusEmitter` for the worker role.
+    """
+    configurable: dict[str, Any] = config.get("configurable") or {}
+    label = configurable.get("worker_label", "worker")
+    # Prefer a writer threaded explicitly through config (the research graph's
+    # own writer). LangGraph does not propagate the custom StreamWriter across an
+    # imperative subgraph ainvoke boundary, so the injected ``writer`` is inert
+    # when the worker is nested; the config writer is how worker status reaches
+    # the run's stream. Fall back to the injected writer for a directly streamed
+    # worker (tests, standalone).
+    effective_writer: StreamWriter = configurable.get("status_writer") or writer
+    return StreamingStatusEmitter(
+        writer=effective_writer,
+        agent_name=f"Researcher:{label}",
+        agent_role="worker",
+        correlation_id=correlation_id,
+    )
+
+
+def _nudge_for(usage: BudgetUsage, limits: TopologyLimits) -> str | None:
+    """Return a point-of-need wrap-up reminder when budget is nearly spent.
+
+    Fires when exactly one LLM call of headroom remains, or when token headroom
+    drops below :data:`_NUDGE_TOKEN_FLOOR`. Cheap and best-effort: the loop
+    routers finalize regardless if the model keeps looping.
+
+    Args:
+        usage: The current budget tally.
+        limits: The per-worker budget caps.
+
+    Returns:
+        The nudge text, or ``None`` when there is still ample headroom.
+    """
+    one_call_left = limits.max_llm_calls - usage["llm_calls"] == 1
+    tokens_low = limits.max_total_tokens - usage["total_tokens"] < _NUDGE_TOKEN_FLOOR
+    return _NUDGE_TEXT if one_call_left or tokens_low else None
+
+
+async def call_worker_model(
+    state: AgentState,
+    *,
+    admission: AdmissionRouter,
+    tool_schemas: list[ToolSchema] | None,
+    emitter: StatusEmitter,
+    deadline: float,
+    stream_thinking: bool = True,
+    nudge: str | None = None,
+    max_tokens: int | None = None,
+) -> dict[str, Any]:  # noqa: ANN401
+    """Worker model node: route one LLM call through admission as a worker.
+
+    Routes through the admission layer (placement, slot admission, failover) as
+    the ``worker`` role and does not prepend a system prompt: the worker's system
+    message is seeded at the head of ``state["messages"]`` by :func:`run_worker`.
+    Budget enforcement lives in the loop routers (which terminate to the finalize
+    phase), not here, so this node just makes the call. An optional point-of-need
+    ``nudge`` is appended as a user-role reminder (prefixed :data:`_NUDGE_PREFIX`)
+    for this call only, never a mid-conversation system message.
+
+    Args:
+        state: Current worker state.
+        admission: The admission router; the call is placed as ``worker``.
+        tool_schemas: Research tool schemas to bind, or ``None``.
+        emitter: Status emitter for worker milestones.
+        deadline: The run's wall-clock deadline; bounds the slot wait.
+        stream_thinking: Whether to emit reasoning traces.
+        nudge: Optional wrap-up reminder appended for this call only.
+        max_tokens: Per-turn completion cap for this loop call, or ``None`` for no
+            cap. Bounds one turn well under the context window so an edge turn
+            length-stops cleanly rather than truncating or 400-ing.
+
+    Returns:
+        Partial state dict with ``messages``, ``budget_usage``, and
+        ``status_updates`` keys.
+    """
+    usage = state["budget_usage"]
+    messages = list(state["messages"])
+    if nudge is not None:
+        # User role, not a mid-conversation system message (see _NUDGE_PREFIX).
+        messages.append(HumanMessage(content=f"{_NUDGE_PREFIX}{nudge}"))
+
+    await emitter.emit("thinking", "Researching the subtask...")
+    ai_message, token_usage = await admission.chat(
+        "worker",
+        messages,
+        tools=tool_schemas,
+        deadline=deadline,
+        max_tokens=max_tokens,
+    )
+
+    if stream_thinking:
+        reasoning = ai_message.additional_kwargs.get("reasoning_content")
+        if reasoning:
+            await emitter.emit("thinking", str(reasoning))
+
+    # Ride the turn's completion tokens on the message (finish_reason is already
+    # there from the client) so the loop-end telemetry can report the terminal
+    # turn without carrying per-turn usage in state.
+    ai_message.response_metadata["completion_tokens"] = token_usage.completion_tokens
+
+    updated_usage: BudgetUsage = {
+        "llm_calls": usage["llm_calls"] + 1,
+        "tool_calls": usage["tool_calls"],
+        "total_tokens": usage["total_tokens"] + token_usage.total_tokens,
+    }
+    return {"messages": [ai_message], "budget_usage": updated_usage, "status_updates": []}
+
+
+def build_research_worker(
+    registry: ToolRegistry,
+    admission: AdmissionRouter,
+    config: TopologyConfig,
+) -> Any:  # noqa: ANN401 -- CompiledGraph type not exported from langgraph public API
+    """Build the reusable research-worker loop graph.
+
+    Phase one only: the bounded agent/tools research loop. All termination paths
+    route to ``END``; :func:`run_worker` then runs phase two (finalize) as a plain
+    awaited call outside the graph's step budget. The loop's async routers
+    terminate on a natural end (no tool calls), any of the three budgets
+    (batch-aware), recursion headroom (``remaining_steps`` low), or an expired
+    deadline, so no path can strand the worker without a finding. A loop LLM-call
+    failure is contained (the loop ends and run_worker finalizes/salvages) rather
+    than propagated, so gathered sources survive. A terminal turn without tool
+    calls stops under the label of its draft state: ``natural end`` (a complete
+    draft), ``turn truncated`` (cut by the per-turn cap), or ``empty turn``.
+
+    Tools are filtered to the ``research`` tag and LLM calls route through
+    ``admission`` as the ``worker`` role. Compiled with no checkpointer so it
+    nests cleanly under the research graph; the per-run deadline and worker label
+    ride the invocation config, not build-time closures.
+
+    Args:
+        registry: The tool registry; ``research``-tagged tools are bound.
+        admission: The admission router worker calls route through.
+        config: The research topology config (nested limits and stream flag).
+
+    Returns:
+        A compiled LangGraph ready for ``ainvoke``/``astream``.
+
+    Raises:
+        ConfigurationError: If ``config.limits`` is not the nested research shape.
+    """
+    limits = config.limits
+    if not isinstance(limits, ResearchLimits):
+        raise ConfigurationError(
+            "The 'research' worker requires the nested limits shape (ResearchLimits), "
+            f"got: {type(limits).__name__}"
+        )
+    worker_limits = _worker_limits(limits)
+    worker_turn_max_tokens = limits.worker_turn_max_tokens
+    tool_schemas = registry.to_schemas(tags={RESEARCH_TAG}) or None
+    stream_thinking = config.stream_thinking
+
+    async def worker_agent_node(
+        state: WorkerState,
+        config: RunnableConfig,
+        writer: StreamWriter,
+    ) -> dict[str, Any]:  # noqa: ANN401
+        configurable: dict[str, Any] = config.get("configurable") or {}
+        deadline: float = configurable["deadline"]
+        emitter = _worker_emitter(writer, config, state.get("correlation_id", "unknown"))
+        try:
+            return await call_worker_model(
+                state,
+                admission=admission,
+                tool_schemas=tool_schemas,
+                emitter=emitter,
+                deadline=deadline,
+                stream_thinking=stream_thinking,
+                nudge=_nudge_for(state["budget_usage"], worker_limits),
+                max_tokens=worker_turn_max_tokens,
+            )
+        except (BackendsExhaustedError, DeadlineExceededError, LLMClientError) as exc:
+            # Contain a loop-call failure: end the loop with what we have (the
+            # accumulated transcript and sources) so run_worker can finalize or
+            # salvage. Never propagate, so gathered sources are not lost. The
+            # loop_error flag lets the router attribute the stop correctly.
+            logger.warning(
+                "worker loop call failed; ending loop for finalize",
+                extra={
+                    "correlation_id": state.get("correlation_id", "unknown"),
+                    "error_type": type(exc).__name__,
+                },
+                exc_info=exc,
+            )
+            return {"messages": [], "status_updates": [], "loop_error": True}
+
+    async def worker_tools_node(
+        state: WorkerState,
+        config: RunnableConfig,
+        writer: StreamWriter,
+    ) -> dict[str, Any]:  # noqa: ANN401
+        emitter = _worker_emitter(writer, config, state.get("correlation_id", "unknown"))
+        return await execute_tools(state, registry=registry, emitter=emitter, limits=worker_limits)
+
+    def _remaining_low(state: WorkerState) -> bool:
+        remaining = state.get("remaining_steps")
+        return remaining is not None and int(remaining) <= _REMAINING_STEPS_FLOOR
+
+    def _agent_stop_reason(state: WorkerState, config: RunnableConfig) -> str | None:
+        """Return why the loop should stop after the agent turn, or None to run tools.
+
+        A turn without tool calls stops under its draft-state label (see
+        ``_TERMINAL_STOP_REASONS``); routing is the same for all three labels.
+        """
+        if state.get("loop_error"):
+            return "loop_error"
+        if _remaining_low(state):
+            return "remaining_steps"
+        if _deadline_expired(config):
+            return "deadline"
+        last = state["messages"][-1]
+        if not isinstance(last, AIMessage):
+            # Not reachable after the agent node (it appends a turn or sets
+            # loop_error); labelled like a turn with nothing in it.
+            return _TERMINAL_STOP_REASONS[DraftState.ABSENT]
+        if last.tool_calls:
+            usage = state["budget_usage"]
+            # Batch-aware: a turn can request 4+ tool calls; do not execute a
+            # batch that would overshoot the tool budget.
+            if usage["tool_calls"] + len(last.tool_calls) > worker_limits.max_tool_calls:
+                return "tool_calls"
+            if usage["total_tokens"] >= worker_limits.max_total_tokens:
+                return "tokens"
+            return None  # room to run the requested tools
+        # The model volunteered a final message with no tool call; the label says
+        # what it left behind (a complete draft, a truncated one, or nothing).
+        return _TERMINAL_STOP_REASONS[_terminal_turn_state(last)]
+
+    def _tools_stop_reason(state: WorkerState, config: RunnableConfig) -> str | None:
+        """Return why the loop should stop after tools, or None to loop to the agent."""
+        if _remaining_low(state):
+            return "remaining_steps"
+        if _deadline_expired(config):
+            return "deadline"
+        usage = state["budget_usage"]
+        if usage["llm_calls"] >= worker_limits.max_llm_calls:
+            return "llm_calls"
+        if usage["tool_calls"] >= worker_limits.max_tool_calls:
+            return "tool_calls"
+        if usage["total_tokens"] >= worker_limits.max_total_tokens:
+            return "tokens"
+        return None  # budget remains; loop back to the agent
+
+    async def route_after_agent(state: WorkerState, config: RunnableConfig) -> str:
+        reason = _agent_stop_reason(state, config)
+        if reason is not None:
+            _log_worker_stop(state, reason)
+            return "finalize"
+        return "tools"
+
+    async def route_after_tools(state: WorkerState, config: RunnableConfig) -> str:
+        reason = _tools_stop_reason(state, config)
+        if reason is not None:
+            _log_worker_stop(state, reason)
+            return "finalize"
+        return "agent"
+
+    workflow = StateGraph(WorkerState)
+    workflow.add_node("agent", worker_agent_node)
+    workflow.add_node("tools", worker_tools_node)
+    workflow.set_entry_point("agent")
+    workflow.add_conditional_edges("agent", route_after_agent, {"tools": "tools", "finalize": END})
+    workflow.add_conditional_edges("tools", route_after_tools, {"agent": "agent", "finalize": END})
+
+    # No checkpointer: the worker is a stateless subgraph invoked per subtask.
+    return workflow.compile()
+
+
+def _log_worker_stop(state: WorkerState, reason: str) -> None:
+    """Emit the single loop-end telemetry event: why the worker stopped, plus usage.
+
+    Restores the budget-warning telemetry the routing refactor dropped. Fires once
+    per worker run, at the one router edge that terminates the loop. Carries the
+    last loop turn's finish_reason and completion tokens so a run log can verify
+    the loop turn cap is not being hit.
+
+    Args:
+        state: The worker state at loop end.
+        reason: The stop reason (natural end / turn truncated / empty turn /
+            llm_calls / tool_calls / tokens / deadline / remaining_steps /
+            loop_error).
+    """
+    terminal_finish_reason: str | None = None
+    terminal_completion_tokens: int | None = None
+    for message in reversed(state["messages"]):
+        if isinstance(message, AIMessage):
+            terminal_finish_reason = message.response_metadata.get("finish_reason")
+            terminal_completion_tokens = message.response_metadata.get("completion_tokens")
+            break
+    logger.info(
+        "worker stopping",
+        extra={
+            "correlation_id": state.get("correlation_id", "unknown"),
+            "stop_reason": reason,
+            "budget_usage": state["budget_usage"],
+            "terminal_finish_reason": terminal_finish_reason,
+            "terminal_completion_tokens": terminal_completion_tokens,
+        },
+    )
+
+
+def _deadline_expired(config: RunnableConfig) -> bool:
+    """Return whether the run's wall-clock deadline (loop clock) has passed."""
+    configurable: dict[str, Any] = config.get("configurable") or {}
+    deadline = configurable.get("deadline")
+    if deadline is None:
+        return False
+    return asyncio.get_running_loop().time() >= float(deadline)
+
+
+def _extract_json_object(text: str) -> str:
+    """Pull the JSON object out of a worker's final message text.
+
+    Tolerates a ```json fenced block or surrounding prose by taking the span
+    from the first ``{`` to the last ``}``. Returns the stripped text unchanged
+    when no object delimiters are present, letting the caller's parse raise a
+    clear error.
+
+    Args:
+        text: The raw final-message content.
+
+    Returns:
+        The best candidate JSON-object substring.
+    """
+    stripped = text.strip()
+    fenced = re.search(r"```(?:json)?\s*(\{.*\})\s*```", stripped, re.DOTALL)
+    if fenced:
+        return fenced.group(1)
+    start = stripped.find("{")
+    end = stripped.rfind("}")
+    if start != -1 and end > start:
+        return stripped[start : end + 1]
+    return stripped
+
+
+def _first_json_object(text: str) -> str | None:
+    """Return the first brace-balanced ``{...}`` span, or ``None`` if there is none.
+
+    Scans from the first ``{`` to its matching ``}`` tracking nesting depth and
+    string literals, so this is first-brace-to-matching-brace (not first-to-last):
+    trailing prose or a second object after a complete one does not corrupt the
+    candidate.
+
+    Args:
+        text: The text to scan.
+
+    Returns:
+        The first balanced object substring, or ``None``.
+    """
+    start = text.find("{")
+    if start == -1:
+        return None
+    depth = 0
+    in_string = False
+    escaped = False
+    for i in range(start, len(text)):
+        ch = text[i]
+        if in_string:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+            continue
+        if ch == '"':
+            in_string = True
+        elif ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return text[start : i + 1]
+    return None
+
+
+def _json_candidates(text: str) -> list[tuple[str, ParsePath]]:
+    """Ordered ``(candidate, parse_path)`` pairs: whole text, fenced block, first object."""
+    candidates: list[tuple[str, ParsePath]] = [(text, "strict")]
+    fenced = re.search(r"```(?:json)?\s*(.+?)\s*```", text, re.DOTALL)
+    if fenced:
+        candidates.append((fenced.group(1), "fenced"))
+    first_obj = _first_json_object(text)
+    if first_obj is not None:
+        candidates.append((first_obj, "brace"))
+    return candidates
+
+
+def _parse_worker_result_with_path(content: str) -> tuple[WorkerResult, ParsePath]:
+    """Parse a worker or finalize message, reporting which stage parsed it.
+
+    Stages, in order: strict ``json.loads`` of the whole text (``strict``);
+    fenced-JSON extraction (``fenced``); first-brace-to-matching-brace
+    extraction (``brace``); then a prose fallback that wraps any non-empty text
+    as ``content`` (``prose``, also reported for an empty text). Every failure
+    (``json.JSONDecodeError``, ``ValidationError``, or an extraction error) is
+    contained and routes to the next stage, so this is total: a prose finding is
+    a finding, and no parse error escapes. The stage name feeds the
+    ``finalize attempt`` log's ``parse_path``.
+
+    Args:
+        content: The raw final/finalize message content.
+
+    Returns:
+        ``(result, parse_path)``; ``result.content`` is empty only when the
+        text is empty.
+    """
+    stripped = content.strip()
+    for candidate, path in _json_candidates(stripped):
+        try:
+            # json.JSONDecodeError is a ValueError subclass; this contains both.
+            data = json.loads(candidate)
+        except ValueError:
+            continue
+        try:
+            return WorkerResult.model_validate(data), path
+        except ValidationError:
+            continue
+    if stripped:
+        return WorkerResult(content=stripped, uncovered=[]), "prose"
+    return WorkerResult(content=""), "prose"
+
+
+def _parse_worker_result(content: str) -> WorkerResult:
+    """Parse a worker or finalize message into a :class:`WorkerResult`, never raising.
+
+    The parse-path-reporting :func:`_parse_worker_result_with_path` without the
+    path, for callers that do not log it.
+
+    Args:
+        content: The raw final/finalize message content.
+
+    Returns:
+        A :class:`WorkerResult`; ``content`` is empty only when the text is empty.
+    """
+    return _parse_worker_result_with_path(content)[0]
+
+
+def _message_text(message: BaseMessage) -> str:
+    """Return a message's content as a plain string."""
+    content = message.content
+    return content if isinstance(content, str) else str(content)
+
+
+def _is_nudge(message: BaseMessage) -> bool:
+    """Return whether a message is a wrap-up nudge, identified by its prefix.
+
+    Keyed on :data:`_NUDGE_PREFIX` rather than the message role so the finalize
+    builder strips nudge turns regardless of how a future nudge is shaped.
+    """
+    return _message_text(message).startswith(_NUDGE_PREFIX)
+
+
+def _noop_writer(_event: object) -> None:
+    """A StreamWriter that discards events, for a standalone (unnested) run."""
+
+
+def _total_chars(messages: list[BaseMessage]) -> int:
+    """Sum the character length of every message's text content."""
+    return sum(len(_message_text(m)) for m in messages)
+
+
+def _trim_transcript(messages: list[BaseMessage], char_budget: int) -> list[BaseMessage]:
+    """Trim a transcript to ``char_budget``, keeping the seed and the newest turns.
+
+    Under budget the transcript is returned unchanged. Over budget it keeps the
+    two seed messages (the worker system prompt and the framed subtask) and as
+    many of the newest messages as fit, dropping from the middle (brief decision:
+    seed plus newest).
+
+    Args:
+        messages: The full worker transcript.
+        char_budget: The character ceiling for the finalize context.
+
+    Returns:
+        The trimmed transcript.
+    """
+    if _total_chars(messages) <= char_budget:
+        return list(messages)
+    seed = messages[:2]
+    used = _total_chars(seed)
+    tail: list[BaseMessage] = []
+    for message in reversed(messages[2:]):
+        size = len(_message_text(message))
+        if used + size > char_budget:
+            break
+        tail.append(message)
+        used += size
+    tail.reverse()
+    return [*seed, *tail]
+
+
+def _terminal_turn_state(message: AIMessage) -> DraftState:
+    """Classify one assistant turn as the loop's draft.
+
+    A turn with tool calls or without text is no draft (ABSENT). A text turn
+    that stopped on ``length`` was cut by the per-turn token cap (TRUNCATED);
+    any other or missing ``finish_reason`` is a complete draft (COMPLETE).
+
+    Args:
+        message: The assistant turn to classify.
+
+    Returns:
+        The turn's :class:`DraftState`.
+    """
+    if message.tool_calls or not _message_text(message).strip():
+        return DraftState.ABSENT
+    if message.response_metadata.get("finish_reason") == "length":
+        return DraftState.TRUNCATED
+    return DraftState.COMPLETE
+
+
+def _draft_state(transcript: Sequence[BaseMessage]) -> DraftState:
+    """Derive the draft state from a worker transcript.
+
+    Scans back to the last assistant turn, skipping tool results and wrap-up
+    nudge turns, and classifies it with :func:`_terminal_turn_state`. A
+    transcript with no assistant turn after the seed (a loop whose first call
+    failed) is ABSENT.
+
+    Args:
+        transcript: The worker's loop transcript, seed included.
+
+    Returns:
+        The transcript's :class:`DraftState`.
+    """
+    for message in reversed(transcript):
+        if isinstance(message, AIMessage):
+            return _terminal_turn_state(message)
+        if isinstance(message, ToolMessage) or _is_nudge(message):
+            continue
+        break  # a seed turn: nothing after it was an assistant turn
+    return DraftState.ABSENT
+
+
+def _last_assistant_text(messages: list[BaseMessage]) -> str:
+    """Return the last assistant message's text (for salvage), or ``""`` if none."""
+    for message in reversed(messages):
+        if isinstance(message, AIMessage):
+            return _message_text(message)
+    return ""
+
+
+def _finalize_emitter(
+    status_writer: StreamWriter | None,
+    label: str,
+    correlation_id: str,
+) -> StatusEmitter:
+    """Build a worker-labelled emitter for the finalize milestone (run_worker side)."""
+    return StreamingStatusEmitter(
+        writer=status_writer if status_writer is not None else _noop_writer,
+        agent_name=f"Researcher:{label}",
+        agent_role="worker",
+        correlation_id=correlation_id,
+    )
+
+
+async def _finalize(
+    transcript: list[BaseMessage],
+    *,
+    admission: AdmissionRouter,
+    deadline: float,
+    settings: FinalizeSettings,
+    draft_state: DraftState,
+    thinking: bool = True,
+) -> tuple[AIMessage, TokenUsage] | None:
+    """Run one finalize call: a dedicated toolless consolidation, one transport retry.
+
+    A single bounded ``worker`` call over the (nudge-stripped, trimmed) research
+    transcript, instructed to consolidate into a WorkerResult. Sampling, the
+    completion cap, and the thinking switch come from ``settings`` and the
+    ``thinking`` flag: thinking-mode-safe sampling, headroom reasoning cannot
+    consume, and (for the salvage attempt) the placed backend's thinking-off
+    kwargs resolved by the admission layer. Passes the WorkerResult JSON schema
+    as the structured-output constraint (applied only on backends that declare
+    support; otherwise the tolerant parser carries the weight). Uncounted
+    against the worker budget and outside the graph's step budget. Returns
+    ``None`` on total transport failure (after one retry), leaving run_worker to
+    salvage from the transcript.
+
+    Args:
+        transcript: The worker's research transcript.
+        admission: The admission router; the finalize call is a ``worker`` role.
+        deadline: The run's wall-clock deadline.
+        settings: The finalize call parameters from config.
+        draft_state: The loop's draft state, selecting the prompt's draft
+            guidance (the salvage retry reuses the same variant).
+        thinking: ``False`` on the salvage attempt, so the admission layer sends
+            the placed backend's ``thinking_off_kwargs``.
+
+    Returns:
+        The finalize response and its token usage, or ``None`` on total failure.
+    """
+    schema = WorkerResult.model_json_schema()
+    # Drop wrap-up nudge turns and any SystemMessage (the worker's own seed
+    # prompt): finalize supplies its own system prompt at position 0, and vLLM
+    # rejects a second, mid-conversation system message with HTTP 400.
+    clean = [
+        message
+        for message in transcript
+        if not _is_nudge(message) and not isinstance(message, SystemMessage)
+    ]
+    messages: list[BaseMessage] = [
+        SystemMessage(content=_finalize_system_prompt(schema, draft_state)),
+        *_trim_transcript(clean, _FINALIZE_TRANSCRIPT_CHAR_BUDGET),
+    ]
+    for attempt in range(_FINALIZE_ATTEMPTS):
+        try:
+            return await admission.chat(
+                "worker",
+                messages,
+                deadline=deadline,
+                temperature=settings.temperature,
+                max_tokens=settings.max_tokens,
+                structured_output=schema,
+                top_p=settings.top_p,
+                top_k=settings.top_k,
+                presence_penalty=settings.presence_penalty,
+                thinking=thinking,
+            )
+        except (BackendsExhaustedError, DeadlineExceededError, LLMClientError) as exc:
+            if attempt + 1 >= _FINALIZE_ATTEMPTS:
+                logger.warning(
+                    "finalize call failed after retry; salvaging from transcript",
+                    extra={"error_type": type(exc).__name__},
+                    exc_info=exc,
+                )
+                return None
+    return None
+
+
+@dataclass(frozen=True)
+class _FinalizeAttempt:
+    """One classified finalize attempt: the parsed result and its telemetry."""
+
+    result: WorkerResult
+    outcome: FinalizeOutcome
+    parse_path: ParsePath
+
+
+@dataclass(frozen=True)
+class _FinalizeFlow:
+    """The finalize-and-salvage flow's resolution.
+
+    ``forced`` means the accepted outcome was not OK, so the finding's status is
+    capped at PARTIAL (via the stopped flag in :func:`_derive_status`); the
+    EMPTY/ERRORED floors of the M2 status semantics still apply. ``salvage``
+    carries ``(from_outcome, to_outcome)`` when attempt 2 ran, for the
+    ``finalize salvage`` event.
+    """
+
+    result: WorkerResult
+    forced: bool
+    salvage: tuple[FinalizeOutcome, FinalizeOutcome] | None
+
+
+def _classify_attempt(
+    response: tuple[AIMessage, TokenUsage],
+    *,
+    attempt: int,
+    settings: FinalizeSettings,
+    draft_state: DraftState,
+) -> _FinalizeAttempt:
+    """Parse and classify one finalize response, emitting the ``finalize attempt`` event.
+
+    Args:
+        response: The finalize call's message and token usage.
+        attempt: 1 for the first call, 2 for the salvage retry.
+        settings: The finalize settings (the STUB floor).
+        draft_state: The loop's draft state, recorded on the event.
+
+    Returns:
+        The classified attempt.
+    """
+    message, usage = response
+    result, parse_path = _parse_worker_result_with_path(_message_text(message))
+    reasoning = message.additional_kwargs.get("reasoning_content")
+    reasoning_text = str(reasoning) if reasoning else ""
+    finish_reason = message.response_metadata.get("finish_reason")
+    outcome = classify_finalize(
+        result,
+        reasoning=reasoning_text or None,
+        finish_reason=finish_reason,
+        floor=settings.content_floor_chars,
+        parse_path=parse_path,
+    )
+    logger.info(
+        "finalize attempt",
+        extra={
+            "attempt": attempt,
+            "backend": message.response_metadata.get("backend"),
+            "outcome": outcome.value,
+            "finish_reason": finish_reason,
+            "reasoning_chars": len(reasoning_text),
+            "content_chars": len(result.content.strip()),
+            "completion_tokens": usage.completion_tokens,
+            "thinking_off_sent": message.response_metadata.get("thinking_off_sent", False),
+            "parse_path": parse_path,
+            "draft_state": draft_state.value,
+        },
+    )
+    return _FinalizeAttempt(result=result, outcome=outcome, parse_path=parse_path)
+
+
+async def _finalize_with_salvage(
+    transcript: list[BaseMessage],
+    *,
+    admission: AdmissionRouter,
+    deadline: float,
+    settings: FinalizeSettings,
+    draft_state: DraftState,
+) -> _FinalizeFlow | None:
+    """Run the finalize flow: attempt 1, classify, at most one thinking-off salvage.
+
+    Attempt 1 runs with thinking at the backend default. On REASONING_ONLY or
+    STUB (and ``settings.salvage_retry``), attempt 2 re-sends the identical
+    messages and schema with ``thinking=False``: attempt 1 failed, and attempt 2
+    changes the one per-request variable we control (thinking) and records both
+    attempts in full. For REASONING_ONLY this targets the observed mechanism;
+    for STUB the cause is not known per call, and the logged pair is what
+    decides whether thinking or the grammar is responsible. Exactly one retry,
+    never branched by outcome. Worst case is two calls.
+
+    Resolution when attempt 2 also fails its classification: STUB keeps the
+    longer of the two contents (uncovered rides with the accepted attempt);
+    REASONING_ONLY falls back to attempt 1's result, however thin.
+
+    Args:
+        transcript: The worker's research transcript.
+        admission: The admission router.
+        deadline: The run's wall-clock deadline.
+        settings: The finalize call parameters and salvage switch.
+        draft_state: The loop's draft state; both attempts use its prompt variant.
+
+    Returns:
+        The flow's resolution, or ``None`` on total transport failure of
+        attempt 1 (the caller salvages from the transcript).
+    """
+    first_response = await _finalize(
+        transcript,
+        admission=admission,
+        deadline=deadline,
+        settings=settings,
+        draft_state=draft_state,
+        thinking=True,
+    )
+    if first_response is None:
+        return None
+    first = _classify_attempt(
+        first_response, attempt=1, settings=settings, draft_state=draft_state
+    )
+    if first.outcome is FinalizeOutcome.OK:
+        return _FinalizeFlow(result=first.result, forced=False, salvage=None)
+    if not settings.salvage_retry:
+        return _FinalizeFlow(result=first.result, forced=True, salvage=None)
+
+    second_response = await _finalize(
+        transcript,
+        admission=admission,
+        deadline=deadline,
+        settings=settings,
+        draft_state=draft_state,
+        thinking=False,
+    )
+    if second_response is None:
+        # The salvage call itself transport-failed; keep attempt 1's result.
+        return _FinalizeFlow(result=first.result, forced=True, salvage=None)
+    second = _classify_attempt(
+        second_response, attempt=2, settings=settings, draft_state=draft_state
+    )
+    salvage = (first.outcome, second.outcome)
+    if second.outcome is FinalizeOutcome.OK:
+        return _FinalizeFlow(result=second.result, forced=False, salvage=salvage)
+    if second.outcome is FinalizeOutcome.STUB:
+        longer = (
+            second.result
+            if len(second.result.content.strip()) >= len(first.result.content.strip())
+            else first.result
+        )
+        return _FinalizeFlow(result=longer, forced=True, salvage=salvage)
+    # REASONING_ONLY: nothing new; attempt 1's content (possibly empty) stands.
+    return _FinalizeFlow(result=first.result, forced=True, salvage=salvage)
+
+
+def _derive_status(
+    content: str,
+    sources: list[Source],
+    uncovered: list[str],
+    *,
+    errored: bool,
+    stopped: bool,
+) -> FindingStatus:
+    """Derive a finding's status (restored M2 intent).
+
+    Precedence: ``ERRORED`` only when a failure produced no content at all;
+    ``EMPTY`` when there is no content or no sources; ``PARTIAL`` when the worker
+    was cut short (budget/deadline/headroom) or flagged uncovered gaps; ``OK``
+    otherwise. A budget-stopped worker that read real material and produced content
+    is PARTIAL, not ERRORED.
+
+    Args:
+        content: The finding's content.
+        sources: The pages the worker read.
+        uncovered: Gaps the worker flagged.
+        errored: Whether a failure (a raise, or finalize plus salvage) yielded
+            nothing.
+        stopped: Whether the loop was cut short (budget, deadline, or headroom).
+
+    Returns:
+        The derived :class:`FindingStatus`.
+    """
+    if errored and not content:
+        return FindingStatus.ERRORED
+    if not content or not sources:
+        return FindingStatus.EMPTY
+    if stopped or uncovered:
+        return FindingStatus.PARTIAL
+    return FindingStatus.OK
+
+
+def _errored_finding(
+    subtask: SubtaskSpec,
+    subtask_id: str,
+    *,
+    sources: list[Source],
+) -> Finding:
+    """Build an ERRORED finding that still carries any pages already read."""
+    return Finding(
+        subtask_id=subtask_id,
+        subtask=subtask.objective,
+        content="",
+        sources=sources,
+        status=FindingStatus.ERRORED,
+        uncovered=[],
+    )
+
+
+async def run_worker(
+    subtask: SubtaskSpec,
+    subtask_id: str,
+    *,
+    worker: Any,  # noqa: ANN401 -- the compiled worker graph from build_research_worker
+    admission: AdmissionRouter,
+    deadline: float,
+    correlation_id: str,
+    project_context: str | None = None,
+    status_writer: StreamWriter | None = None,
+    worker_max_llm_calls: int = _DEFAULT_WORKER_MAX_LLM_CALLS,
+    user_urls: Sequence[str] = (),
+    finalize_settings: FinalizeSettings | None = None,
+) -> Finding:
+    """Drive one worker end to end and assemble its Finding.
+
+    Seeds an isolated worker state (the static worker instructions plus the
+    per-run golem.md, then the framed subtask; a fresh zeroed budget; empty
+    sources), runs the bounded research loop (phase one), then finalizes (phase
+    two): a dedicated toolless consolidation call, tolerant-parsed into a
+    :class:`WorkerResult`, from which the :class:`Finding` is assembled. Phase two
+    runs only when the loop read at least one page: a worker with no sources has
+    nothing a finding could cite, so it returns a contentless finding (ERRORED
+    when the loop itself failed, EMPTY otherwise) without a finalize call, and the
+    supervisor decides whether to retry or accept the gap. Gathered sources
+    survive on every termination path, and a single worker's failure never
+    propagates; it is ERRORED only when nothing at all was recovered.
+
+    Args:
+        subtask: The subtask to investigate.
+        subtask_id: The graph-assigned UUID7 tying the finding to its subtask.
+        worker: The compiled worker graph from :func:`build_research_worker`.
+        admission: The admission router (loop calls and the finalize call).
+        deadline: The run's wall-clock deadline (loop-clock base).
+        correlation_id: The run's correlation id, threaded into worker state.
+        project_context: The resolved golem.md content for this run, if any.
+        status_writer: The research graph's status writer, threaded into the
+            worker config so worker status reaches the run's stream when nested.
+            ``None`` when the worker runs standalone (the injected writer is used).
+        worker_max_llm_calls: The worker's own LLM-call budget, used to size the
+            worker graph's ``recursion_limit`` (``2 * max_llm_calls + 3``) so it is
+            not strangled by the supervisor graph's inherited limit. Defaults to
+            the shipped research worker budget.
+        user_urls: URLs from the user's own request, seeding this worker's
+            provenance registry. The registry is installed for the whole worker
+            run (``asyncio.gather`` copies the context per task, so each worker
+            gets its own) and torn down in a ``finally``.
+        finalize_settings: The finalize call's parameters and salvage switch
+            (``limits.finalize`` in the research config). ``None`` uses the
+            config defaults.
+
+    Returns:
+        The assembled :class:`Finding`.
+    """
+    token = activate(user_urls)
+    try:
+        return await _run_worker_inner(
+            subtask,
+            subtask_id,
+            worker=worker,
+            admission=admission,
+            deadline=deadline,
+            correlation_id=correlation_id,
+            project_context=project_context,
+            status_writer=status_writer,
+            worker_max_llm_calls=worker_max_llm_calls,
+            finalize_settings=finalize_settings or FinalizeSettings(),
+        )
+    finally:
+        deactivate(token)
+
+
+async def _run_worker_inner(
+    subtask: SubtaskSpec,
+    subtask_id: str,
+    *,
+    worker: Any,  # noqa: ANN401 -- the compiled worker graph from build_research_worker
+    admission: AdmissionRouter,
+    deadline: float,
+    correlation_id: str,
+    project_context: str | None,
+    status_writer: StreamWriter | None,
+    worker_max_llm_calls: int,
+    finalize_settings: FinalizeSettings,
+) -> Finding:
+    """Drive the worker loop and finalize, inside an active provenance registry.
+
+    Split from :func:`run_worker` only so the registry's ``finally`` wraps every
+    return path, including the contained-failure ones.
+
+    Args:
+        subtask: The subtask to investigate.
+        subtask_id: The graph-assigned UUID7.
+        worker: The compiled worker graph.
+        admission: The admission router.
+        deadline: The run's wall-clock deadline.
+        correlation_id: The run's correlation id.
+        project_context: The resolved golem.md content for this run, if any.
+        status_writer: The research graph's status writer, or ``None``.
+        worker_max_llm_calls: The worker's own LLM-call budget.
+        finalize_settings: The finalize call's parameters and salvage switch.
+
+    Returns:
+        The assembled :class:`Finding`.
+    """
+    system_prompt = assemble_system_prompt(WORKER_SYSTEM_PROMPT, project_context)
+    messages: list[BaseMessage] = [
+        SystemMessage(content=system_prompt),
+        HumanMessage(content=_frame_subtask(subtask)),
+    ]
+    initial_state: AgentState = {
+        "messages": messages,
+        "status_updates": [],
+        "correlation_id": correlation_id,
+        "budget_usage": {"llm_calls": 0, "tool_calls": 0, "total_tokens": 0},
+        "sources": [],
+    }
+    config: RunnableConfig = {
+        "configurable": {
+            "deadline": deadline,
+            "worker_label": subtask.label,
+            "status_writer": status_writer,
+        },
+        # A child graph inherits the parent's recursion_limit unless it sets its
+        # own. The research (supervisor) graph's limit is research_recursion_limit
+        # (2 * max_rounds + 5), sized for the supervisor loop, which strangles a
+        # worker at ~6 turns. Give the worker a limit sized to its own call budget.
+        "recursion_limit": 2 * worker_max_llm_calls + 3,
+    }
+
+    emitter = _finalize_emitter(status_writer, subtask.label, correlation_id)
+
+    try:
+        final_state = await worker.ainvoke(initial_state, config=config)
+    except (BackendsExhaustedError, DeadlineExceededError, LLMClientError) as exc:
+        # Last resort: something escaped the loop's own containment before any
+        # state was returned, so no sources can be preserved here. Log the cause
+        # (type, message, traceback) so the errored Finding is diagnosable.
+        logger.warning(
+            "worker raised; returning an errored finding",
+            extra={
+                "correlation_id": correlation_id,
+                "subtask_id": subtask_id,
+                "error_type": type(exc).__name__,
+            },
+            exc_info=exc,
+        )
+        return _errored_finding(subtask, subtask_id, sources=[])
+
+    # Phase two: finalize. Sources gathered by the loop survive on every path
+    # because the loop contains its own failures (ainvoke returns state).
+    sources: list[Source] = list(final_state.get("sources", []))
+    transcript: list[BaseMessage] = list(final_state["messages"])
+    loop_error = bool(final_state.get("loop_error", False))
+    usage: BudgetUsage = final_state["budget_usage"]
+    # Derived once, before the guard, so the skipped event can record it too.
+    draft_state = _draft_state(transcript)
+
+    if not sources:
+        # No page was read, so nothing a finding said could be cited: do not
+        # call finalize at all. Zero sources is a normal outcome (searches that
+        # failed, a budget hit before the first fetch, a model that answered from
+        # memory), and the single status derivation still decides the label:
+        # ERRORED when the loop itself failed, EMPTY otherwise. The transcript's
+        # ToolMessage count is logged as tool_attempts because it includes soft
+        # failures, which budget_usage["tool_calls"] also counts; only
+        # ``sources`` tracks successful reads.
+        status = _derive_status("", [], [], errored=loop_error, stopped=True)
+        logger.info(
+            "finalize skipped",
+            extra={
+                "correlation_id": correlation_id,
+                "subtask_id": subtask_id,
+                "loop_error": loop_error,
+                "draft_state": draft_state.value,
+                "status": status.value,
+                "tool_attempts": sum(isinstance(m, ToolMessage) for m in transcript),
+                "llm_calls": usage["llm_calls"],
+                "tool_calls": usage["tool_calls"],
+                "tokens": usage["total_tokens"],
+            },
+        )
+        return Finding(
+            subtask_id=subtask_id,
+            subtask=subtask.objective,
+            content="",
+            sources=[],
+            status=status,
+            uncovered=[],
+        )
+
+    # Natural end: the loop left a complete draft (a final message with text, no
+    # tool calls, not cut by the per-turn cap). Anything else (pending tool calls,
+    # a tool result, an empty or truncated turn, a contained failure) means the
+    # loop was cut short -> PARTIAL, not OK.
+    natural_end = draft_state is DraftState.COMPLETE
+
+    await emitter.emit("synthesizing", "Writing up findings")
+    flow = await _finalize_with_salvage(
+        transcript,
+        admission=admission,
+        deadline=deadline,
+        settings=finalize_settings,
+        draft_state=draft_state,
+    )
+    if flow is not None:
+        result = flow.result
+        finalize_failed = False
+        forced = flow.forced
+    else:
+        # Total transport failure of the finalize call: salvage the loop's own
+        # last write-up from the transcript, as before.
+        result = _parse_worker_result(_last_assistant_text(transcript))
+        finalize_failed = True
+        forced = False
+
+    content = result.content
+    uncovered = list(result.uncovered)
+    if draft_state is DraftState.TRUNCATED and TRUNCATED_TURN_NOTE not in uncovered:
+        # A code-authored gap, after the model's own entries: the cut turn is a
+        # fact about the run, not something the model had to notice.
+        uncovered.append(TRUNCATED_TURN_NOTE)
+    status = _derive_status(
+        content,
+        sources,
+        uncovered,
+        errored=finalize_failed and not content,
+        # A non-OK finalize outcome caps the finding at PARTIAL, the same way a
+        # cut-short loop does; the EMPTY/ERRORED floors still apply.
+        stopped=(not natural_end) or forced,
+    )
+    if flow is not None and flow.salvage is not None:
+        from_outcome, to_outcome = flow.salvage
+        logger.info(
+            "finalize salvage",
+            extra={
+                "from_outcome": from_outcome.value,
+                "to_outcome": to_outcome.value,
+                "status": status.value,
+            },
+        )
+    try:
+        return Finding(
+            subtask_id=subtask_id,
+            subtask=subtask.objective,
+            content=content,
+            sources=sources,
+            status=status,
+            uncovered=uncovered,
+        )
+    except ValidationError as exc:
+        # The Finding invariant (EMPTY and ERRORED carry no content) is a bug
+        # alarm, never control flow: a status derivation that disagrees with it
+        # is contained here as an ERRORED finding that keeps the pages read, and
+        # the run continues. Only the validator's messages are logged; the
+        # offending content is unsourced and never reaches the log.
+        logger.error(
+            "finding invariant violated",
+            extra={
+                "correlation_id": correlation_id,
+                "subtask_id": subtask_id,
+                "status": status.value,
+                "content_chars": len(content),
+                "source_count": len(sources),
+                "error": "; ".join(err["msg"] for err in exc.errors(include_input=False)),
+            },
+        )
+        return _errored_finding(subtask, subtask_id, sources=sources)

@@ -55,6 +55,38 @@ class LLMTimeoutError(LLMClientError):
     """
 
 
+class LLMStallError(LLMClientError):
+    """A streaming LLM call went silent past the stall timeout.
+
+    Raised by the streaming client path when the gap since the last SSE event
+    exceeds the configured stall threshold. This is a liveness bound, not a
+    duration bound: a healthy multi-minute generation that keeps emitting tokens
+    never trips it. Carries a structured payload (mirroring the ``_status_error``
+    pattern) so the admission layer and logs can reason about the stall.
+
+    Args:
+        message: Human-readable description of the stall.
+        backend_name: The backend whose stream went silent.
+        seconds_since_last_event: The silent gap that tripped the threshold.
+        events_received: Number of SSE events received before the stall.
+        chars_aggregated: Characters aggregated (content plus reasoning) so far.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        backend_name: str,
+        *,
+        seconds_since_last_event: float,
+        events_received: int,
+        chars_aggregated: int,
+    ) -> None:
+        super().__init__(message, backend_name)
+        self.seconds_since_last_event = seconds_since_last_event
+        self.events_received = events_received
+        self.chars_aggregated = chars_aggregated
+
+
 class NoCapableBackendError(GolemError):
     """No backend matches the required capabilities.
 
@@ -92,4 +124,27 @@ class BudgetExhaustedError(GolemError):
 
     Args:
         message: Human-readable description of the error.
+    """
+
+
+class DeadlineExceededError(GolemError):
+    """A research call could not acquire a backend slot before its deadline.
+
+    Raised by the admission layer when the wall-clock deadline passes while a
+    call is waiting for a free slot. Contention alone never raises this; only
+    the deadline does.
+
+    Args:
+        message: Human-readable description of the deadline expiry.
+    """
+
+
+class BackendsExhaustedError(GolemError):
+    """Every candidate backend failed to answer within the retry budget.
+
+    Raised by the admission layer when repeated request-path reachability
+    failures use up ``max_call_retries`` without a successful call.
+
+    Args:
+        message: Human-readable description of the exhaustion.
     """

@@ -16,6 +16,7 @@ from golem.config import TopologyLimits
 from golem.llm.models import TokenUsage
 from golem.status import CollectingStatusEmitter
 from golem.tools.base import ToolResult
+from golem.tools.fetch_webpage import PROVENANCE_REJECTION, PROVENANCE_REPEAT_REJECTION
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -291,6 +292,107 @@ async def test_execute_tools_increments_tool_calls() -> None:
     )
 
     assert result["budget_usage"]["tool_calls"] == 5
+
+
+async def test_provenance_rejection_does_not_increment_tool_calls() -> None:
+    """A refused fabrication costs no network call, so it costs no budget either.
+
+    Charging for it would push a worker toward silence for attempting something
+    the harness refused before it reached the wire.
+    """
+    tc = _make_tool_call("fetch_webpage", {"url": "https://guessed.test/invented"})
+    ai_msg = AIMessage(content="", tool_calls=[tc])
+    state = _make_state(messages=[HumanMessage(content="x"), ai_msg], tool_calls=3)
+    registry = MagicMock()
+    registry.invoke = AsyncMock(
+        return_value=ToolResult(success=False, data="", error=PROVENANCE_REJECTION)
+    )
+
+    result = await execute_tools(
+        state,
+        registry=registry,
+        emitter=CollectingStatusEmitter(),
+        limits=_make_limits(),
+    )
+
+    assert result["budget_usage"]["tool_calls"] == 3  # unchanged
+    assert len(result["messages"]) == 1  # the worker still sees the error
+
+
+async def test_repeat_provenance_rejection_is_billable() -> None:
+    """The first attempt stays free; retrying the same refused URL costs budget.
+
+    Budget is the only feedback that reliably stops the retry loop, since the
+    rejection message tells the worker to search, which it does, and then it
+    wants the same recalled URL again.
+    """
+    tc = _make_tool_call("fetch_webpage", {"url": "https://guessed.test/invented"})
+    ai_msg = AIMessage(content="", tool_calls=[tc])
+    state = _make_state(messages=[HumanMessage(content="x"), ai_msg], tool_calls=3)
+    registry = MagicMock()
+    registry.invoke = AsyncMock(
+        return_value=ToolResult(success=False, data="", error=PROVENANCE_REPEAT_REJECTION)
+    )
+
+    result = await execute_tools(
+        state,
+        registry=registry,
+        emitter=CollectingStatusEmitter(),
+        limits=_make_limits(),
+    )
+
+    assert result["budget_usage"]["tool_calls"] == 4
+
+
+async def test_ordinary_tool_error_still_increments_tool_calls() -> None:
+    """Only provenance rejections are exempt; a not-found rejection spent a fetch."""
+    tc = _make_tool_call("fetch_webpage", {"url": "https://real.test/gone"})
+    ai_msg = AIMessage(content="", tool_calls=[tc])
+    state = _make_state(messages=[HumanMessage(content="x"), ai_msg], tool_calls=3)
+    registry = MagicMock()
+    registry.invoke = AsyncMock(
+        return_value=ToolResult(
+            success=False,
+            data="",
+            error=(
+                "the page does not exist; the site returned a not-found page. "
+                "Do not retry variants of this URL."
+            ),
+        )
+    )
+
+    result = await execute_tools(
+        state,
+        registry=registry,
+        emitter=CollectingStatusEmitter(),
+        limits=_make_limits(),
+    )
+
+    assert result["budget_usage"]["tool_calls"] == 4
+
+
+async def test_mixed_batch_charges_only_the_non_exempt_calls() -> None:
+    """One rejection plus one real fetch in the same turn charges exactly one."""
+    tc1 = _make_tool_call("fetch_webpage", {"url": "https://guessed.test/x"}, "tc-1")
+    tc2 = _make_tool_call("fetch_webpage", {"url": "https://real.test/y"}, "tc-2")
+    ai_msg = AIMessage(content="", tool_calls=[tc1, tc2])
+    state = _make_state(messages=[HumanMessage(content="x"), ai_msg], tool_calls=0)
+    registry = MagicMock()
+    registry.invoke = AsyncMock(
+        side_effect=[
+            ToolResult(success=False, data="", error=PROVENANCE_REJECTION),
+            ToolResult(success=True, data="page content"),
+        ]
+    )
+
+    result = await execute_tools(
+        state,
+        registry=registry,
+        emitter=CollectingStatusEmitter(),
+        limits=_make_limits(),
+    )
+
+    assert result["budget_usage"]["tool_calls"] == 1
 
 
 async def test_execute_tools_emits_tool_call_and_result_events() -> None:

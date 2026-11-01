@@ -1,10 +1,99 @@
 """System prompt assembly for agent topologies."""
 
 import logging
+from collections.abc import Mapping
+from pathlib import Path
+from typing import Final
+
+from golem.agent.research.models import DraftState
 
 logger = logging.getLogger(__name__)
 
 _SEPARATOR = "\n\n---\n\n"
+
+# The research worker's finalize system instruction: the toolless consolidation
+# call that turns the worker's research transcript into a WorkerResult. {schema}
+# is the WorkerResult JSON schema dump and {draft_guidance} the
+# FINALIZE_DRAFT_GUIDANCE paragraph for the loop's DraftState, both filled in at
+# call time. Finalize preserves; it does not abstract: the loop's terminal
+# write-up (when there is one) is its primary input, and the wording here is
+# contract-tested, so edit deliberately. The thinking-off salvage retry reuses
+# the same variant; disabling thinking is a request kwarg, not a prompt change.
+FINALIZE_SYSTEM_PROMPT = (
+    "You have finished researching the subtask shown in the transcript below. "
+    "Write the finding now as a single JSON object and nothing else: no tool "
+    "calls, no prose outside the object. It must match this schema:\n\n"
+    "{schema}\n\n"
+    "{draft_guidance}\n\n"
+    "content is prose: one or more paragraphs in a single JSON string, with "
+    "no markdown headings, lists, tables, or line breaks. List genuinely "
+    "uncovered aspects in uncovered; use an empty list if none. Do not invent "
+    "content or gaps."
+)
+
+# The draft paragraph of the finalize prompt, selected in code from the state
+# of the loop's terminal turn (DraftState), never by the model. Each variant
+# keeps the model inside the transcript: a draft is restructured, a truncated
+# draft is completed from the pages read, and with no draft the finding is
+# written from the pages alone.
+FINALIZE_DRAFT_GUIDANCE: Final[Mapping[DraftState, str]] = {
+    DraftState.COMPLETE: (
+        "Your final message in the transcript is your draft. Treat it as the "
+        "primary source for content, and the fetched pages as the record behind "
+        "it. Restructure it into the schema and keep every claim tied to the "
+        "pages in the transcript. Preserve every concrete fact, figure, date, "
+        "named index or series, and source attribution that the draft and the "
+        "pages established. Do not generalize, shorten, or summarize specifics "
+        "away."
+    ),
+    DraftState.TRUNCATED: (
+        "Your final message in the transcript is your draft, but it was cut off "
+        "at the length limit. Keep what it says and complete it using only the "
+        "pages in the transcript. Preserve every concrete fact, figure, date, "
+        "named index or series, and source attribution that the draft and the "
+        "pages established. Do not generalize, shorten, or summarize specifics "
+        "away."
+    ),
+    DraftState.ABSENT: (
+        "There is no draft: the transcript ends without a final message from "
+        "you. Write the findings from the search results and pages in the "
+        "transcript only, preserving every concrete fact, figure, date, and "
+        "source attribution those pages established. Do not use knowledge that "
+        "is not in the transcript."
+    ),
+}
+"""Finalize draft guidance by :class:`DraftState`, filled into ``{draft_guidance}``."""
+
+# Per-process golem.md cache keyed by path: (mtime_ns, text). Distinct paths do
+# not collide, so this stays correct across topologies that share a process.
+_golem_md_cache: dict[Path, tuple[int, str]] = {}
+
+
+def resolve_golem_md(path: Path | None) -> str:
+    """Return the golem.md content for a run, re-reading only when it changed.
+
+    Stats the file's modification time and returns the cached text when the
+    mtime is unchanged since the last read, re-reading and re-caching otherwise.
+    This is the hot-reload mechanism for the research topology: each run resolves
+    the current golem.md without a watcher thread, so edits take effect on the
+    next run. An absent or unset path yields an empty string (no extra context).
+
+    Args:
+        path: The configured golem.md path, or ``None`` when unset.
+
+    Returns:
+        The current golem.md text, or ``""`` when the file is unset or absent.
+    """
+    if path is None or not path.exists():
+        return ""
+    mtime_ns = path.stat().st_mtime_ns
+    cached = _golem_md_cache.get(path)
+    if cached is not None and cached[0] == mtime_ns:
+        return cached[1]
+    text = path.read_text()
+    _golem_md_cache[path] = (mtime_ns, text)
+    logger.debug("Loaded golem.md", extra={"path": str(path), "chars": len(text)})
+    return text
 
 
 def assemble_system_prompt(
