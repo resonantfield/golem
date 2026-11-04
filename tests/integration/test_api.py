@@ -472,3 +472,35 @@ async def test_blocking_response_neutralizes_reasoning_tags() -> None:
 
     content = resp.json()["choices"][0]["message"]["content"]
     assert content == "&lt;think>hidden&lt;/think> visible <b>ok</b>"
+
+
+async def test_streaming_with_client_system_sends_single_leading_system() -> None:
+    """A client system message (e.g. an Open WebUI system prompt) must not reach
+    the backend as a second system message: Qwen's chat template rejects any
+    system message not at index 0 with HTTP 400, which silently emptied the
+    quick topology's streamed reply. It is merged into Golem's leading prompt.
+    """
+    mock_client = make_scripted_client([AIMessage(content="Merged answer")])
+    config = _make_config()
+    app = create_app(config=config)
+    with patch("golem.api.dependencies.LLMClient", return_value=mock_client):
+        await setup_dependencies(app, config=config, probe_factory=_idle_probe_factory())
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        resp = await client.post(
+            "/v1/chat/completions",
+            json={
+                "model": "mock",
+                "messages": [
+                    {"role": "system", "content": "Client says: be brief."},
+                    {"role": "user", "content": "Hello"},
+                ],
+                "stream": True,
+            },
+        )
+    await teardown_dependencies(app)
+
+    sent = mock_client.chat.call_args.args[0]
+    roles = [type(m).__name__ for m in sent]
+    assert roles == ["SystemMessage", "HumanMessage"]
+    assert "Client says: be brief." in sent[0].content
+    assert "Merged answer" in resp.text

@@ -11,6 +11,17 @@ logger = logging.getLogger(__name__)
 
 _SEPARATOR = "\n\n---\n\n"
 
+# Lead-in for system instructions supplied by the chat client (e.g. an Open
+# WebUI system prompt or Memory block). Golem's own prompt carries the tool-use
+# contract and golem.md, so it stays first and wins on conflict; the client text
+# is appended beneath this header rather than sent as a second system message,
+# which Qwen's chat template rejects ("System message must be at the beginning").
+CLIENT_INSTRUCTIONS_HEADER: Final[str] = (
+    "Additional instructions from the chat client follow. Apply them where they "
+    "do not conflict with the instructions above; where they conflict, the "
+    "instructions above take precedence."
+)
+
 # The research worker's finalize system instruction: the toolless consolidation
 # call that turns the worker's research transcript into a WorkerResult. {schema}
 # is the WorkerResult JSON schema dump and {draft_guidance} the
@@ -119,3 +130,25 @@ def assemble_system_prompt(
     if project_context is None:
         return topology_prompt
     return f"{project_context}{_SEPARATOR}{topology_prompt}"
+
+
+def merge_client_instructions(system_prompt: str, client_instructions: list[str]) -> str:
+    """Append chat-client system instructions beneath Golem's system prompt.
+
+    Golem's prompt stays first and authoritative. Client instructions follow
+    :data:`CLIENT_INSTRUCTIONS_HEADER`, in the order given, separated by the
+    standard section separator. Blank entries are dropped.
+
+    Args:
+        system_prompt: Golem's assembled system prompt.
+        client_instructions: System-message texts supplied by the chat client.
+
+    Returns:
+        ``system_prompt`` unchanged when there is no non-blank client
+        instruction, otherwise the merged prompt.
+    """
+    kept = [text.strip() for text in client_instructions if text.strip()]
+    if not kept:
+        return system_prompt
+    client_section = "\n\n".join(kept)
+    return f"{system_prompt}{_SEPARATOR}{CLIENT_INSTRUCTIONS_HEADER}\n\n{client_section}"

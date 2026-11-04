@@ -3,7 +3,13 @@
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
-from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
+from langchain_core.messages import (
+    AIMessage,
+    BaseMessage,
+    HumanMessage,
+    SystemMessage,
+    ToolMessage,
+)
 
 from golem.agent.nodes import (
     _BUDGET_EXHAUSTED_KEY,
@@ -11,6 +17,7 @@ from golem.agent.nodes import (
     execute_tools,
     should_continue,
 )
+from golem.agent.prompts import CLIENT_INSTRUCTIONS_HEADER
 from golem.agent.state import AgentState, BudgetUsage
 from golem.config import TopologyLimits
 from golem.llm.models import TokenUsage
@@ -177,6 +184,106 @@ async def test_call_model_suppresses_reasoning_when_stream_thinking_false() -> N
 
     summaries = [e.summary for e in emitter.events]
     assert not any("secret thoughts" in s for s in summaries)
+
+
+# ---------------------------------------------------------------------------
+# call_model -- client system messages
+# ---------------------------------------------------------------------------
+
+
+async def _sent_messages(messages: list[Any], system_prompt: str = "GOLEM") -> list[BaseMessage]:  # noqa: ANN401
+    """Run call_model over ``messages`` and return what it sent to the client."""
+    client = _mock_client()
+    await call_model(
+        _make_state(messages),
+        client=client,
+        system_prompt=system_prompt,
+        tool_schemas=None,
+        emitter=CollectingStatusEmitter(),
+        limits=_make_limits(),
+    )
+    sent: list[BaseMessage] = client.chat.call_args.args[0]
+    return sent
+
+
+async def test_call_model_without_client_system_sends_golem_prompt_unchanged() -> None:
+    sent = await _sent_messages([HumanMessage(content="Hi")])
+
+    assert isinstance(sent[0], SystemMessage)
+    assert sent[0].content == "GOLEM"
+    assert [type(m) for m in sent] == [SystemMessage, HumanMessage]
+
+
+async def test_call_model_merges_client_system_into_single_leading_system() -> None:
+    sent = await _sent_messages(
+        [SystemMessage(content="Answer like a pirate."), HumanMessage(content="Hi")]
+    )
+
+    systems = [m for m in sent if isinstance(m, SystemMessage)]
+    assert len(systems) == 1
+    assert sent[0] is systems[0]
+    merged = systems[0].content
+    assert isinstance(merged, str)
+    # Golem's prompt leads and stays authoritative; client text follows the header.
+    assert merged.startswith("GOLEM")
+    assert merged.index(CLIENT_INSTRUCTIONS_HEADER) < merged.index("Answer like a pirate.")
+    assert [type(m) for m in sent] == [SystemMessage, HumanMessage]
+
+
+async def test_call_model_hoists_mid_conversation_system_and_keeps_turn_order() -> None:
+    sent = await _sent_messages(
+        [
+            SystemMessage(content="first"),
+            HumanMessage(content="q1"),
+            AIMessage(content="a1"),
+            SystemMessage(content="second"),
+            HumanMessage(content="q2"),
+        ]
+    )
+
+    assert [type(m) for m in sent] == [SystemMessage, HumanMessage, AIMessage, HumanMessage]
+    assert [m.content for m in sent[1:]] == ["q1", "a1", "q2"]
+    merged = sent[0].content
+    assert isinstance(merged, str)
+    assert merged.index("first") < merged.index("second")
+
+
+async def test_call_model_ignores_blank_client_system() -> None:
+    sent = await _sent_messages([SystemMessage(content="   "), HumanMessage(content="Hi")])
+
+    assert sent[0].content == "GOLEM"
+    assert [type(m) for m in sent] == [SystemMessage, HumanMessage]
+
+
+async def test_call_model_merges_text_blocks_from_list_content() -> None:
+    sent = await _sent_messages(
+        [
+            SystemMessage(content=[{"type": "text", "text": "Be brief."}]),
+            HumanMessage(content="Hi"),
+        ]
+    )
+
+    merged = sent[0].content
+    assert isinstance(merged, str)
+    assert "Be brief." in merged
+    assert "{'type'" not in merged
+
+
+async def test_call_model_does_not_rewrite_state_messages() -> None:
+    client_system = SystemMessage(content="Answer like a pirate.")
+    state = _make_state([client_system, HumanMessage(content="Hi")])
+
+    result = await call_model(
+        state,
+        client=_mock_client(),
+        system_prompt="GOLEM",
+        tool_schemas=None,
+        emitter=CollectingStatusEmitter(),
+        limits=_make_limits(),
+    )
+
+    assert state["messages"][0] is client_system
+    assert [type(m) for m in result["messages"]] == [AIMessage]
 
 
 # ---------------------------------------------------------------------------
