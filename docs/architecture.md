@@ -265,7 +265,7 @@ All logging routes through `structlog`. Three independent knobs control output, 
 
 ### Health Monitor and Status Page
 
-A background `HealthMonitor` probes every backend and external tool at startup and then every `health_interval` seconds. Each probe records an immutable `HealthStatus` snapshot (state, reason, last-checked time, latency). `GET /health` returns 200 always (it is a liveness endpoint) with a per-component map and an `ok`/`degraded` status driven by backend health; `GET /` renders the same data as a human status page. The research admission layer reads the monitor for placement and marks a backend unavailable on a request-path transport failure, which the next periodic probe clears once the backend returns.
+A background `HealthMonitor` probes every backend and external tool at startup and then every `health_interval` seconds. Each probe records an immutable `HealthStatus` snapshot (state, reason, last-checked time, latency). `GET /health` returns 200 always (it is a liveness endpoint) with a per-component map and an `ok`/`degraded` status driven by backend health; `GET /` renders the same data as a human status page, together with the loaded configuration: the file it came from and when that file last changed, each backend's settings checked against what its server reports (model, context length, slots, vision), the topologies, and the remaining settings. The research admission layer reads the monitor for placement and marks a backend unavailable on a request-path transport failure, which the next periodic probe clears once the backend returns.
 
 ### Status Streaming
 

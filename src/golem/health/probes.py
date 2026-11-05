@@ -184,7 +184,8 @@ class BackendStatusRow(BaseModel):
 
     Args:
         health: The latest probe snapshot.
-        stalled: Whether the monitor's stall counter has reached its threshold.
+        stalled: Whether the backend has been busy without progress for the
+            monitor's stall threshold.
         marked_down: Whether an explicit request-path mark-down override is active.
         checked_at: Wall-clock time of the last probe (for the "probe age" cell),
             or ``None`` before the first probe.

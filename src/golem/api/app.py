@@ -5,6 +5,7 @@ import logging
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any
 
 import structlog
@@ -30,7 +31,13 @@ from golem.api.streaming import (
     format_token,
     neutralize_reasoning_tags,
 )
-from golem.config import GolemConfig, ResearchLimits, load_config
+from golem.config import (
+    ConfigSource,
+    GolemConfig,
+    ResearchLimits,
+    describe_config_source,
+    load_config,
+)
 from golem.health.monitor import HealthMonitor
 from golem.logging_config import configure_logging
 from golem.status import StatusEvent, current_correlation_id, new_correlation_id
@@ -154,13 +161,15 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     Yields:
         Control to the running application.
     """
-    config = load_config()
+    yaml_path = Path("golem.yaml")
+    config_source = describe_config_source(yaml_path)
+    config = load_config(yaml_path)
     configure_logging(
         config.log_level,
         log_format=config.log_format,
         third_party_level=config.log_third_party_level,
     )
-    await setup_dependencies(app, config=config)
+    await setup_dependencies(app, config=config, config_source=config_source)
     logger.info("Golem startup complete")
     yield
     await teardown_dependencies(app)
@@ -244,16 +253,26 @@ def create_app(config: GolemConfig | None = None) -> FastAPI:
 
     @app.get("/", include_in_schema=False)
     async def status_page(request: Request) -> HTMLResponse:
-        """Render the human-facing HTML status page from the health monitor.
+        """Render the human-facing HTML status page from the monitor and config.
 
-        Auto-refreshes client-side via an HTML meta refresh. Reads the same
-        monitor off ``app.state`` that ``/health`` uses; renders an empty page
-        if the monitor is not yet present.
+        Auto-refreshes client-side via an HTML meta refresh at half the probe
+        interval. Reads the same monitor off ``app.state`` that ``/health``
+        uses, plus the loaded config and where it came from; renders an empty
+        health view if the monitor is not yet present.
         """
         monitor: HealthMonitor | None = getattr(request.app.state, "health_monitor", None)
+        config: GolemConfig | None = getattr(request.app.state, "golem_config", None)
+        config_source: ConfigSource | None = getattr(request.app.state, "config_source", None)
         now = datetime.now(UTC)
         if monitor is None:
-            body = render_status_page(degraded=False, backends={}, tools={}, now=now)
+            body = render_status_page(
+                degraded=False,
+                backends={},
+                tools={},
+                now=now,
+                config=config,
+                config_source=config_source,
+            )
         else:
             body = render_status_page(
                 degraded=monitor.is_degraded(),
@@ -261,6 +280,8 @@ def create_app(config: GolemConfig | None = None) -> FastAPI:
                 tools=monitor.tool_components(),
                 now=now,
                 supervisor_backends=_supervisor_backends(request.app),
+                config=config,
+                config_source=config_source,
             )
         return HTMLResponse(body)
 

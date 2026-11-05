@@ -7,14 +7,18 @@ initial probe runs against unreachable local backends, which fails fast and does
 not block startup (the point of the non-fatal probe).
 """
 
+from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any
 
 import pytest
+import yaml
 from fastapi import FastAPI, HTTPException
 
 from golem.api.dependencies import get_graph, setup_dependencies, teardown_dependencies
 from golem.config import (
     BackendConfig,
+    ConfigSource,
     GolemConfig,
     ResearchLimits,
     ResearchRoleBudget,
@@ -88,5 +92,60 @@ async def test_dispatch_builds_react_and_research_and_skips_unsupported() -> Non
         with pytest.raises(HTTPException) as excinfo:
             get_graph(app, "collab")
         assert excinfo.value.status_code == 400
+    finally:
+        await teardown_dependencies(app)
+
+
+async def test_loading_from_yaml_records_config_source(tmp_path: Path) -> None:
+    yaml_path = tmp_path / "golem.yaml"
+    yaml_path.write_text(
+        yaml.safe_dump(
+            {
+                "backends": {
+                    "sup": {
+                        "url": "http://localhost:9/v1",
+                        "model_name": "m",
+                        "capabilities": ["text"],
+                        "server_type": "llama-server",
+                    }
+                },
+                "topologies": {
+                    "quick": {
+                        "display_name": "Quick",
+                        "builder": "react",
+                        "role_backends": {"default": "sup"},
+                    }
+                },
+                "project_context_file": None,
+            }
+        )
+    )
+    app = FastAPI()
+    await setup_dependencies(app, yaml_path=yaml_path)
+    try:
+        source: ConfigSource = app.state.config_source
+        assert source.path == yaml_path.resolve()
+        assert source.modified_at is not None
+    finally:
+        await teardown_dependencies(app)
+
+
+async def test_prebuilt_config_stores_the_supplied_source() -> None:
+    source = ConfigSource(
+        path=Path("/app/golem.yaml"), modified_at=None, loaded_at=datetime.now(UTC)
+    )
+    app = FastAPI()
+    await setup_dependencies(app, config=_config(), config_source=source)
+    try:
+        assert app.state.config_source is source
+    finally:
+        await teardown_dependencies(app)
+
+
+async def test_prebuilt_config_without_a_source_records_none() -> None:
+    app = FastAPI()
+    await setup_dependencies(app, config=_config())
+    try:
+        assert app.state.config_source is None
     finally:
         await teardown_dependencies(app)

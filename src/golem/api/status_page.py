@@ -1,4 +1,4 @@
-"""Server-rendered HTML status page over the health monitor.
+"""Server-rendered HTML status page over the health monitor and the loaded config.
 
 A single pure function, :func:`render_status_page`, builds a complete, self-contained
 HTML document (inline ``<style>``, no JavaScript, no external assets, no template
@@ -6,17 +6,43 @@ engine). It is unit-testable without a monitor or a real clock because all input
 passed in.
 
 Backends render the rich probe view (state, occupancy, progress/stall, throughput,
-KV cache, probe age); external tools render the simpler liveness view.
+KV cache, server-specific engine readings, probe age); external tools render the
+simpler liveness view. When a config is passed, the page adds where it was loaded
+from, each backend's settings beside what its server reports (flagging any
+mismatch), the topologies, and the remaining top-level settings. The comparison
+happens here rather than in the monitor so the monitor stays config-blind.
 """
 
 import html
-from datetime import datetime
+from collections.abc import Mapping
+from datetime import UTC, datetime
+from typing import Final
 
+from golem.config import BackendConfig, ConfigSource, GolemConfig, TopologyConfig
 from golem.health.models import HealthState, HealthStatus
-from golem.health.probes import BackendState, BackendStatusRow
+from golem.health.probes import BackendHealth, BackendInfo, BackendState, BackendStatusRow
 
-# Seconds in a minute, named to satisfy ruff's magic-value rule.
+# Seconds in a minute and tokens in a "k", named to satisfy ruff's magic-value rule.
 _MINUTE = 60
+_THOUSAND = 1000
+
+# The page refreshes at half the probe interval, so a new probe result shows
+# within half a round of landing. Below this floor the page would mostly
+# re-render unchanged data.
+_MIN_REFRESH_SECONDS: Final[int] = 2
+# The refresh used when no config is loaded yet, and so no probe interval is known.
+_DEFAULT_REFRESH_SECONDS: Final[int] = 10
+
+# Config fields that get their own column or section. Every other field is listed
+# in the settings line beneath its row (or in the settings table), so a field added
+# to the config models later appears on the page without a change here.
+_BACKEND_COLUMNS: Final[frozenset[str]] = frozenset(
+    {"url", "model_name", "server_type", "max_context_tokens", "slots"}
+)
+_TOPOLOGY_COLUMNS: Final[frozenset[str]] = frozenset({"display_name", "builder", "role_backends"})
+_CONFIG_SECTIONS: Final[frozenset[str]] = frozenset({"backends", "topologies"})
+
+_WARN = "&#9888;"
 
 # Per-tool-state display text and indicator colour.
 _STATE_DISPLAY: dict[HealthState, tuple[str, str]] = {
@@ -43,15 +69,34 @@ h1{display:inline;font-size:1.4rem;margin-right:.5rem}
 color:#fff;font-weight:600;font-size:.85rem;vertical-align:middle}
 .badge.ok{background:#1a7f37}
 .badge.degraded{background:#cf222e}
-.updated{color:#6e7781;font-size:.85rem;margin:.1rem 0 1.2rem}
+.meta{margin:.1rem 0 1.2rem}
+.updated{color:#6e7781;font-size:.85rem;margin:.1rem 0}
 h2{font-size:1rem;margin:1.2rem 0 .4rem}
-table{border-collapse:collapse;width:100%;max-width:960px;font-size:.9rem}
-th,td{text-align:left;padding:.35rem .6rem;border-bottom:1px solid #d0d7de}
+table{border-collapse:collapse;width:100%;max-width:1200px;font-size:.9rem}
+th,td{text-align:left;padding:.35rem .6rem;border-bottom:1px solid #d0d7de;vertical-align:top}
 th{color:#6e7781;font-weight:600}
-td.empty{color:#6e7781}
+td.empty,.muted{color:#6e7781}
+tr.main td{border-bottom:0;padding-bottom:.1rem}
+tr.settings td{padding-top:0}
+.kv{font-family:ui-monospace,monospace;font-size:.8rem;color:#57606a;
+columns:20rem;column-gap:1.5rem}
+.kv div{break-inside:avoid}
+td.nowrap{white-space:nowrap}
 .dot{font-size:.8rem;vertical-align:middle}
 .warn{color:#9a6700;font-weight:600}
 """
+
+
+def refresh_seconds(health_interval: float) -> int:
+    """Return the page's auto-refresh period for a probe interval.
+
+    Args:
+        health_interval: Seconds between health probe rounds.
+
+    Returns:
+        Half the probe interval in whole seconds, never below two seconds.
+    """
+    return max(_MIN_REFRESH_SECONDS, int(health_interval / 2))
 
 
 def _relative_time(checked_at: datetime | None, now: datetime) -> str:
@@ -71,6 +116,83 @@ def _relative_time(checked_at: datetime | None, now: datetime) -> str:
     if seconds < _MINUTE:
         return f"{seconds}s ago"
     return f"{seconds // _MINUTE}m ago"
+
+
+def _timestamp(moment: datetime) -> str:
+    """Return an absolute UTC timestamp like ``"2026-11-04 11:58:02 UTC"``."""
+    return moment.astimezone(UTC).strftime("%Y-%m-%d %H:%M:%S UTC")
+
+
+def _compact_tokens(count: int) -> str:
+    """Abbreviate a token count to thousands, e.g. ``144421`` to ``"144k"``."""
+    if count < _THOUSAND:
+        return str(count)
+    return f"{round(count / _THOUSAND)}k"
+
+
+def _format_value(value: object) -> str:
+    """Render one config value the way golem.yaml spells it.
+
+    Args:
+        value: A field value from a config model dump.
+
+    Returns:
+        YAML-style text: ``true``/``false``, ``null``, and lists in brackets.
+    """
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if value is None:
+        return "null"
+    if isinstance(value, set | frozenset):
+        # A set has no order of its own; sort it so the page is stable across runs.
+        return "[" + ", ".join(sorted(_format_value(item) for item in value)) + "]"
+    if isinstance(value, list | tuple):
+        return "[" + ", ".join(_format_value(item) for item in value) + "]"
+    if isinstance(value, dict) and not value:
+        return "{}"
+    return str(value)
+
+
+def _flatten(data: Mapping[str, object], prefix: str = "") -> list[tuple[str, str]]:
+    """Flatten nested config into dotted ``(key, value)`` pairs in field order.
+
+    Dotted keys mirror the nesting in golem.yaml, so each one can be found in the
+    file directly.
+
+    Args:
+        data: A config model dump, possibly nested.
+        prefix: The dotted path of ``data`` within the whole dump.
+
+    Returns:
+        One pair per leaf value.
+    """
+    pairs: list[tuple[str, str]] = []
+    for key, value in data.items():
+        if isinstance(value, dict) and value:
+            pairs.extend(_flatten(value, f"{prefix}{key}."))
+        else:
+            pairs.append((f"{prefix}{key}", _format_value(value)))
+    return pairs
+
+
+def _settings_row(pairs: list[tuple[str, str]], *, span: int) -> str:
+    """Render a row's remaining settings as a full-width line beneath it.
+
+    The ``key: value`` items flow in columns, so a long list stays short and the
+    table keeps its width.
+
+    Args:
+        pairs: The dotted ``(key, value)`` pairs to list.
+        span: How many columns the line spans, after an empty first cell.
+
+    Returns:
+        An HTML ``<tr>`` string.
+    """
+    items = "".join(f"<div>{html.escape(f'{key}: {value}')}</div>" for key, value in pairs)
+    return (
+        f'<tr class="settings"><td></td>'
+        f'<td colspan="{span}"><div class="kv">{items}</div></td></tr>'
+    )
 
 
 def _component_row(name: str, status: HealthStatus, now: datetime) -> str:
@@ -124,6 +246,46 @@ def _component_table(components: dict[str, HealthStatus], now: datetime) -> str:
     return f"<table>{header}{body}</table>"
 
 
+def _kv_cell(health: BackendHealth) -> str:
+    """Render KV-cache use, with the cache's capacity when the server reports it."""
+    if health.kv_cache_usage is None:
+        return "-"
+    cell = f"{health.kv_cache_usage * 100:.0f}%"
+    capacity = health.info.kv_capacity_tokens if health.info is not None else None
+    if capacity is not None:
+        cell += f" of {_compact_tokens(capacity)}"
+    return cell
+
+
+def _engine_cell(health: BackendHealth) -> str:
+    """Render the server-specific readings as lines, or ``"-"`` when there are none.
+
+    llama-server reports MTP acceptance (lifetime) and its peak sequence length;
+    vLLM reports the window's mean queue time and lifetime preemptions.
+
+    Args:
+        health: The backend's latest probe snapshot.
+
+    Returns:
+        The cell's HTML content.
+    """
+    items: list[str] = []
+    mtp: list[str] = []
+    if health.spec_acceptance_rate is not None:
+        mtp.append(f"MTP {health.spec_acceptance_rate * 100:.0f}% accepted")
+    if health.spec_tokens_per_step is not None:
+        mtp.append(f"{health.spec_tokens_per_step:.2f} tok/step")
+    if mtp:
+        items.append(", ".join(mtp) + " (lifetime)")
+    if health.peak_sequence_tokens is not None:
+        items.append(f"peak seq {health.peak_sequence_tokens:,} tok")
+    if health.mean_queue_time_s is not None:
+        items.append(f"queue {health.mean_queue_time_s * 1000:.0f} ms")
+    if health.preemptions_total is not None:
+        items.append(f"{health.preemptions_total:,} preemptions")
+    return "<br>".join(items) if items else "-"
+
+
 def _backend_row(
     name: str, row: BackendStatusRow, now: datetime, supervisor_backends: frozenset[str]
 ) -> str:
@@ -149,7 +311,7 @@ def _backend_row(
     waiting = str(health.requests_waiting) if health.requests_waiting is not None else "-"
     if health.requests_waiting and name in supervisor_backends:
         # A queue on the single-slot supervisor means double-dispatch.
-        waiting += ' <span class="warn">&#9888;</span>'
+        waiting += f' <span class="warn">{_WARN}</span>'
 
     if health.state is BackendState.BUSY:
         progress = "stalled" if row.stalled else ("progressing" if health.progressing else "?")
@@ -160,7 +322,6 @@ def _backend_row(
         throughput = f"{health.throughput_tokens_per_s:.1f} tok/s"
     else:
         throughput = "-"
-    kv = f"{health.kv_cache_usage * 100:.0f}%" if health.kv_cache_usage is not None else "-"
     checked = _relative_time(row.checked_at, now)
     return (
         "<tr>"
@@ -170,7 +331,8 @@ def _backend_row(
         f"<td>{waiting}</td>"
         f"<td>{progress}</td>"
         f"<td>{throughput}</td>"
-        f"<td>{kv}</td>"
+        f"<td>{_kv_cell(health)}</td>"
+        f"<td>{_engine_cell(health)}</td>"
         f"<td>{checked}</td>"
         "</tr>"
     )
@@ -182,16 +344,195 @@ def _backend_table(
     """Render the backend group as a table, sorted by name."""
     header = (
         "<tr><th>Name</th><th>State</th><th>Running</th><th>Waiting</th>"
-        "<th>Progress</th><th>Throughput</th><th>KV cache</th><th>Last checked</th></tr>"
+        "<th>Progress</th><th>Throughput</th><th>KV cache</th><th>Engine</th>"
+        "<th>Last checked</th></tr>"
     )
     if not backends:
-        body = '<tr><td class="empty" colspan="8">none</td></tr>'
+        body = '<tr><td class="empty" colspan="9">none</td></tr>'
     else:
         body = "".join(
             _backend_row(name, backends[name], now, supervisor_backends)
             for name in sorted(backends)
         )
     return f"<table>{header}{body}</table>"
+
+
+def _yes_no(flag: bool) -> str:
+    """Render a boolean as ``"yes"`` or ``"no"``."""
+    return "yes" if flag else "no"
+
+
+def _checked(configured: str, reported: str | None) -> str:
+    """Render a configured value, flagged when the server reports a different one.
+
+    Args:
+        configured: The value from golem.yaml.
+        reported: The server's value, or ``None`` when it reports none.
+
+    Returns:
+        The escaped configured value, plus a warning naming the server's value on
+        a mismatch. A value the server does not report is never flagged.
+    """
+    cell = html.escape(configured)
+    if reported is not None and reported != configured:
+        cell += f'<br><span class="warn">{_WARN} server reports {html.escape(reported)}</span>'
+    return cell
+
+
+def _slots_cell(backend: BackendConfig, info: BackendInfo) -> str:
+    """Render configured slots against the server's slot count or KV ceiling.
+
+    llama-server reports its slot count, which must match. vLLM reports none,
+    but its KV cache holds only so many full-context requests at once; more
+    configured slots than that can force preemption, so that is flagged too.
+
+    Args:
+        backend: The backend's configuration.
+        info: What the server reports about itself.
+
+    Returns:
+        The cell's HTML content.
+    """
+    reported = str(info.slots) if info.slots is not None else None
+    cell = _checked(str(backend.slots), reported)
+    if info.kv_max_concurrency is not None:
+        ceiling = f"KV ceiling {info.kv_max_concurrency:.1f}"
+        hint = 'title="Requests the KV cache holds at once at full context"'
+        if backend.slots > info.kv_max_concurrency:
+            cell += f'<br><span class="warn" {hint}>{_WARN} {ceiling}</span>'
+        else:
+            cell += f'<br><span class="muted" {hint}>{ceiling}</span>'
+    return cell
+
+
+def _backend_config_row(name: str, backend: BackendConfig, info: BackendInfo | None) -> str:
+    """Render one backend's configuration beside what its server reports.
+
+    Args:
+        name: The backend name.
+        backend: The backend's configuration.
+        info: What the server last reported, or ``None`` before a successful read.
+
+    Returns:
+        Two HTML ``<tr>`` strings: the compared fields, then the remaining
+        settings beneath them.
+    """
+    reported = info if info is not None else BackendInfo()
+    context = str(reported.context_tokens) if reported.context_tokens is not None else None
+    vision = _yes_no(reported.vision) if reported.vision is not None else None
+    version = html.escape(reported.version) if reported.version is not None else "-"
+    other = {
+        key: value for key, value in backend.model_dump().items() if key not in _BACKEND_COLUMNS
+    }
+    return (
+        '<tr class="main">'
+        f'<td class="nowrap">{html.escape(name)}</td>'
+        f'<td class="nowrap">{html.escape(backend.server_type)}</td>'
+        f'<td class="nowrap">{html.escape(backend.url)}</td>'
+        f'<td class="nowrap">{_checked(backend.model_name, reported.model_name)}</td>'
+        f'<td class="nowrap">{version}</td>'
+        f'<td class="nowrap">{_checked(str(backend.max_context_tokens), context)}</td>'
+        f'<td class="nowrap">{_slots_cell(backend, reported)}</td>'
+        f'<td class="nowrap">{_checked(_yes_no("vision" in backend.capabilities), vision)}</td>'
+        "</tr>"
+        f"{_settings_row(_flatten(other), span=7)}"
+    )
+
+
+def _backend_config_table(
+    configs: dict[str, BackendConfig], rows: dict[str, BackendStatusRow]
+) -> str:
+    """Render every configured backend, sorted by name, with the server's reported info.
+
+    Args:
+        configs: The configured backends.
+        rows: The monitor's latest view, the source of each server's reported info.
+
+    Returns:
+        An HTML ``<table>`` string.
+    """
+    header = (
+        "<tr><th>Name</th><th>Server</th><th>URL</th><th>Model</th><th>Version</th>"
+        "<th>Context</th><th>Slots</th><th>Vision</th></tr>"
+    )
+    body = "".join(
+        _backend_config_row(name, configs[name], rows[name].health.info if name in rows else None)
+        for name in sorted(configs)
+    )
+    return f"<table>{header}{body}</table>"
+
+
+def _topology_row(name: str, topology: TopologyConfig) -> str:
+    """Render one topology's builder and role backends, with its limits beneath.
+
+    Args:
+        name: The topology name, which clients send as the model id.
+        topology: The topology's configuration.
+
+    Returns:
+        Two HTML ``<tr>`` strings. Role backends keep their configured order,
+        which is priority order for a worker list. The line beneath lists the
+        limits and any other settings under their golem.yaml paths.
+    """
+    roles = "<br>".join(
+        html.escape(f"{role}: {ref if isinstance(ref, str) else ', '.join(ref)}")
+        for role, ref in topology.role_backends.items()
+    )
+    other = {
+        key: value for key, value in topology.model_dump().items() if key not in _TOPOLOGY_COLUMNS
+    }
+    return (
+        '<tr class="main">'
+        f'<td class="nowrap">{html.escape(name)}</td>'
+        f"<td>{html.escape(topology.display_name)}</td>"
+        f"<td>{html.escape(topology.builder)}</td>"
+        f"<td>{roles}</td>"
+        "</tr>"
+        f"{_settings_row(_flatten(other), span=3)}"
+    )
+
+
+def _topology_table(topologies: dict[str, TopologyConfig]) -> str:
+    """Render every configured topology, sorted by name."""
+    header = "<tr><th>Name</th><th>Display name</th><th>Builder</th><th>Role backends</th></tr>"
+    body = "".join(_topology_row(name, topologies[name]) for name in sorted(topologies))
+    return f"<table>{header}{body}</table>"
+
+
+def _settings_table(config: GolemConfig) -> str:
+    """Render the top-level settings that have no section of their own."""
+    rest = {
+        key: value for key, value in config.model_dump().items() if key not in _CONFIG_SECTIONS
+    }
+    body = "".join(
+        f"<tr><td>{html.escape(key)}</td><td>{html.escape(value)}</td></tr>"
+        for key, value in _flatten(rest)
+    )
+    return f"<table><tr><th>Setting</th><th>Value</th></tr>{body}</table>"
+
+
+def _provenance_line(source: ConfigSource) -> str:
+    """Render where the config was loaded from and when the file last changed."""
+    if source.modified_at is None:
+        modified = "file not found"
+    else:
+        modified = f"modified {_timestamp(source.modified_at)}"
+    return (
+        f'<p class="updated">Config {html.escape(str(source.path))}, {modified}, '
+        f"loaded {_timestamp(source.loaded_at)}</p>"
+    )
+
+
+def _config_sections(config: GolemConfig, backends: dict[str, BackendStatusRow]) -> str:
+    """Render the backend configuration, topologies, and settings sections."""
+    return (
+        "<h2>Backend configuration</h2>"
+        f"{_backend_config_table(config.backends, backends)}"
+        "<h2>Topologies</h2>"
+        f"{_topology_table(config.topologies)}"
+        "<h2>Settings</h2>"
+        f"{_settings_table(config)}"
+    )
 
 
 def render_status_page(
@@ -201,6 +542,8 @@ def render_status_page(
     tools: dict[str, HealthStatus],
     now: datetime,
     supervisor_backends: frozenset[str] = frozenset(),
+    config: GolemConfig | None = None,
+    config_source: ConfigSource | None = None,
 ) -> str:
     """Return a complete HTML document for the status page.
 
@@ -212,29 +555,43 @@ def render_status_page(
             relative last-checked values.
         supervisor_backends: Backend names for which a nonzero waiting count is
             flagged as anomalous.
+        config: The loaded configuration. When given, the page shows the probe
+            interval, refreshes at half of it, and adds the configuration
+            sections; when ``None``, those sections are omitted.
+        config_source: Where ``config`` was loaded from, shown under the header
+            when given.
 
     Returns:
         A self-contained HTML document string with an inline stylesheet, a meta
         refresh, an overall badge, and per-component tables.
     """
     badge_class, badge_text = ("degraded", "DEGRADED") if degraded else ("ok", "OK")
-    updated = f"Last updated {now.strftime('%H:%M:%S')} UTC, auto-refresh 10s"
+    stamp = f"Last updated {now.strftime('%H:%M:%S')} UTC"
+    if config is None:
+        refresh = _DEFAULT_REFRESH_SECONDS
+        updated = f"{stamp}, auto-refresh {refresh}s"
+    else:
+        refresh = refresh_seconds(config.health_interval)
+        updated = f"{stamp}, probes every {config.health_interval:g}s, auto-refresh {refresh}s"
+    provenance = _provenance_line(config_source) if config_source is not None else ""
+    config_html = _config_sections(config, backends) if config is not None else ""
     return (
         "<!DOCTYPE html>"
         '<html lang="en">'
         "<head>"
         '<meta charset="utf-8">'
-        '<meta http-equiv="refresh" content="10">'
+        f'<meta http-equiv="refresh" content="{refresh}">'
         "<title>Golem status</title>"
         f"<style>{_STYLE}</style>"
         "</head>"
         "<body>"
         f'<header><h1>Golem</h1><span class="badge {badge_class}">{badge_text}</span></header>'
-        f'<p class="updated">{updated}</p>'
+        f'<div class="meta"><p class="updated">{updated}</p>{provenance}</div>'
         "<h2>Backends</h2>"
         f"{_backend_table(backends, now, supervisor_backends)}"
         "<h2>Tools</h2>"
         f"{_component_table(tools, now)}"
+        f"{config_html}"
         "</body>"
         "</html>"
     )

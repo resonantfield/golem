@@ -1,16 +1,44 @@
 """Tests for golem.api.status_page.render_status_page.
 
 Substring assertions only; the exact HTML is an implementation detail. Backends
-are rendered from the rich BackendStatusRow view; tools from HealthStatus.
+are rendered from the rich BackendStatusRow view; tools from HealthStatus. The
+configuration sections render from a GolemConfig, with each backend's settings
+checked against the BackendInfo its server reported. Server values below match
+the 2026-11-04 recon of llama-server build dde879b and vLLM 0.32.0.
 """
 
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 
-from golem.api.status_page import render_status_page
+from golem.api.status_page import refresh_seconds, render_status_page
+from golem.config import (
+    BackendConfig,
+    ConfigSource,
+    GolemConfig,
+    ResearchLimits,
+    ResearchRoleBudget,
+    TopologyConfig,
+    TopologyLimits,
+)
 from golem.health.models import HealthReason, HealthState, HealthStatus
-from golem.health.probes import BackendHealth, BackendState, BackendStatusRow
+from golem.health.probes import BackendHealth, BackendInfo, BackendState, BackendStatusRow
 
 NOW = datetime(2026, 6, 5, 12, 0, 0, tzinfo=UTC)
+
+_LLAMA_INFO = BackendInfo(
+    version="b1-dde879b",
+    model_name="qwen3.8-27b-uncensored",
+    context_tokens=131072,
+    slots=1,
+    vision=True,
+)
+_VLLM_INFO = BackendInfo(
+    version="0.32.0",
+    model_name="qwen3.8-27b-uncensored",
+    context_tokens=32768,
+    kv_capacity_tokens=144421,
+    kv_max_concurrency=4.407407407407407,
+)
 
 
 def _row(
@@ -24,21 +52,97 @@ def _row(
     stalled: bool = False,
     marked_down: bool = False,
     age_s: int = 5,
+    info: BackendInfo | None = None,
+    extra: dict[str, object] | None = None,
 ) -> BackendStatusRow:
     return BackendStatusRow(
-        health=BackendHealth(
-            state=state,
-            progressing=progressing,
-            requests_running=running,
-            requests_waiting=waiting,
-            throughput_tokens_per_s=throughput,
-            kv_cache_usage=kv,
-            probe_latency_ms=1.0,
-            checked_at=0.0,
+        health=BackendHealth.model_validate(
+            {
+                "state": state,
+                "progressing": progressing,
+                "requests_running": running,
+                "requests_waiting": waiting,
+                "throughput_tokens_per_s": throughput,
+                "kv_cache_usage": kv,
+                "probe_latency_ms": 1.0,
+                "checked_at": 0.0,
+                "info": info,
+                **(extra or {}),
+            }
         ),
         stalled=stalled,
         marked_down=marked_down,
         checked_at=NOW - timedelta(seconds=age_s),
+    )
+
+
+def _llama_backend(**overrides: object) -> BackendConfig:
+    """The Spark supervisor backend as configured on 2026-11-04."""
+    fields: dict[str, object] = {
+        "url": "http://spark:8080/v1",
+        "model_name": "qwen3.8-27b-uncensored",
+        "capabilities": ["text", "vision", "reasoning"],
+        "server_type": "llama-server",
+        "mtp_enabled": True,
+        "max_context_tokens": 131072,
+        "reasoning_format": "deepseek",
+        "slots": 1,
+    }
+    return BackendConfig.model_validate({**fields, **overrides})
+
+
+def _vllm_backend(**overrides: object) -> BackendConfig:
+    """The Threadripper vLLM backend as configured on 2026-11-04."""
+    fields: dict[str, object] = {
+        "url": "http://threadripper:8000/v1",
+        "model_name": "qwen3.8-27b-uncensored",
+        "capabilities": ["text", "reasoning"],
+        "server_type": "vllm",
+        "max_context_tokens": 32768,
+        "slots": 4,
+    }
+    return BackendConfig.model_validate({**fields, **overrides})
+
+
+def _quick_topology() -> TopologyConfig:
+    return TopologyConfig(
+        display_name="Golem Quick",
+        builder="react",
+        role_backends={"default": "spark"},
+        limits=TopologyLimits(max_llm_calls=5),
+    )
+
+
+def _research_topology() -> TopologyConfig:
+    return TopologyConfig(
+        display_name="Golem Research",
+        builder="research",
+        role_backends={"supervisor": "spark", "worker": ["tr", "spark"]},
+        limits=ResearchLimits(
+            supervisor=ResearchRoleBudget(
+                max_llm_calls=20, max_tool_calls=0, max_total_tokens=120000
+            ),
+            worker=ResearchRoleBudget(max_llm_calls=12, max_tool_calls=20, max_total_tokens=32000),
+            max_workers=9,
+            max_rounds=4,
+            max_wall_clock_seconds=600,
+            max_call_retries=2,
+        ),
+    )
+
+
+def _config(
+    backends: dict[str, BackendConfig] | None = None,
+    *,
+    topologies: dict[str, TopologyConfig] | None = None,
+    health_interval: float = 30.0,
+) -> GolemConfig:
+    return GolemConfig(
+        backends=backends if backends is not None else {"spark": _llama_backend()},
+        topologies=topologies if topologies is not None else {"quick": _quick_topology()},
+        tools_manifest=["golem.tools.calculator.CalculatorTool"],
+        project_context_file=None,
+        health_interval=health_interval,
     )
 
 
@@ -68,11 +172,17 @@ def test_meta_refresh_tag_present() -> None:
 
 
 def test_no_javascript_or_external_assets() -> None:
-    html = render_status_page(degraded=False, backends={"qwen-27b": _row()}, tools={}, now=NOW)
+    # Rendered with a config so backend URLs appear as text. A URL shown as text
+    # is fine; anything the browser would fetch is not.
+    html = render_status_page(
+        degraded=False, backends={"spark": _row()}, tools={}, now=NOW, config=_config()
+    )
+    assert "http://spark:8080/v1" in html
     assert "<script" not in html
     assert "<link" not in html
-    assert "http://" not in html
-    assert "https://" not in html
+    assert "src=" not in html
+    assert "href=" not in html
+    assert "url(" not in html
 
 
 def test_ok_badge_when_not_degraded() -> None:
@@ -208,3 +318,229 @@ def test_waiting_on_non_supervisor_backend_not_flagged() -> None:
         supervisor_backends=frozenset({"qwen-27b"}),
     )
     assert "&#9888;" not in html  # a batching worker legitimately queues
+
+
+# -- refresh follows the probe interval ---------------------------------------
+
+
+def test_refresh_seconds_is_half_the_probe_interval() -> None:
+    assert refresh_seconds(30.0) == 15
+    assert refresh_seconds(10.0) == 5
+
+
+def test_refresh_seconds_has_a_two_second_floor() -> None:
+    assert refresh_seconds(3.0) == 2
+    assert refresh_seconds(1.0) == 2
+
+
+def test_page_refresh_follows_the_configured_interval() -> None:
+    html = render_status_page(
+        degraded=False, backends={}, tools={}, now=NOW, config=_config(health_interval=10.0)
+    )
+    assert 'content="5"' in html
+    assert "probes every 10s" in html
+    assert "auto-refresh 5s" in html
+
+
+# -- live engine readings ----------------------------------------------------
+
+
+def test_llama_engine_readings_rendered() -> None:
+    row = _row(
+        extra={
+            "spec_acceptance_rate": 0.5802,
+            "spec_tokens_per_step": 2.7406,
+            "peak_sequence_tokens": 67076,
+        }
+    )
+    html = render_status_page(degraded=False, backends={"spark": row}, tools={}, now=NOW)
+    assert "MTP 58% accepted" in html
+    assert "2.74 tok/step" in html
+    assert "peak seq 67,076 tok" in html
+
+
+def test_vllm_engine_readings_rendered() -> None:
+    row = _row(
+        BackendState.BUSY, running=2, extra={"mean_queue_time_s": 0.0821, "preemptions_total": 0}
+    )
+    html = render_status_page(degraded=False, backends={"tr": row}, tools={}, now=NOW)
+    assert "queue 82 ms" in html
+    assert "0 preemptions" in html
+
+
+def test_kv_cache_shows_capacity_when_reported() -> None:
+    row = _row(BackendState.BUSY, running=2, kv=0.37, info=_VLLM_INFO)
+    html = render_status_page(degraded=False, backends={"tr": row}, tools={}, now=NOW)
+    assert "37% of 144k" in html
+
+
+# -- configuration provenance ------------------------------------------------
+
+
+def test_page_without_config_omits_config_sections() -> None:
+    html = render_status_page(degraded=False, backends={}, tools={}, now=NOW)
+    assert "Topologies" not in html
+    assert "Backend configuration" not in html
+
+
+def test_config_provenance_line() -> None:
+    source = ConfigSource(
+        path=Path("/app/golem.yaml"),
+        modified_at=datetime(2026, 6, 5, 11, 58, 2, tzinfo=UTC),
+        loaded_at=datetime(2026, 6, 5, 11, 59, 0, tzinfo=UTC),
+    )
+    html = render_status_page(
+        degraded=False, backends={}, tools={}, now=NOW, config=_config(), config_source=source
+    )
+    assert "/app/golem.yaml" in html
+    assert "modified 2026-06-05 11:58:02 UTC" in html
+    assert "loaded 2026-06-05 11:59:00 UTC" in html
+
+
+def test_config_provenance_for_a_missing_file() -> None:
+    source = ConfigSource(
+        path=Path("/app/golem.yaml"),
+        modified_at=None,
+        loaded_at=datetime(2026, 6, 5, 11, 59, 0, tzinfo=UTC),
+    )
+    html = render_status_page(
+        degraded=False, backends={}, tools={}, now=NOW, config=_config(), config_source=source
+    )
+    assert "file not found" in html
+
+
+# -- backend configuration against what the server reports -------------------
+
+
+def test_backend_config_matching_server_is_not_flagged() -> None:
+    html = render_status_page(
+        degraded=False,
+        backends={"spark": _row(info=_LLAMA_INFO)},
+        tools={},
+        now=NOW,
+        config=_config(),
+    )
+    assert "Backend configuration" in html
+    assert "http://spark:8080/v1" in html
+    assert "b1-dde879b" in html
+    assert "131072" in html
+    assert "&#9888;" not in html
+
+
+def test_context_mismatch_is_flagged() -> None:
+    info = _LLAMA_INFO.model_copy(update={"context_tokens": 32768})
+    html = render_status_page(
+        degraded=False, backends={"spark": _row(info=info)}, tools={}, now=NOW, config=_config()
+    )
+    assert "&#9888; server reports 32768" in html
+
+
+def test_model_mismatch_is_flagged() -> None:
+    info = _LLAMA_INFO.model_copy(update={"model_name": "qwen3.6-27b"})
+    html = render_status_page(
+        degraded=False, backends={"spark": _row(info=info)}, tools={}, now=NOW, config=_config()
+    )
+    assert "&#9888; server reports qwen3.6-27b" in html
+
+
+def test_slot_mismatch_is_flagged() -> None:
+    info = _LLAMA_INFO.model_copy(update={"slots": 2})
+    html = render_status_page(
+        degraded=False, backends={"spark": _row(info=info)}, tools={}, now=NOW, config=_config()
+    )
+    assert "&#9888; server reports 2" in html
+
+
+def test_vision_mismatch_is_flagged() -> None:
+    info = _LLAMA_INFO.model_copy(update={"vision": False})
+    html = render_status_page(
+        degraded=False, backends={"spark": _row(info=info)}, tools={}, now=NOW, config=_config()
+    )
+    assert "&#9888; server reports no" in html
+
+
+def test_vllm_slots_within_kv_ceiling_not_flagged() -> None:
+    html = render_status_page(
+        degraded=False,
+        backends={"tr": _row(info=_VLLM_INFO)},
+        tools={},
+        now=NOW,
+        config=_config({"tr": _vllm_backend()}),
+    )
+    assert "0.32.0" in html
+    assert "KV ceiling 4.4" in html
+    assert "&#9888;" not in html
+
+
+def test_vllm_slots_over_kv_ceiling_flagged() -> None:
+    html = render_status_page(
+        degraded=False,
+        backends={"tr": _row(info=_VLLM_INFO)},
+        tools={},
+        now=NOW,
+        config=_config({"tr": _vllm_backend(slots=8)}),
+    )
+    assert "&#9888; KV ceiling 4.4" in html
+
+
+def test_unreported_fields_are_not_flagged() -> None:
+    # A dead backend reports nothing; its configured values still show, unflagged.
+    html = render_status_page(
+        degraded=True,
+        backends={"spark": _row(BackendState.DEAD)},
+        tools={},
+        now=NOW,
+        config=_config(),
+    )
+    assert "qwen3.8-27b-uncensored" in html
+    assert "&#9888;" not in html
+
+
+def test_unprobed_backend_still_listed_in_config() -> None:
+    html = render_status_page(degraded=False, backends={}, tools={}, now=NOW, config=_config())
+    assert "http://spark:8080/v1" in html
+
+
+def test_other_backend_settings_listed() -> None:
+    html = render_status_page(degraded=False, backends={}, tools={}, now=NOW, config=_config())
+    assert "mtp_enabled: true" in html
+    assert "reasoning_format: deepseek" in html
+    assert "capabilities: [reasoning, text, vision]" in html  # a set, so sorted
+    assert "llm_request_timeout_seconds: 900.0" in html
+    assert "thinking_off_kwargs.enable_thinking: false" in html
+
+
+def test_config_values_are_html_escaped() -> None:
+    config = _config({"spark": _llama_backend(model_name="<b>odd</b>")})
+    html = render_status_page(degraded=False, backends={}, tools={}, now=NOW, config=config)
+    assert "<b>odd</b>" not in html
+    assert "&lt;b&gt;odd&lt;/b&gt;" in html
+
+
+# -- topologies and top-level settings ---------------------------------------
+
+
+def test_topologies_table_lists_builder_roles_and_limits() -> None:
+    config = _config(
+        {"spark": _llama_backend(), "tr": _vllm_backend()},
+        topologies={"quick": _quick_topology(), "research": _research_topology()},
+    )
+    html = render_status_page(degraded=False, backends={}, tools={}, now=NOW, config=config)
+    assert "Topologies" in html
+    assert "Golem Research" in html
+    assert "supervisor: spark" in html
+    assert "worker: tr, spark" in html  # priority order kept, not sorted
+    assert "supervisor.max_llm_calls: 20" in html
+    assert "finalize.max_tokens: 8192" in html
+    assert "max_llm_calls: 5" in html  # the react topology's flat limits
+    assert "stream_thinking: true" in html
+
+
+def test_settings_table_lists_top_level_config() -> None:
+    html = render_status_page(
+        degraded=False, backends={}, tools={}, now=NOW, config=_config(health_interval=10.0)
+    )
+    assert "<td>health_interval</td><td>10.0</td>" in html
+    assert "<td>server.port</td><td>8100</td>" in html
+    assert "<td>tools_manifest</td><td>[golem.tools.calculator.CalculatorTool]</td>" in html
+    assert "<td>project_context_file</td><td>null</td>" in html

@@ -5,6 +5,7 @@ with environment variables (``GOLEM_`` prefix) taking priority.
 """
 
 import logging
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
 
@@ -336,6 +337,47 @@ class YamlSettingsSource(PydanticBaseSettingsSource):
         if not isinstance(data, dict):
             return {}
         return data
+
+
+class ConfigSource(BaseModel):
+    """Where the loaded configuration came from, shown on the status page.
+
+    Args:
+        path: The YAML file's resolved absolute path.
+        modified_at: The file's modification time (UTC), or ``None`` when the
+            file did not exist and the config came from defaults and
+            ``GOLEM_`` environment variables alone.
+        loaded_at: When the file was read (UTC).
+    """
+
+    model_config = ConfigDict(frozen=True)
+
+    path: Path
+    modified_at: datetime | None
+    loaded_at: datetime
+
+
+def describe_config_source(yaml_path: Path) -> ConfigSource:
+    """Record the config file's resolved path and modification time.
+
+    Call this just before :func:`load_config` reads the same path. Statting
+    first means the recorded time can be older than the content loaded but
+    never newer, so the page never vouches for an edit that was not loaded.
+
+    Args:
+        yaml_path: The path that will be passed to :func:`load_config`.
+
+    Returns:
+        The provenance record for the status page.
+    """
+    path = yaml_path.resolve()
+    try:
+        modified_at: datetime | None = datetime.fromtimestamp(path.stat().st_mtime, UTC)
+    except FileNotFoundError:
+        # load_config treats a missing file as empty, so a missing file is a
+        # valid state to record rather than an error.
+        modified_at = None
+    return ConfigSource(path=path, modified_at=modified_at, loaded_at=datetime.now(UTC))
 
 
 def _raise_for_missing_server_type(exc: ValidationError) -> None:
