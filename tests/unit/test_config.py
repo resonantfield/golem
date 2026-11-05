@@ -534,6 +534,17 @@ class TestFinalizeSettings:
         assert limits.finalize.max_tokens == 8192
         assert limits.finalize.salvage_retry is True
 
+    def test_example_yaml_probes_every_ten_seconds(self) -> None:
+        """The example config sets the faster interval explicitly."""
+        example = Path(__file__).resolve().parents[2] / "golem.yaml.example"
+        assert load_config(example).health_interval == 10.0
+
+    def test_health_interval_code_default_stays_thirty(self, tmp_path: Path) -> None:
+        """A config without the setting keeps the 30s default, so only configs
+        that opt in probe faster."""
+        config = load_config(write_yaml(tmp_path, MINIMAL_VALID_YAML))
+        assert config.health_interval == 30.0
+
 
 class TestDescribeConfigSource:
     """Tests for describe_config_source, the provenance shown on the status page."""
