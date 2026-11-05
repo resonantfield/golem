@@ -10,9 +10,10 @@ import json
 import logging
 from typing import Any
 
-from langchain_core.messages import AIMessage, SystemMessage, ToolMessage
+from langchain_core.messages import AIMessage, BaseMessage, SystemMessage, ToolMessage
 from langchain_core.messages.tool import ToolCall
 
+from golem.agent.prompts import merge_client_instructions
 from golem.agent.research.models import Source
 from golem.agent.state import AgentState, BudgetUsage
 from golem.config import TopologyLimits
@@ -35,6 +36,53 @@ def _args_summary(args: dict[str, Any]) -> str:  # noqa: ANN401
         return json.dumps(args, ensure_ascii=False)[:120]
     except (TypeError, ValueError):
         return str(args)[:120]
+
+
+def _system_text(message: SystemMessage) -> str:
+    """Return a system message's text, joining the text blocks of list content."""
+    content = message.content
+    if isinstance(content, str):
+        return content
+    # List content may mix strings and typed blocks; only text belongs in a
+    # merged system prompt, so non-text blocks are dropped rather than repr'd.
+    parts: list[str] = []
+    for block in content:
+        if isinstance(block, str):
+            parts.append(block)
+        elif block.get("type") == "text" and isinstance(block.get("text"), str):
+            parts.append(block["text"])
+    return "\n".join(parts)
+
+
+def _build_model_messages(system_prompt: str, messages: list[BaseMessage]) -> list[BaseMessage]:
+    """Return the outbound message list with exactly one leading system message.
+
+    Any system messages from the chat client are removed from their positions
+    and merged beneath Golem's prompt via :func:`merge_client_instructions`, so
+    the backend always receives a single system message at index 0. The relative
+    order of every other message is preserved. The agent state is not modified.
+
+    Args:
+        system_prompt: Golem's assembled system prompt.
+        messages: The conversation from the agent state.
+
+    Returns:
+        A new list: the merged system message followed by the non-system turns.
+    """
+    client_system = [m for m in messages if isinstance(m, SystemMessage)]
+    turns = [m for m in messages if not isinstance(m, SystemMessage)]
+    client_texts = [_system_text(m) for m in client_system]
+    if client_system:
+        # Lengths, not content: client system text can carry Memory/PII.
+        logger.debug(
+            "Merging client system messages",
+            extra={
+                "count": len(client_system),
+                "chars": [len(text) for text in client_texts],
+            },
+        )
+    merged = merge_client_instructions(system_prompt, client_texts)
+    return [SystemMessage(content=merged), *turns]
 
 
 async def _enforce_call_budget(
@@ -90,7 +138,8 @@ async def call_model(
     Steps:
     1. Check LLM-call and token budgets; return a budget-warning message if
        either is exhausted.
-    2. Prepend a SystemMessage to the conversation.
+    2. Prepend a SystemMessage to the conversation, merging any client
+       system messages into it (see :func:`_build_model_messages`).
     3. Emit a ``"thinking"`` status event.
     4. Call ``client.chat()`` with the assembled messages.
     5. If reasoning content is present and ``stream_thinking`` is True,
@@ -121,7 +170,7 @@ async def call_model(
             "status_updates": [],
         }
 
-    messages = [SystemMessage(content=system_prompt), *state["messages"]]
+    messages = _build_model_messages(system_prompt, state["messages"])
 
     await emitter.emit("thinking", "Calling LLM...")
     logger.debug("Calling LLM", extra={"backend": client.backend_name})
