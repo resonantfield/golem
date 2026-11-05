@@ -37,14 +37,18 @@ def restore_logging() -> Iterator[None]:
 
 
 def _health(
-    state: BackendState, *, progressing: bool | None = None, gen: float | None = None
+    state: BackendState,
+    *,
+    progressing: bool | None = None,
+    gen: float | None = None,
+    at: float = 0.0,
 ) -> BackendHealth:
     return BackendHealth(
         state=state,
         progressing=progressing,
         generation_tokens_total=gen,
         probe_latency_ms=1.0,
-        checked_at=0.0,
+        checked_at=at,
     )
 
 
@@ -145,43 +149,85 @@ async def test_probe_now_unknown_backend_raises() -> None:
 # -- stall tracking ----------------------------------------------------------
 
 
-async def test_stall_counter_reaches_stalled_at_two() -> None:
-    busy_stuck = _health(BackendState.BUSY, progressing=False)
-    monitor = _monitor([busy_stuck])
-    await monitor.check_all()
-    assert monitor.is_stalled("b") is False  # one non-progressing sample
-    await monitor.check_all()
-    assert monitor.is_stalled("b") is True  # two in a row
+async def _run_samples(samples: list[BackendHealth]) -> list[bool]:
+    """Feed ``samples`` through a monitor and return is_stalled after each one."""
+    monitor = _monitor(samples)
+    flags: list[bool] = []
+    for _ in samples:
+        await monitor.check_all()
+        flags.append(monitor.is_stalled("b"))
+    return flags
+
+
+def _busy(at: float, *, progressing: bool | None) -> BackendHealth:
+    return _health(BackendState.BUSY, progressing=progressing, at=at)
+
+
+async def test_stall_is_sixty_seconds_without_progress_at_a_ten_second_interval() -> None:
+    samples = [_busy(0.0, progressing=True)]
+    samples += [_busy(t, progressing=False) for t in (10.0, 20.0, 30.0, 40.0, 50.0, 60.0)]
+    flags = await _run_samples(samples)
+    assert flags == [False, False, False, False, False, False, True]
+
+
+async def test_two_non_progressing_samples_at_a_fast_interval_are_not_a_stall() -> None:
+    # The old two-sample rule flagged this after 20 seconds; time-based does not.
+    flags = await _run_samples(
+        [
+            _busy(0.0, progressing=True),
+            _busy(10.0, progressing=False),
+            _busy(20.0, progressing=False),
+        ]
+    )
+    assert flags == [False, False, False]
+
+
+async def test_stall_matches_the_old_rule_at_a_thirty_second_interval() -> None:
+    flags = await _run_samples(
+        [
+            _busy(0.0, progressing=True),
+            _busy(30.0, progressing=False),
+            _busy(60.0, progressing=False),
+        ]
+    )
+    assert flags == [False, False, True]
+
+
+async def test_unknown_progress_holds_the_stall_window() -> None:
+    # progressing None neither restarts nor clears the window.
+    flags = await _run_samples(
+        [
+            _busy(0.0, progressing=True),
+            _busy(30.0, progressing=False),
+            _busy(45.0, progressing=None),
+            _busy(60.0, progressing=False),
+        ]
+    )
+    assert flags == [False, False, False, True]
 
 
 async def test_stall_resets_on_progress() -> None:
-    monitor = _monitor(
+    flags = await _run_samples(
         [
-            _health(BackendState.BUSY, progressing=False),
-            _health(BackendState.BUSY, progressing=False),
-            _health(BackendState.BUSY, progressing=True),
+            _busy(0.0, progressing=True),
+            _busy(60.0, progressing=False),
+            _busy(70.0, progressing=True),
+            _busy(80.0, progressing=False),
         ]
     )
-    await monitor.check_all()
-    await monitor.check_all()
-    assert monitor.is_stalled("b") is True
-    await monitor.check_all()  # progress observed
-    assert monitor.is_stalled("b") is False
+    assert flags == [False, True, False, False]
 
 
 async def test_stall_resets_when_no_longer_busy() -> None:
-    monitor = _monitor(
+    flags = await _run_samples(
         [
-            _health(BackendState.BUSY, progressing=False),
-            _health(BackendState.BUSY, progressing=False),
-            _health(BackendState.IDLE),
+            _busy(0.0, progressing=True),
+            _busy(60.0, progressing=False),
+            _health(BackendState.IDLE, at=70.0),
+            _busy(80.0, progressing=False),
         ]
     )
-    await monitor.check_all()
-    await monitor.check_all()
-    assert monitor.is_stalled("b") is True
-    await monitor.check_all()  # back to IDLE
-    assert monitor.is_stalled("b") is False
+    assert flags == [False, True, False, False]
 
 
 # -- is_degraded -------------------------------------------------------------
@@ -246,9 +292,14 @@ async def test_transition_logs_only_on_state_change(caplog: pytest.LogCaptureFix
 
 
 async def test_backend_rows_bundle_health_and_flags() -> None:
-    monitor = _monitor([_health(BackendState.BUSY, progressing=False)])
+    monitor = _monitor(
+        [
+            _health(BackendState.BUSY, progressing=True, at=0.0),
+            _health(BackendState.BUSY, progressing=False, at=60.0),
+        ]
+    )
     await monitor.check_all()
-    await monitor.check_all()  # second non-progressing sample -> stalled
+    await monitor.check_all()  # sixty seconds without progress -> stalled
     rows = monitor.backend_rows()
     assert set(rows) == {"b"}
     assert rows["b"].health.state is BackendState.BUSY
