@@ -78,9 +78,8 @@ th{color:#6e7781;font-weight:600}
 td.empty,.muted{color:#6e7781}
 tr.main td{border-bottom:0;padding-bottom:.1rem}
 tr.settings td{padding-top:0}
-.kv{font-family:ui-monospace,monospace;font-size:.8rem;color:#57606a;
-columns:20rem;column-gap:1.5rem}
-.kv div{break-inside:avoid}
+.kv{display:flex;flex-wrap:wrap;gap:.3rem 2rem;margin-left:.2rem;padding-left:.7rem;
+border-left:2px solid #d0d7de;font-family:ui-monospace,monospace;font-size:.8rem;color:#57606a}
 td.nowrap{white-space:nowrap}
 .dot{font-size:.8rem;vertical-align:middle}
 .warn{color:#9a6700;font-weight:600}
@@ -175,23 +174,50 @@ def _flatten(data: Mapping[str, object], prefix: str = "") -> list[tuple[str, st
     return pairs
 
 
-def _settings_row(pairs: list[tuple[str, str]], *, span: int) -> str:
-    """Render a row's remaining settings as a full-width line beneath it.
+def _group_by_section(pairs: list[tuple[str, str]]) -> list[list[tuple[str, str]]]:
+    """Group dotted ``(key, value)`` pairs by the section that holds them.
 
-    The ``key: value`` items flow in columns, so a long list stays short and the
-    table keeps its width.
+    A key's section is everything before its last dot, so
+    ``limits.supervisor.max_llm_calls`` sits with the other supervisor budgets
+    and a top-level key sits with the other top-level keys.
+
+    Args:
+        pairs: Dotted pairs in field order.
+
+    Returns:
+        The groups in order of each section's first appearance, each keeping
+        its pairs in field order.
+    """
+    groups: dict[str, list[tuple[str, str]]] = {}
+    for key, value in pairs:
+        groups.setdefault(key.rpartition(".")[0], []).append((key, value))
+    return list(groups.values())
+
+
+def _settings_row(pairs: list[tuple[str, str]], *, span: int) -> str:
+    """Render a row's remaining settings as a block beneath it.
+
+    Each section's settings stay together in one box, and the boxes wrap left
+    to right, so a long list stays short without splitting a section. A rule on
+    the block's left edge ties it to the row above rather than to the column it
+    happens to start under.
 
     Args:
         pairs: The dotted ``(key, value)`` pairs to list.
-        span: How many columns the line spans, after an empty first cell.
+        span: How many columns the block spans, after an empty first cell.
 
     Returns:
         An HTML ``<tr>`` string.
     """
-    items = "".join(f"<div>{html.escape(f'{key}: {value}')}</div>" for key, value in pairs)
+    boxes = "".join(
+        '<div class="group">'
+        + "".join(f"<div>{html.escape(f'{key}: {value}')}</div>" for key, value in group)
+        + "</div>"
+        for group in _group_by_section(pairs)
+    )
     return (
         f'<tr class="settings"><td></td>'
-        f'<td colspan="{span}"><div class="kv">{items}</div></td></tr>'
+        f'<td colspan="{span}"><div class="kv">{boxes}</div></td></tr>'
     )
 
 
@@ -257,14 +283,18 @@ def _kv_cell(health: BackendHealth) -> str:
     return cell
 
 
-def _engine_cell(health: BackendHealth) -> str:
+def _engine_cell(health: BackendHealth, window: str) -> str:
     """Render the server-specific readings as lines, or ``"-"`` when there are none.
 
     llama-server reports MTP acceptance (lifetime) and its peak sequence length;
-    vLLM reports the window's mean queue time and lifetime preemptions.
+    vLLM reports the window's mean queue time and lifetime preemptions. Each
+    reading names its time span, because the cell sits beside the instantaneous
+    state and an idle backend can still show queue time from earlier in the
+    window.
 
     Args:
         health: The backend's latest probe snapshot.
+        window: How the probe window is described, e.g. ``"last 10s"``.
 
     Returns:
         The cell's HTML content.
@@ -277,17 +307,25 @@ def _engine_cell(health: BackendHealth) -> str:
         mtp.append(f"{health.spec_tokens_per_step:.2f} tok/step")
     if mtp:
         items.append(", ".join(mtp) + " (lifetime)")
-    if health.peak_sequence_tokens is not None:
+    if health.peak_sequence_tokens == 0:
+        # llama-server resets its counters on restart, so a zero peak means it has
+        # served nothing since; zeros would read as a fault.
+        items.append("no requests since restart")
+    elif health.peak_sequence_tokens is not None:
         items.append(f"peak seq {health.peak_sequence_tokens:,} tok")
     if health.mean_queue_time_s is not None:
-        items.append(f"queue {health.mean_queue_time_s * 1000:.0f} ms")
+        items.append(f"queue {health.mean_queue_time_s * 1000:.0f} ms ({window})")
     if health.preemptions_total is not None:
-        items.append(f"{health.preemptions_total:,} preemptions")
+        items.append(f"{health.preemptions_total:,} preemptions (lifetime)")
     return "<br>".join(items) if items else "-"
 
 
 def _backend_row(
-    name: str, row: BackendStatusRow, now: datetime, supervisor_backends: frozenset[str]
+    name: str,
+    row: BackendStatusRow,
+    now: datetime,
+    supervisor_backends: frozenset[str],
+    window: str,
 ) -> str:
     """Render one backend as a rich table row.
 
@@ -297,6 +335,7 @@ def _backend_row(
         now: The reference time for the probe-age cell.
         supervisor_backends: Backends for which a nonzero waiting count is
             flagged (a single-slot supervisor should never queue).
+        window: How the probe window is described in the engine cell.
 
     Returns:
         An HTML ``<tr>`` string.
@@ -332,14 +371,17 @@ def _backend_row(
         f"<td>{progress}</td>"
         f"<td>{throughput}</td>"
         f"<td>{_kv_cell(health)}</td>"
-        f"<td>{_engine_cell(health)}</td>"
+        f"<td>{_engine_cell(health, window)}</td>"
         f"<td>{checked}</td>"
         "</tr>"
     )
 
 
 def _backend_table(
-    backends: dict[str, BackendStatusRow], now: datetime, supervisor_backends: frozenset[str]
+    backends: dict[str, BackendStatusRow],
+    now: datetime,
+    supervisor_backends: frozenset[str],
+    window: str,
 ) -> str:
     """Render the backend group as a table, sorted by name."""
     header = (
@@ -351,7 +393,7 @@ def _backend_table(
         body = '<tr><td class="empty" colspan="9">none</td></tr>'
     else:
         body = "".join(
-            _backend_row(name, backends[name], now, supervisor_backends)
+            _backend_row(name, backends[name], now, supervisor_backends, window)
             for name in sorted(backends)
         )
     return f"<table>{header}{body}</table>"
@@ -570,9 +612,11 @@ def render_status_page(
     if config is None:
         refresh = _DEFAULT_REFRESH_SECONDS
         updated = f"{stamp}, auto-refresh {refresh}s"
+        window = "since last probe"
     else:
         refresh = refresh_seconds(config.health_interval)
         updated = f"{stamp}, probes every {config.health_interval:g}s, auto-refresh {refresh}s"
+        window = f"last {config.health_interval:g}s"
     provenance = _provenance_line(config_source) if config_source is not None else ""
     config_html = _config_sections(config, backends) if config is not None else ""
     return (
@@ -588,8 +632,8 @@ def render_status_page(
         f'<header><h1>Golem</h1><span class="badge {badge_class}">{badge_text}</span></header>'
         f'<div class="meta"><p class="updated">{updated}</p>{provenance}</div>'
         "<h2>Backends</h2>"
-        f"{_backend_table(backends, now, supervisor_backends)}"
-        "<h2>Tools</h2>"
+        f"{_backend_table(backends, now, supervisor_backends, window)}"
+        "<h2>External tools</h2>"
         f"{_component_table(tools, now)}"
         f"{config_html}"
         "</body>"

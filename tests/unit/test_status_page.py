@@ -8,6 +8,7 @@ the 2026-11-04 recon of llama-server build dde879b and vLLM 0.32.0.
 """
 
 from datetime import UTC, datetime, timedelta
+from html.parser import HTMLParser
 from pathlib import Path
 
 from golem.api.status_page import refresh_seconds, render_status_page
@@ -359,13 +360,34 @@ def test_llama_engine_readings_rendered() -> None:
     assert "peak seq 67,076 tok" in html
 
 
-def test_vllm_engine_readings_rendered() -> None:
+def test_vllm_engine_readings_name_their_time_span() -> None:
+    # Queue time covers the probe window; preemptions count since the server started.
     row = _row(
         BackendState.BUSY, running=2, extra={"mean_queue_time_s": 0.0821, "preemptions_total": 0}
     )
+    html = render_status_page(
+        degraded=False,
+        backends={"tr": row},
+        tools={},
+        now=NOW,
+        config=_config(health_interval=10.0),
+    )
+    assert "queue 82 ms (last 10s)" in html
+    assert "0 preemptions (lifetime)" in html
+
+
+def test_queue_window_without_config_names_the_probe() -> None:
+    row = _row(extra={"mean_queue_time_s": 0.0821})
     html = render_status_page(degraded=False, backends={"tr": row}, tools={}, now=NOW)
-    assert "queue 82 ms" in html
-    assert "0 preemptions" in html
+    assert "queue 82 ms (since last probe)" in html
+
+
+def test_llama_with_no_requests_since_restart_says_so() -> None:
+    # llama-server resets its counters on restart: a zero peak means nothing served yet.
+    row = _row(extra={"peak_sequence_tokens": 0})
+    html = render_status_page(degraded=False, backends={"spark": row}, tools={}, now=NOW)
+    assert "no requests since restart" in html
+    assert "peak seq 0" not in html
 
 
 def test_kv_cache_shows_capacity_when_reported() -> None:
@@ -544,3 +566,102 @@ def test_settings_table_lists_top_level_config() -> None:
     assert "<td>server.port</td><td>8100</td>" in html
     assert "<td>tools_manifest</td><td>[golem.tools.calculator.CalculatorTool]</td>" in html
     assert "<td>project_context_file</td><td>null</td>" in html
+
+
+# -- tool section heading ----------------------------------------------------
+
+
+def test_tool_section_is_headed_external_tools() -> None:
+    html = render_status_page(
+        degraded=False, backends={}, tools={"web_search": _available_tool()}, now=NOW
+    )
+    assert "<h2>External tools</h2>" in html
+    assert "<h2>Tools</h2>" not in html
+
+
+# -- settings lines are grouped by section -----------------------------------
+
+
+class _GroupCollector(HTMLParser):
+    """Collect the text lines of each settings group, in page order."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.groups: list[list[str]] = []
+        self._depth = 0  # div nesting depth inside the current group; 0 when outside
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag != "div":
+            return
+        if self._depth:
+            self._depth += 1
+        elif ("class", "group") in attrs:
+            self.groups.append([])
+            self._depth = 1
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag == "div" and self._depth:
+            self._depth -= 1
+
+    def handle_data(self, data: str) -> None:
+        if self._depth > 1:
+            self.groups[-1].append(data)
+
+
+def _settings_groups(html: str) -> list[list[str]]:
+    collector = _GroupCollector()
+    collector.feed(html)
+    return collector.groups
+
+
+def _group_with(groups: list[list[str]], line: str) -> list[str]:
+    matches = [group for group in groups if line in group]
+    assert len(matches) == 1, f"{line!r} should be in exactly one group: {groups}"
+    return matches[0]
+
+
+def test_research_limits_are_grouped_by_section() -> None:
+    config = _config(
+        {"spark": _llama_backend(), "tr": _vllm_backend()},
+        topologies={"research": _research_topology()},
+    )
+    groups = _settings_groups(
+        render_status_page(degraded=False, backends={}, tools={}, now=NOW, config=config)
+    )
+    supervisor = _group_with(groups, "limits.supervisor.max_llm_calls: 20")
+    assert supervisor == [
+        "limits.supervisor.max_llm_calls: 20",
+        "limits.supervisor.max_tool_calls: 0",
+        "limits.supervisor.max_total_tokens: 120000",
+    ]
+    finalize = _group_with(groups, "limits.finalize.max_tokens: 8192")
+    assert len(finalize) == 7
+    assert all(line.startswith("limits.finalize.") for line in finalize)
+    run_caps = _group_with(groups, "limits.max_workers: 9")
+    assert "limits.max_rounds: 4" in run_caps
+    assert not any(".supervisor." in line or ".finalize." in line for line in run_caps)
+    assert _group_with(groups, "stream_thinking: true") == ["stream_thinking: true"]
+
+
+def test_quick_limits_are_one_group_apart_from_top_level_settings() -> None:
+    groups = _settings_groups(
+        render_status_page(degraded=False, backends={}, tools={}, now=NOW, config=_config())
+    )
+    assert _group_with(groups, "limits.max_total_tokens: 50000") == [
+        "limits.max_llm_calls: 5",
+        "limits.max_tool_calls: 20",
+        "limits.max_total_tokens: 50000",
+        "limits.max_wall_clock_seconds: 120",
+    ]
+
+
+def test_backend_settings_are_grouped_by_section() -> None:
+    groups = _settings_groups(
+        render_status_page(degraded=False, backends={}, tools={}, now=NOW, config=_config())
+    )
+    assert _group_with(groups, "thinking_off_kwargs.enable_thinking: false") == [
+        "thinking_off_kwargs.enable_thinking: false"
+    ]
+    top_level = _group_with(groups, "mtp_enabled: true")
+    assert "reasoning_format: deepseek" in top_level
+    assert "llm_request_timeout_seconds: 900.0" in top_level
