@@ -143,7 +143,7 @@ sudo docker compose up -d   # or: make up
 
 | Endpoint | Description |
 |---|---|
-| `GET /` | Human HTML status page (auto-refreshes every 10s) |
+| `GET /` | Human HTML status page: live backend and tool health plus the loaded config (auto-refreshes at half the probe interval) |
 | `GET /health` | Liveness plus per-component health (backends and tools), `ok` or `degraded` |
 | `GET /v1/models` | Lists topologies as OpenAI model objects |
 | `POST /v1/chat/completions` | Chat endpoint, supports `stream: true` and `stream: false` |

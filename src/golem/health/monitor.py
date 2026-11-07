@@ -4,8 +4,9 @@ One monitor per process probes every backend and external tool on a fixed
 interval. Backends are probed through a server-type-aware strategy (see
 :mod:`golem.health.probes`) that yields a rich :class:`BackendHealth`
 distinguishing DEAD, IDLE, BUSY, and UNKNOWN and, across samples, whether a BUSY
-backend is making token progress; the monitor tracks the previous sample and a
-stall counter per backend. Tools keep the simpler liveness ``HealthStatus``.
+backend is making token progress; the monitor tracks the previous sample and
+when each backend last showed progress, for a time-based stall check. Tools
+keep the simpler liveness ``HealthStatus``.
 
 The monitor is the source of truth the ``/health`` endpoint, the status page, and
 the research admission layer read. Its probing methods never raise, mirroring the
@@ -16,6 +17,7 @@ import asyncio
 import logging
 from collections.abc import Callable, Sequence
 from datetime import UTC, datetime
+from typing import Final
 
 import httpx
 
@@ -32,8 +34,12 @@ from golem.health.probes import (
 
 logger = logging.getLogger(__name__)
 
-# Consecutive non-progressing BUSY samples before a backend is considered stalled.
-_STALL_THRESHOLD = 2
+# Seconds a BUSY backend may go without decode progress before it is considered
+# stalled. Defined in time rather than samples so the threshold does not tighten
+# when the probe interval shrinks: the former two-sample rule meant ~60s at the
+# 30s default but only ~20s at 10s, short enough for a long image encode (which
+# does not advance llama-server's decode counter) to read as a stall.
+_STALL_SECONDS: Final[float] = 60.0
 
 
 class HealthMonitor:
@@ -74,7 +80,9 @@ class HealthMonitor:
         # Per-backend probe state.
         self._latest: dict[str, BackendHealth] = {}
         self._previous: dict[str, BackendHealth] = {}
-        self._stall: dict[str, int] = {}
+        # Loop-clock time of the last sample that showed progress (or was not
+        # BUSY); a stall is measured from here.
+        self._progress_at: dict[str, float] = {}
         self._checked_at: dict[str, datetime] = {}
         # Explicit request-path mark-down overrides, cleared by a later
         # successful (non-DEAD) probe.
@@ -143,16 +151,14 @@ class HealthMonitor:
         self._latest[name] = health
         self._checked_at[name] = datetime.now(UTC)
 
-        # Stall tracking: consecutive non-progressing BUSY samples accumulate; a
-        # progressing BUSY sample or any non-BUSY sample resets. A BUSY sample
-        # whose progress is unknown (progressing is None) holds the counter.
-        if health.state is BackendState.BUSY:
-            if health.progressing is False:
-                self._stall[name] = self._stall.get(name, 0) + 1
-            elif health.progressing is True:
-                self._stall[name] = 0
+        # Stall tracking: a progressing BUSY sample or any non-BUSY sample moves
+        # the anchor to now; a non-progressing BUSY sample leaves it, so the gap
+        # grows. A BUSY sample whose progress is unknown (progressing is None)
+        # holds the anchor, seeding it only if none exists yet.
+        if health.state is BackendState.BUSY and health.progressing is not True:
+            self._progress_at.setdefault(name, health.checked_at)
         else:
-            self._stall[name] = 0
+            self._progress_at[name] = health.checked_at
 
         # A successful (non-DEAD) probe restores an explicitly marked-down backend.
         if health.state is not BackendState.DEAD:
@@ -196,8 +202,24 @@ class HealthMonitor:
         return latest.state is not BackendState.DEAD
 
     def is_stalled(self, name: str) -> bool:
-        """Return whether a backend's non-progress stall counter reached threshold."""
-        return self._stall.get(name, 0) >= _STALL_THRESHOLD
+        """Return whether a BUSY backend has made no decode progress for the threshold.
+
+        Measured on the probes' loop clock from the last sample that showed
+        progress or was not BUSY, so the answer does not depend on how often the
+        backend is probed.
+
+        Args:
+            name: The backend to check.
+
+        Returns:
+            ``True`` if the latest sample is BUSY and at least ``_STALL_SECONDS``
+            have passed since progress was last observed.
+        """
+        latest = self._latest.get(name)
+        anchor = self._progress_at.get(name)
+        if latest is None or anchor is None or latest.state is not BackendState.BUSY:
+            return False
+        return latest.checked_at - anchor >= _STALL_SECONDS
 
     def backend_health(self, name: str) -> BackendHealth | None:
         """Return a backend's latest :class:`BackendHealth`, or ``None`` if unprobed."""

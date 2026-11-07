@@ -1,0 +1,54 @@
+{
+    "default_generation_settings": {
+        "params": {
+            "seed": 4294967295,
+            "temperature": 1.0,
+            "top_k": 20,
+            "top_p": 0.949999988079071,
+            "min_p": 0.0,
+            "max_tokens": -1,
+            "n_predict": -1,
+            "chat_format": "Content-only",
+            "reasoning_format": "none",
+            "speculative.types": "none",
+            "lora": []
+        },
+        "n_ctx": 131072
+    },
+    "total_slots": 1,
+    "model_alias": "qwen3.8-27b-uncensored",
+    "model_ftype": "Q8_0",
+    "model_path": "/models/Qwen3.8-27B-Uncensored-Q8_0.gguf",
+    "modalities": {
+        "vision": true,
+        "video": true,
+        "audio": false
+    },
+    "media_marker": "<__media_2F8nJ185u88DaFO9ZSzrUK5yEgS1pnQ1__>",
+    "endpoint_slots": true,
+    "endpoint_props": false,
+    "endpoint_metrics": true,
+    "ui": true,
+    "ui_settings": {},
+    "chat_template_caps": {
+        "supports_object_arguments": true,
+        "supports_parallel_tool_calls": true,
+        "supports_preserve_reasoning": true,
+        "supports_reasoning_effort": true,
+        "supports_string_content": true,
+        "supports_system_role": true,
+        "supports_tool_calls": true,
+        "supports_tools": true,
+        "supports_typed_content": true,
+        "reasoning_effort_levels": [
+            "low",
+            "medium",
+            "xhigh"
+        ]
+    },
+    "bos_token": "<|endoftext|>",
+    "eos_token": "<|im_end|>",
+    "build_info": "b1-dde879b",
+    "is_sleeping": false,
+    "cors_proxy_enabled": false
+}

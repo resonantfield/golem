@@ -1,5 +1,7 @@
 """Unit tests for golem.config."""
 
+import os
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
@@ -11,6 +13,7 @@ from golem.config import (
     GolemConfig,
     ResearchLimits,
     TopologyLimits,
+    describe_config_source,
     load_config,
 )
 from golem.exceptions import ConfigurationError
@@ -530,3 +533,42 @@ class TestFinalizeSettings:
         assert limits.worker_turn_max_tokens == 8192
         assert limits.finalize.max_tokens == 8192
         assert limits.finalize.salvage_retry is True
+
+    def test_example_yaml_probes_every_ten_seconds(self) -> None:
+        """The example config sets the faster interval explicitly."""
+        example = Path(__file__).resolve().parents[2] / "golem.yaml.example"
+        assert load_config(example).health_interval == 10.0
+
+    def test_health_interval_code_default_stays_thirty(self, tmp_path: Path) -> None:
+        """A config without the setting keeps the 30s default, so only configs
+        that opt in probe faster."""
+        config = load_config(write_yaml(tmp_path, MINIMAL_VALID_YAML))
+        assert config.health_interval == 30.0
+
+
+class TestDescribeConfigSource:
+    """Tests for describe_config_source, the provenance shown on the status page."""
+
+    def test_records_resolved_path_and_mtime(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A relative path is resolved, and the file's mtime is recorded in UTC."""
+        yaml_path = write_yaml(tmp_path, MINIMAL_VALID_YAML)
+        modified = datetime(2026, 11, 4, 11, 58, 2, tzinfo=UTC)
+        os.utime(yaml_path, (modified.timestamp(), modified.timestamp()))
+        monkeypatch.chdir(tmp_path)
+        before = datetime.now(UTC)
+
+        source = describe_config_source(Path("golem.yaml"))
+
+        assert source.path == yaml_path.resolve()
+        assert source.path.is_absolute()
+        assert source.modified_at == modified
+        assert source.loaded_at >= before
+
+    def test_missing_file_has_no_mtime(self, tmp_path: Path) -> None:
+        """A missing file is recorded with its path and no modification time."""
+        source = describe_config_source(tmp_path / "absent.yaml")
+
+        assert source.path == (tmp_path / "absent.yaml").resolve()
+        assert source.modified_at is None

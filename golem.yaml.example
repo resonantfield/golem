@@ -118,6 +118,10 @@ log_format: "auto"
 # log_level (GOLEM_LOG_THIRD_PARTY_LEVEL). WARNING keeps them quiet; INFO adds
 # httpx request lines; DEBUG includes the full httpcore firehose.
 log_third_party_level: "WARNING"
+# Seconds between health probe rounds (GOLEM_HEALTH_INTERVAL); the code default
+# is 30. The status page refreshes at half this. Stall detection is time-based
+# (60s busy without progress), so it does not change with the interval.
+health_interval: 10
 server:
   host: "0.0.0.0"
   port: 8100

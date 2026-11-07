@@ -15,7 +15,13 @@ from fastapi import FastAPI, HTTPException
 
 from golem.agent.graph import build_react_graph
 from golem.agent.research.graph import build_research_graph
-from golem.config import GolemConfig, ResearchLimits, load_config
+from golem.config import (
+    ConfigSource,
+    GolemConfig,
+    ResearchLimits,
+    describe_config_source,
+    load_config,
+)
 from golem.exceptions import ConfigurationError
 from golem.health.monitor import HealthMonitor
 from golem.health.probes import BackendProbe, build_probe
@@ -52,6 +58,7 @@ async def setup_dependencies(
     config: GolemConfig | None = None,
     yaml_path: Path = Path("golem.yaml"),
     *,
+    config_source: ConfigSource | None = None,
     probe_factory: Callable[[str], BackendProbe] = build_probe,
 ) -> None:
     """Create and store all shared resources on ``app.state``.
@@ -65,12 +72,26 @@ async def setup_dependencies(
         config: Pre-built config to use instead of loading from disk.
             Useful for tests.
         yaml_path: Path to ``golem.yaml``; ignored when ``config`` is given.
+        config_source: Where a pre-built ``config`` came from, for the status
+            page. Ignored when ``config`` is ``None``, since loading from
+            ``yaml_path`` records its own.
         probe_factory: Builds the health-probe strategy for a backend's
             ``server_type``; defaults to the real registry. Tests inject a
             no-network strategy here.
     """
     if config is None:
+        config_source = describe_config_source(yaml_path)
         config = load_config(yaml_path)
+    if config_source is not None:
+        logger.info(
+            "Config source",
+            extra={
+                "path": str(config_source.path),
+                "modified_at": (
+                    config_source.modified_at.isoformat() if config_source.modified_at else None
+                ),
+            },
+        )
 
     clients: dict[str, LLMClient] = {}
     for name, backend_cfg in config.backends.items():
@@ -134,6 +155,7 @@ async def setup_dependencies(
     health_task = asyncio.create_task(monitor.run_periodic())
 
     app.state.golem_config = config
+    app.state.config_source = config_source
     app.state.router = router
     app.state.registry = registry
     app.state.graphs = graphs

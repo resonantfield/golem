@@ -11,6 +11,7 @@ import json
 import logging
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any
 from unittest.mock import patch
 
@@ -20,7 +21,7 @@ from langchain_core.messages import AIMessage
 
 from golem.api.app import create_app
 from golem.api.dependencies import setup_dependencies, teardown_dependencies
-from golem.config import BackendConfig, GolemConfig, TopologyConfig, TopologyLimits
+from golem.config import BackendConfig, ConfigSource, GolemConfig, TopologyConfig, TopologyLimits
 from golem.health.models import HealthState, HealthStatus
 from golem.health.monitor import HealthMonitor
 from golem.health.probes import BackendHealth, BackendState
@@ -224,6 +225,30 @@ async def test_status_page_returns_html(app_client: AsyncClient) -> None:
     assert resp.status_code == 200
     assert "text/html" in resp.headers["content-type"]
     assert "Golem" in resp.text
+
+
+async def test_status_page_shows_the_loaded_config(app_client: AsyncClient) -> None:
+    resp = await app_client.get("/")
+    assert "Backend configuration" in resp.text
+    assert "http://mock/v1" in resp.text
+    assert "Mock Topology" in resp.text
+    assert "max_llm_calls: 5" in resp.text
+
+
+async def test_status_page_shows_config_provenance() -> None:
+    app = await _build_app([AIMessage(content="unused")])
+    app.state.config_source = ConfigSource(
+        path=Path("/app/golem.yaml"),
+        modified_at=datetime(2026, 11, 4, 11, 58, 2, tzinfo=UTC),
+        loaded_at=datetime(2026, 11, 4, 11, 59, 0, tzinfo=UTC),
+    )
+    try:
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            resp = await client.get("/")
+        assert "/app/golem.yaml" in resp.text
+        assert "modified 2026-11-04 11:58:02 UTC" in resp.text
+    finally:
+        await teardown_dependencies(app)
 
 
 async def test_status_page_not_in_openapi_schema(app_client: AsyncClient) -> None:
