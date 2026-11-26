@@ -123,7 +123,8 @@ class CorrelationIdMiddleware:
 def _convert_messages(raw: list[dict[str, Any]]) -> list[Any]:  # noqa: ANN401
     """Convert OpenAI-format message dicts to langchain-core message objects.
 
-    Only ``role: "user"`` messages are converted; others are skipped.
+    Only ``user``, ``assistant``, and ``system`` roles are converted; others
+    (``tool``) are skipped, as is an assistant turn with no text.
     The last user message is what drives the agent for M1.
 
     Args:
@@ -135,10 +136,23 @@ def _convert_messages(raw: list[dict[str, Any]]) -> list[Any]:  # noqa: ANN401
     result: list[BaseMessage] = []
     for msg in raw:
         role = msg.get("role", "")
-        content = msg.get("content", "")
+        # The OpenAI format allows an explicit ``"content": null``.
+        # ``.get(key, default)`` only covers a missing key, and langchain-core
+        # messages reject None, so normalize null too.
+        content = msg.get("content")
+        if content is None:
+            content = ""
         if role == "user":
             result.append(HumanMessage(content=content))
         elif role == "assistant":
+            # A text-less assistant turn is a client-side tool call (Open WebUI
+            # appends one after the latest user turn to preload memories,
+            # skills, or knowledge). Golem does not replay client tool calls and
+            # already drops their ``tool`` results, and an empty assistant turn
+            # would trail the user's question and shadow the research
+            # continuation marker, which only the latest assistant turn carries.
+            if not content:
+                continue
             result.append(AIMessage(content=content))
         elif role == "system":
             result.append(SystemMessage(content=content))

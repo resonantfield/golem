@@ -17,9 +17,10 @@ from unittest.mock import patch
 
 import pytest
 from httpx import ASGITransport, AsyncClient
-from langchain_core.messages import AIMessage
+from langchain_core.messages import AIMessage, HumanMessage
 
-from golem.api.app import create_app
+from golem.agent.research.graph import CONTINUATION_MARKER, parse_continuation
+from golem.api.app import _convert_messages, create_app
 from golem.api.dependencies import setup_dependencies, teardown_dependencies
 from golem.config import BackendConfig, ConfigSource, GolemConfig, TopologyConfig, TopologyLimits
 from golem.health.models import HealthState, HealthStatus
@@ -406,6 +407,92 @@ async def test_chat_completions_empty_messages_400() -> None:
             json={"model": "mock", "messages": []},
         )
     assert resp.status_code == 400
+
+
+def _open_webui_hidden_tool_turn() -> list[dict[str, Any]]:
+    """The hidden tool turn Open WebUI (v0.13.4+) appends after the latest user turn.
+
+    Open WebUI preloads context (recalled memories, the skills list, attached
+    knowledge) as a synthetic tool call: ``hidden_tool_result`` run through
+    ``convert_output_to_messages`` yields an assistant turn with null content and
+    ``tool_calls``, then its ``role: tool`` result. v0.13.4 changed that content
+    from ``""`` to ``null`` (open-webui PR #34265).
+    """
+    return [
+        {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [
+                {
+                    "id": "fc_1",
+                    "type": "function",
+                    "function": {"name": "recall_memories", "arguments": "{}"},
+                }
+            ],
+        },
+        {"role": "tool", "tool_call_id": "fc_1", "content": "<memories>...</memories>"},
+    ]
+
+
+async def test_chat_completions_open_webui_hidden_tool_turn_is_dropped() -> None:
+    """A null-content assistant tool-call turn must not 500 or reach the model.
+
+    ``dict.get(key, default)`` only defaults a missing key, so the explicit null
+    reached ``AIMessage(content=None)`` and failed Pydantic validation as an
+    unhandled 500. Golem does not replay client-side tool calls (the ``tool``
+    result is already dropped), so the turn is dropped rather than kept as an
+    empty assistant message that would trail the user's question.
+    """
+    mock_client = make_scripted_client([AIMessage(content="Second answer")])
+    config = _make_config()
+    app = create_app(config=config)
+    with patch("golem.api.dependencies.LLMClient", return_value=mock_client):
+        await setup_dependencies(app, config=config, probe_factory=_idle_probe_factory())
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        resp = await client.post(
+            "/v1/chat/completions",
+            json={
+                "model": "mock",
+                "messages": [
+                    {"role": "user", "content": "First question"},
+                    {"role": "assistant", "content": "First answer"},
+                    {"role": "user", "content": "Second question"},
+                    *_open_webui_hidden_tool_turn(),
+                ],
+                "stream": False,
+            },
+        )
+    await teardown_dependencies(app)
+
+    assert resp.status_code == 200
+    assert resp.json()["choices"][0]["message"]["content"] == "Second answer"
+    sent = mock_client.chat.call_args.args[0]
+    assert isinstance(sent[-1], HumanMessage)
+    assert sent[-1].content == "Second question"
+    assert [m.content for m in sent if isinstance(m, AIMessage)] == ["First answer"]
+
+
+def test_open_webui_hidden_tool_turn_keeps_continuation_detectable() -> None:
+    """A trailing hidden tool turn must not shadow the prior report's marker.
+
+    ``parse_continuation`` reads only the latest assistant turn, so an empty
+    assistant message kept for the hidden turn would hide the continuation
+    marker and silently start a fresh research run instead of continuing.
+    """
+    report = f"The findings so far.\n\n---\n\n{CONTINUATION_MARKER} continue?"
+    messages = _convert_messages(
+        [
+            {"role": "user", "content": "original query"},
+            {"role": "assistant", "content": report},
+            {"role": "user", "content": "continue please"},
+            *_open_webui_hidden_tool_turn(),
+        ]
+    )
+
+    carry = parse_continuation(messages)
+
+    assert carry is not None
+    assert "The findings so far." in carry
 
 
 # ---------------------------------------------------------------------------
