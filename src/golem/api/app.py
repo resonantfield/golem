@@ -2,6 +2,7 @@
 
 import asyncio
 import logging
+import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
@@ -21,14 +22,17 @@ from golem.api.models import (
     ChatCompletionChoice,
     ChatCompletionRequest,
     ChatCompletionResponse,
+    CompletionUsage,
     HealthResponse,
     ModelObject,
 )
 from golem.api.status_page import render_status_page
 from golem.api.streaming import (
+    CompletionEnvelope,
     format_done,
     format_status_event,
     format_token,
+    format_usage_chunk,
     neutralize_reasoning_tags,
 )
 from golem.config import (
@@ -39,6 +43,7 @@ from golem.config import (
     load_config,
 )
 from golem.health.monitor import HealthMonitor
+from golem.llm.usage import UsageTally, activate_usage_tally, deactivate_usage_tally
 from golem.logging_config import configure_logging
 from golem.status import StatusEvent, current_correlation_id, new_correlation_id
 from golem.tools.provenance import activate, deactivate
@@ -388,7 +393,20 @@ def create_app(config: GolemConfig | None = None) -> FastAPI:
             },
         )
 
+        completion_id = f"chatcmpl-{correlation_id}"
+
         if body.stream:
+            # The usage chunk is sent only when the client asked for it, as
+            # OpenAI does: a client that never set include_usage may index
+            # choices[0] on every chunk, and the usage chunk's choices is empty.
+            include_usage = (
+                body.stream_options is not None and body.stream_options.include_usage is True
+            )
+            usage_envelope = (
+                CompletionEnvelope(id=completion_id, created=int(time.time()), model=body.model)
+                if include_usage
+                else None
+            )
             return StreamingResponse(
                 _stream_graph(
                     graph,
@@ -397,6 +415,7 @@ def create_app(config: GolemConfig | None = None) -> FastAPI:
                     correlation_id,
                     recursion_limit=recursion_limit,
                     user_urls=None if topology.builder == "research" else user_urls,
+                    usage_envelope=usage_envelope,
                 ),
                 media_type="text/event-stream",
             )
@@ -411,9 +430,15 @@ def create_app(config: GolemConfig | None = None) -> FastAPI:
         # to the next node, and ReAct records a search in one tools turn and
         # fetches in a later one.
         react_token = None if topology.builder == "research" else activate(user_urls)
+        # The usage tally, unlike the registry, is one per request for both
+        # topologies: every LLM call of the run, research workers included,
+        # records into it.
+        usage_tally, usage_token = activate_usage_tally()
         try:
             result = await graph.ainvoke(initial_state, config=config)
         finally:
+            _log_request_usage(usage_tally, correlation_id=correlation_id, thread_id=thread_id)
+            deactivate_usage_tally(usage_token)
             if react_token is not None:
                 deactivate(react_token)
         final_message = result["messages"][-1]
@@ -422,10 +447,13 @@ def create_app(config: GolemConfig | None = None) -> FastAPI:
         # both modes return the same text (spec-m2-status-escape, section 3).
         content = neutralize_reasoning_tags(content)
 
+        # Usage is always reported on a blocking response, as OpenAI does; there
+        # is no opt-in for it (stream_options applies only to streaming).
         return ChatCompletionResponse(
-            id=f"chatcmpl-{correlation_id}",
+            id=completion_id,
             model=body.model,
             choices=[ChatCompletionChoice(message={"role": "assistant", "content": content})],
+            usage=CompletionUsage.from_token_usage(usage_tally.snapshot()),
         )
 
     return app
@@ -545,6 +573,7 @@ async def _stream_graph(
     *,
     recursion_limit: int | None = None,
     user_urls: Sequence[str] | None = None,
+    usage_envelope: CompletionEnvelope | None = None,
 ) -> AsyncIterator[str]:
     """Drive the graph and yield SSE chunks in real time.
 
@@ -552,7 +581,8 @@ async def _stream_graph(
     formatted as visible markdown and yielded as they occur. Once the graph
     completes, a separator is emitted (when any status was shown) so the
     final answer renders as its own paragraph outside the status blockquote,
-    followed by the final assistant message and the terminal sentinel.
+    followed by the final assistant message, the usage chunk when requested,
+    and the terminal sentinel.
 
     Args:
         graph: Compiled LangGraph graph.
@@ -563,6 +593,10 @@ async def _stream_graph(
             the default (the research topology sets one sized to its round cap).
         user_urls: URLs from the user's own turns, seeding a provenance registry
             for the whole run. ``None`` for research, which seeds per worker.
+        usage_envelope: The completion's id, created timestamp and model when
+            the client asked for ``stream_options.include_usage``; the stream
+            then ends with one usage chunk before ``[DONE]``. ``None`` sends no
+            usage chunk.
 
     Yields:
         SSE-formatted strings.
@@ -580,6 +614,11 @@ async def _stream_graph(
     # disconnect (which closes this generator with GeneratorExit, not an
     # Exception) cannot leave a registry installed to misattribute a later request.
     token = None if user_urls is None else activate(user_urls)
+    # Installed here, in the generator body, because this body runs in the
+    # response's stream task after chat_completions has returned; installing it
+    # in the endpoint would not reach the graph. Held locally so the usage chunk
+    # after the finally can still read it once it is deactivated.
+    usage_tally, usage_token = activate_usage_tally()
     try:
         async for event in graph.astream(initial_state, config, stream_mode="custom"):
             if isinstance(event, StatusEvent):
@@ -607,6 +646,46 @@ async def _stream_graph(
             extra={"correlation_id": correlation_id},
         )
     finally:
+        # Logged here, not after the finally: a client disconnect cancels this
+        # generator, skipping everything below, so the log is the only record of
+        # what a cancelled run consumed.
+        _log_request_usage(usage_tally, correlation_id=correlation_id, thread_id=thread_id)
+        deactivate_usage_tally(usage_token)
         if token is not None:
             deactivate(token)
+    # Reached on success and after a swallowed graph error alike, so a failed run
+    # still reports what it consumed. Before [DONE], where OpenAI places it
+    # (openai-python stops reading at [DONE]).
+    if usage_envelope is not None:
+        yield format_usage_chunk(
+            usage_envelope, CompletionUsage.from_token_usage(usage_tally.snapshot())
+        )
     yield format_done()
+
+
+def _log_request_usage(tally: UsageTally, *, correlation_id: str, thread_id: str) -> None:
+    """Log one request's summed token usage, whatever the client asked for.
+
+    Emitted for every graph run, streaming or blocking, so per-request usage is
+    observable server-side even for clients that never request it and for runs a
+    client disconnect cut short.
+
+    Args:
+        tally: The request's usage tally.
+        correlation_id: The request's correlation id.
+        thread_id: The run's checkpointer thread id, matching the "graph invoke"
+            log line.
+    """
+    snapshot = tally.snapshot()
+    logger.info(
+        "request usage",
+        extra={
+            "correlation_id": correlation_id,
+            "thread_id": thread_id,
+            "prompt_tokens": snapshot.prompt_tokens,
+            "completion_tokens": snapshot.completion_tokens,
+            "total_tokens": snapshot.total_tokens,
+            "llm_calls": tally.llm_calls,
+            "calls_without_usage": tally.calls_without_usage,
+        },
+    )

@@ -13,7 +13,13 @@ import asyncio
 from typing import Any
 
 import pytest
-from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, SystemMessage
+from langchain_core.messages import (
+    AIMessage,
+    BaseMessage,
+    HumanMessage,
+    SystemMessage,
+    ToolMessage,
+)
 from pydantic import BaseModel
 
 from golem.agent.research.graph import (
@@ -27,6 +33,7 @@ from golem.agent.state import AgentState
 from golem.api.app import _seed_research_state
 from golem.config import ResearchLimits, ResearchRoleBudget, TopologyConfig
 from golem.llm.models import TokenUsage
+from golem.llm.usage import activate_usage_tally, deactivate_usage_tally, record_usage
 from golem.status import StatusEvent
 from golem.tools.base import BaseTool, ToolMetadata, ToolResult
 from golem.tools.registry import ToolRegistry
@@ -479,3 +486,71 @@ async def test_zero_source_worker_does_not_reach_synthesis_content() -> None:
     assert f"Subtask came back empty: {beta_objective}" in gaps_block
     assert beta_draft not in synthesize_human
     assert "42" not in synthesize_human
+
+
+# ---------------------------------------------------------------------------
+# Request usage: every supervisor and worker call lands in one request tally
+# ---------------------------------------------------------------------------
+
+
+class _UsageRecordingAdmission:
+    """Answers by role and records each call's usage, as LLMClient.chat does.
+
+    The worker reply is chosen from the worker's own transcript (fetch first,
+    then a finalize-grade result), so two workers interleaving on the gather
+    cannot take each other's scripted turns.
+    """
+
+    CALL_USAGE = TokenUsage(prompt_tokens=7, completion_tokens=3, total_tokens=10)
+
+    def __init__(self, supervisor_replies: list[str]) -> None:
+        self._supervisor = list(supervisor_replies)
+        self.roles: list[str] = []
+
+    async def chat(
+        self,
+        role: str,
+        messages: list[BaseMessage],
+        **_kwargs: object,
+    ) -> tuple[AIMessage, TokenUsage]:
+        self.roles.append(role)
+        record_usage(self.CALL_USAGE)
+        if role == "supervisor":
+            return AIMessage(content=self._supervisor.pop(0)), self.CALL_USAGE
+        fetched = any(isinstance(m, ToolMessage) for m in messages)
+        if not fetched:
+            return _fetch_turn(), self.CALL_USAGE
+        return AIMessage(content=_ok_worker_finalize("found it")), self.CALL_USAGE
+
+
+def _plan_alpha_beta() -> str:
+    return (
+        '{"kind": "plan", "plan": "two angles", "subtasks": ['
+        '{"label": "alpha", "objective": "find A", "scope": "only A", "output_format": "prose"},'
+        '{"label": "beta", "objective": "find B", "scope": "only B", "output_format": "prose"}'
+        "]}"
+    )
+
+
+async def test_request_tally_counts_supervisor_parallel_workers_and_finalize() -> None:
+    admission = _UsageRecordingAdmission([_plan_alpha_beta(), '{"kind": "done"}', "The report."])
+    graph = build_research_graph(_registry_with_fetch(), admission, _config())  # type: ignore[arg-type]
+
+    tally, token = activate_usage_tally()
+    try:
+        result = await graph.ainvoke(_initial_state(), config=_run_config())
+    finally:
+        deactivate_usage_tally(token)
+
+    assert result["report"] is not None
+    supervisor_calls = admission.roles.count("supervisor")
+    worker_calls = admission.roles.count("worker")
+    assert supervisor_calls == 3  # decompose, assess, synthesize
+    # Per worker: a fetch turn, a draft turn, and the finalize call that the
+    # worker budget deliberately leaves uncounted.
+    assert worker_calls == 6
+    # Every call, from both gathered workers included, reached the one tally.
+    assert tally.llm_calls == len(admission.roles) == 9
+    assert tally.snapshot().total_tokens == 90
+    # The supervisor budget sees only its own three calls; usage reports them all.
+    assert result["budget_usage"]["total_tokens"] == 30

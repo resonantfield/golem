@@ -5,7 +5,14 @@ from typing import get_args
 
 import pytest
 
-from golem.api.streaming import format_done, format_status_event, format_token
+from golem.api.models import CompletionUsage
+from golem.api.streaming import (
+    CompletionEnvelope,
+    format_done,
+    format_status_event,
+    format_token,
+    format_usage_chunk,
+)
 from golem.status import EventType, StatusEvent
 
 
@@ -94,6 +101,34 @@ def test_format_status_event_tool_result_uses_blockquote() -> None:
 
 def test_format_done_sentinel() -> None:
     assert format_done() == "data: [DONE]\n\n"
+
+
+# ---------------------------------------------------------------------------
+# format_usage_chunk (stream_options.include_usage)
+# ---------------------------------------------------------------------------
+
+
+def test_format_usage_chunk_is_the_openai_terminal_usage_chunk() -> None:
+    envelope = CompletionEnvelope(id="chatcmpl-abc", created=1764140000, model="Golem Research")
+    chunk = format_usage_chunk(
+        envelope,
+        CompletionUsage(prompt_tokens=1200, completion_tokens=300, total_tokens=1500),
+    )
+
+    assert chunk.startswith("data: ")
+    assert chunk.endswith("\n\n")
+    payload = json.loads(chunk.removeprefix("data: ").strip())
+    # The exact OpenAI shape: the request's id/created/model, an always-empty
+    # choices array, and the usage object. No llama.cpp 'timings' (Open WebUI
+    # drops a chunk whose timings is null) and no other keys.
+    assert payload == {
+        "id": "chatcmpl-abc",
+        "object": "chat.completion.chunk",
+        "created": 1764140000,
+        "model": "Golem Research",
+        "choices": [],
+        "usage": {"prompt_tokens": 1200, "completion_tokens": 300, "total_tokens": 1500},
+    }
 
 
 # ---------------------------------------------------------------------------

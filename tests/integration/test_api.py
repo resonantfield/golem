@@ -15,17 +15,22 @@ from pathlib import Path
 from typing import Any
 from unittest.mock import patch
 
+import httpx
 import pytest
+import respx
 from httpx import ASGITransport, AsyncClient
 from langchain_core.messages import AIMessage, HumanMessage
 
 from golem.agent.research.graph import CONTINUATION_MARKER, parse_continuation
 from golem.api.app import _convert_messages, create_app
 from golem.api.dependencies import setup_dependencies, teardown_dependencies
+from golem.api.streaming import CompletionEnvelope
 from golem.config import BackendConfig, ConfigSource, GolemConfig, TopologyConfig, TopologyLimits
 from golem.health.models import HealthState, HealthStatus
 from golem.health.monitor import HealthMonitor
 from golem.health.probes import BackendHealth, BackendState
+from golem.llm.models import TokenUsage
+from golem.llm.usage import record_usage
 from golem.status import StatusEvent
 from tests.conftest import make_scripted_client
 
@@ -616,3 +621,257 @@ async def test_streaming_with_client_system_sends_single_leading_system() -> Non
     assert roles == ["SystemMessage", "HumanMessage"]
     assert "Client says: be brief." in sent[0].content
     assert "Merged answer" in resp.text
+
+
+# ---------------------------------------------------------------------------
+# Token usage: stream_options.include_usage and non-streaming usage
+# ---------------------------------------------------------------------------
+#
+# These drive the real LLMClient (no LLMClient patch) against a respx-mocked
+# backend, so usage flows through the actual recording path: the client records
+# each call into the request tally, and the API layer reports the sum.
+
+_BACKEND_COMPLETIONS = "http://mock/v1/chat/completions"
+
+
+def _backend_completion(
+    content: str,
+    *,
+    prompt_tokens: int,
+    completion_tokens: int,
+    tool_calls: list[dict[str, Any]] | None = None,
+) -> httpx.Response:
+    """A backend chat completion carrying a usage object."""
+    message: dict[str, Any] = {"role": "assistant", "content": content}
+    if tool_calls:
+        message["tool_calls"] = tool_calls
+    return httpx.Response(
+        200,
+        json={
+            "id": "chatcmpl-backend",
+            "object": "chat.completion",
+            "model": "mock-model",
+            "choices": [{"index": 0, "message": message, "finish_reason": "stop"}],
+            "usage": {
+                "prompt_tokens": prompt_tokens,
+                "completion_tokens": completion_tokens,
+                "total_tokens": prompt_tokens + completion_tokens,
+            },
+        },
+    )
+
+
+def _two_call_react_run() -> list[httpx.Response]:
+    """A react run of two backend calls: a calculator tool call, then the answer."""
+    tool_call = {
+        "id": "call_1",
+        "type": "function",
+        "function": {"name": "calculator", "arguments": '{"expression": "2+2"}'},
+    }
+    return [
+        _backend_completion("", prompt_tokens=100, completion_tokens=10, tool_calls=[tool_call]),
+        _backend_completion("The answer is 4.", prompt_tokens=130, completion_tokens=20),
+    ]
+
+
+async def _build_app_with_real_client() -> Any:  # noqa: ANN401
+    """Build the app over the real LLMClient; the backend is mocked with respx."""
+    config = _make_config()
+    app = create_app(config=config)
+    await setup_dependencies(app, config=config, probe_factory=_idle_probe_factory())
+    return app
+
+
+def _data_payloads(body: str) -> list[str]:
+    """Return every SSE ``data:`` payload in order, ``[DONE]`` included."""
+    return [line.removeprefix("data: ") for line in body.splitlines() if line.startswith("data: ")]
+
+
+@respx.mock
+async def test_streaming_include_usage_sends_summed_usage_chunk_before_done() -> None:
+    respx.post(_BACKEND_COMPLETIONS).mock(side_effect=_two_call_react_run())
+    app = await _build_app_with_real_client()
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        resp = await client.post(
+            "/v1/chat/completions",
+            json={
+                "model": "mock",
+                "messages": [{"role": "user", "content": "what is 2+2"}],
+                "stream": True,
+                "stream_options": {"include_usage": True},
+            },
+            headers={"x-request-id": "req-usage-1"},
+        )
+    await teardown_dependencies(app)
+
+    payloads = _data_payloads(resp.text)
+    assert payloads[-1] == "[DONE]"
+    usage_chunk = json.loads(payloads[-2])
+    # The OpenAI terminal usage chunk: the request's id and model, empty choices,
+    # and the sum over both backend calls of the run.
+    assert usage_chunk["object"] == "chat.completion.chunk"
+    assert usage_chunk["id"] == "chatcmpl-req-usage-1"
+    assert usage_chunk["model"] == "mock"
+    assert isinstance(usage_chunk["created"], int)
+    assert usage_chunk["choices"] == []
+    assert usage_chunk["usage"] == {
+        "prompt_tokens": 230,
+        "completion_tokens": 30,
+        "total_tokens": 260,
+    }
+    # Exactly one usage chunk: every earlier data chunk carries content.
+    earlier = [json.loads(p) for p in payloads[:-2]]
+    assert all(chunk["choices"] for chunk in earlier)
+    assert "The answer is 4." in "".join(c["choices"][0]["delta"]["content"] for c in earlier)
+
+
+_ABSENT = object()
+
+
+@pytest.mark.parametrize(
+    "stream_options",
+    [_ABSENT, None, {}, {"include_usage": False}, {"include_usage": None}],
+    ids=["absent", "null", "empty", "include_usage-false", "include_usage-null"],
+)
+@respx.mock
+async def test_streaming_without_include_usage_sends_no_usage(stream_options: object) -> None:
+    # Only include_usage == true opts in, as OpenAI defines it: a client that set
+    # it false (or null) may index choices[0] on every chunk, and the usage chunk's
+    # choices is empty.
+    respx.post(_BACKEND_COMPLETIONS).mock(side_effect=_two_call_react_run())
+    app = await _build_app_with_real_client()
+    body: dict[str, Any] = {
+        "model": "mock",
+        "messages": [{"role": "user", "content": "what is 2+2"}],
+        "stream": True,
+    }
+    if stream_options is not _ABSENT:
+        body["stream_options"] = stream_options
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        resp = await client.post("/v1/chat/completions", json=body)
+    await teardown_dependencies(app)
+
+    payloads = _data_payloads(resp.text)
+    assert payloads[-1] == "[DONE]"
+    chunks = [json.loads(p) for p in payloads[:-1]]
+    # The run really happened (so the absence of usage is meaningful).
+    assert "The answer is 4." in "".join(c["choices"][0]["delta"]["content"] for c in chunks)
+    assert all("usage" not in chunk for chunk in chunks)
+    assert all(chunk["choices"] for chunk in chunks)
+
+
+@respx.mock
+async def test_blocking_response_always_carries_summed_usage() -> None:
+    respx.post(_BACKEND_COMPLETIONS).mock(side_effect=_two_call_react_run())
+    app = await _build_app_with_real_client()
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        resp = await client.post(
+            "/v1/chat/completions",
+            json={
+                "model": "mock",
+                "messages": [{"role": "user", "content": "what is 2+2"}],
+                "stream": False,
+            },
+        )
+    await teardown_dependencies(app)
+
+    assert resp.status_code == 200
+    assert resp.json()["usage"] == {
+        "prompt_tokens": 230,
+        "completion_tokens": 30,
+        "total_tokens": 260,
+    }
+
+
+class _FailingAfterCallGraph:
+    """A fake compiled graph that makes one counted LLM call, then fails."""
+
+    async def astream(
+        self, initial_state: object, config: object, stream_mode: str
+    ) -> AsyncIterator[StatusEvent]:
+        record_usage(TokenUsage(prompt_tokens=40, completion_tokens=5, total_tokens=45))
+        raise RuntimeError("graph failed mid-run")
+        yield  # pragma: no cover -- makes this an async generator
+
+    async def aget_state(self, config: object) -> Any:  # noqa: ANN401
+        raise AssertionError("not reached: astream raised first")
+
+
+async def test_stream_graph_still_reports_usage_when_the_graph_fails(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    from golem.api.app import _stream_graph
+
+    envelope = CompletionEnvelope(id="chatcmpl-err", created=1, model="mock")
+    with caplog.at_level(logging.INFO, logger="golem.api.app"):
+        chunks = [
+            chunk
+            async for chunk in _stream_graph(
+                _FailingAfterCallGraph(), {}, "tid", "c", usage_envelope=envelope
+            )
+        ]
+
+    payloads = _data_payloads("".join(chunks))
+    assert payloads[-1] == "[DONE]"
+    usage_chunk = json.loads(payloads[-2])
+    assert usage_chunk["choices"] == []
+    assert usage_chunk["usage"] == {
+        "prompt_tokens": 40,
+        "completion_tokens": 5,
+        "total_tokens": 45,
+    }
+    # The server-side record of the failed run, logged from the finally.
+    records = [r for r in caplog.records if r.getMessage() == "request usage"]
+    assert len(records) == 1
+    assert (records[0].total_tokens, records[0].llm_calls, records[0].thread_id) == (45, 1, "tid")
+
+
+@respx.mock
+async def test_blocking_run_that_fails_mid_run_still_logs_its_usage(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # Two backend calls: a tool call that succeeds, then a reply whose tool-call
+    # arguments are not valid JSON, so the graph raises after both calls were
+    # served. The blocking path has no usage to return (the request fails), so
+    # its finally-time log line is the only record of what the run consumed.
+    good_call = {
+        "id": "call_1",
+        "type": "function",
+        "function": {"name": "calculator", "arguments": '{"expression": "2+2"}'},
+    }
+    bad_call = {
+        "id": "call_2",
+        "type": "function",
+        "function": {"name": "calculator", "arguments": '{"expression": '},
+    }
+    respx.post(_BACKEND_COMPLETIONS).mock(
+        side_effect=[
+            _backend_completion(
+                "", prompt_tokens=100, completion_tokens=10, tool_calls=[good_call]
+            ),
+            _backend_completion(
+                "", prompt_tokens=130, completion_tokens=20, tool_calls=[bad_call]
+            ),
+        ]
+    )
+    app = await _build_app_with_real_client()
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        with (
+            caplog.at_level(logging.INFO, logger="golem.api.app"),
+            pytest.raises(json.JSONDecodeError),
+        ):
+            await client.post(
+                "/v1/chat/completions",
+                json={
+                    "model": "mock",
+                    "messages": [{"role": "user", "content": "what is 2+2"}],
+                    "stream": False,
+                },
+            )
+    await teardown_dependencies(app)
+
+    records = [r for r in caplog.records if r.getMessage() == "request usage"]
+    assert len(records) == 1
+    record = records[0]
+    assert (record.prompt_tokens, record.completion_tokens, record.total_tokens) == (230, 30, 260)
+    assert record.llm_calls == 2

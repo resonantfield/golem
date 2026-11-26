@@ -1,13 +1,28 @@
 """OpenAI-compatible request/response models for the Golem API."""
 
 import logging
-from typing import Any, Literal
+from typing import Any, Literal, Self
 
 from pydantic import BaseModel
 
 from golem.health.models import HealthStatus
+from golem.llm.models import TokenUsage
 
 logger = logging.getLogger(__name__)
+
+
+class StreamOptions(BaseModel):
+    """OpenAI ``stream_options`` for a streaming request.
+
+    Unknown sub-keys (for example ``include_obfuscation``) are ignored, so a
+    client sending newer options keeps working.
+
+    Args:
+        include_usage: When true, the stream ends with a usage chunk before
+            ``data: [DONE]``. ``None`` (the wire's ``null``) means false.
+    """
+
+    include_usage: bool | None = None
 
 
 class ChatCompletionRequest(BaseModel):
@@ -17,6 +32,8 @@ class ChatCompletionRequest(BaseModel):
         model: Topology name, e.g. ``"quick"`` or ``"research"``.
         messages: Conversation history in OpenAI message format.
         stream: If ``True``, stream the response as SSE chunks.
+        stream_options: Streaming options; only ``include_usage`` is honored,
+            and only when ``stream`` is true.
         temperature: Sampling temperature passed to the LLM.
         max_tokens: Maximum tokens to generate, or ``None`` for the
             backend default.
@@ -25,8 +42,69 @@ class ChatCompletionRequest(BaseModel):
     model: str
     messages: list[dict[str, Any]]  # noqa: ANN401
     stream: bool = False
+    stream_options: StreamOptions | None = None
     temperature: float = 0.7
     max_tokens: int | None = None
+
+
+class CompletionUsage(BaseModel):
+    """OpenAI-compatible token usage for one request.
+
+    For Golem the figures are the sum over every successful backend call the
+    request made (all ReAct turns, or every supervisor, worker, repair and
+    finalize call of a research run), so ``prompt_tokens`` counts re-sent context
+    once per call and is not the conversation's size. See the token usage
+    section of docs/architecture.md.
+
+    Args:
+        prompt_tokens: Prompt tokens summed over every backend call.
+        completion_tokens: Completion tokens summed over every backend call.
+        total_tokens: ``prompt_tokens + completion_tokens``.
+    """
+
+    prompt_tokens: int
+    completion_tokens: int
+    total_tokens: int
+
+    @classmethod
+    def from_token_usage(cls, usage: TokenUsage) -> Self:
+        """Build the wire usage object from Golem's internal usage.
+
+        Args:
+            usage: The request's summed usage (a request tally snapshot).
+
+        Returns:
+            The same figures as the OpenAI wire model.
+        """
+        return cls(
+            prompt_tokens=usage.prompt_tokens,
+            completion_tokens=usage.completion_tokens,
+            total_tokens=usage.total_tokens,
+        )
+
+
+class ChatCompletionUsageChunk(BaseModel):
+    """The terminal usage chunk of a stream that asked for ``include_usage``.
+
+    OpenAI's shape: the completion's ``id``, ``created`` and ``model``, a
+    ``choices`` array that is always empty, and the request's usage. It is sent
+    once, after the final content and before ``data: [DONE]``.
+
+    Args:
+        id: The completion identifier shared by the response.
+        object: Always ``"chat.completion.chunk"``.
+        created: Unix timestamp (seconds) when the completion was created.
+        model: The model name the request asked for, echoed back.
+        choices: Always empty for the usage chunk.
+        usage: The request's summed token usage.
+    """
+
+    id: str
+    object: Literal["chat.completion.chunk"] = "chat.completion.chunk"
+    created: int
+    model: str
+    choices: tuple[()] = ()
+    usage: CompletionUsage
 
 
 class ChatCompletionChoice(BaseModel):
@@ -51,14 +129,14 @@ class ChatCompletionResponse(BaseModel):
         object: Always ``"chat.completion"``.
         model: The topology name that handled the request.
         choices: List of generated choices.
-        usage: Token usage statistics, or ``None`` if not tracked.
+        usage: The request's summed token usage; the endpoint always sets it.
     """
 
     id: str
     object: str = "chat.completion"
     model: str
     choices: list[ChatCompletionChoice]
-    usage: dict[str, Any] | None = None  # noqa: ANN401
+    usage: CompletionUsage | None = None
 
 
 class ModelObject(BaseModel):

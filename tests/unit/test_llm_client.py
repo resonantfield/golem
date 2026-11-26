@@ -19,6 +19,7 @@ from golem.exceptions import LLMClientError, LLMStallError, LLMTimeoutError
 from golem.health.models import HealthReason, HealthState
 from golem.llm.client import LLMClient
 from golem.llm.models import ToolSchema
+from golem.llm.usage import activate_usage_tally, deactivate_usage_tally
 
 # ---------------------------------------------------------------------------
 # Shared fixtures
@@ -1101,3 +1102,85 @@ async def test_streaming_surfaces_finish_reason_on_response_metadata(
     msg, usage = await deepseek_client.chat([HumanMessage(content="q")], stall_timeout_seconds=5.0)
     assert msg.response_metadata["finish_reason"] == "length"
     assert usage.completion_tokens == 2
+
+
+# ---------------------------------------------------------------------------
+# Request usage tally (golem.llm.usage)
+# ---------------------------------------------------------------------------
+
+
+@respx.mock
+async def test_chat_records_usage_into_the_active_request_tally(client: LLMClient) -> None:
+    respx.post(COMPLETIONS_URL).mock(
+        return_value=httpx.Response(
+            200, json=make_completion_response("ok", prompt_tokens=11, completion_tokens=4)
+        )
+    )
+    tally, token = activate_usage_tally()
+    try:
+        await client.chat([HumanMessage(content="q")])
+    finally:
+        deactivate_usage_tally(token)
+
+    snapshot = tally.snapshot()
+    assert (snapshot.prompt_tokens, snapshot.completion_tokens, snapshot.total_tokens) == (
+        11,
+        4,
+        15,
+    )
+    assert tally.llm_calls == 1
+
+
+@respx.mock
+async def test_streaming_chat_records_usage_into_the_active_request_tally(
+    deepseek_client: LLMClient,
+) -> None:
+    frames = [
+        _sse({"choices": [{"delta": {"content": "Hi"}, "finish_reason": "stop"}]}),
+        _sse(
+            {
+                "choices": [],
+                "usage": {"prompt_tokens": 30, "completion_tokens": 7, "total_tokens": 37},
+            }
+        ),
+        _SSE_DONE,
+    ]
+    respx.post(COMPLETIONS_URL).mock(return_value=_stream_response(frames))
+    tally, token = activate_usage_tally()
+    try:
+        await deepseek_client.chat([HumanMessage(content="q")], stall_timeout_seconds=5.0)
+    finally:
+        deactivate_usage_tally(token)
+
+    assert tally.snapshot().total_tokens == 37
+    assert tally.llm_calls == 1
+
+
+@respx.mock
+async def test_chat_records_usage_even_when_the_reply_fails_to_parse(client: LLMClient) -> None:
+    # The backend served the call (tokens were spent) but its tool-call arguments
+    # are not valid JSON. The usage is recorded before parsing, so it still counts.
+    raw_tool_calls = [
+        {
+            "id": "call_bad",
+            "type": "function",
+            "function": {"name": "calculator", "arguments": '{"expression": '},
+        }
+    ]
+    respx.post(COMPLETIONS_URL).mock(
+        return_value=httpx.Response(
+            200,
+            json=make_completion_response(
+                "", tool_calls=raw_tool_calls, prompt_tokens=9, completion_tokens=3
+            ),
+        )
+    )
+    tally, token = activate_usage_tally()
+    try:
+        with pytest.raises(json.JSONDecodeError):
+            await client.chat([HumanMessage(content="q")])
+    finally:
+        deactivate_usage_tally(token)
+
+    assert tally.snapshot().total_tokens == 12
+    assert tally.llm_calls == 1
