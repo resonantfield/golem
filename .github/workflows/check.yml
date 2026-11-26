@@ -1,0 +1,41 @@
+# The Python quality gate (`make check`: ruff lint, ruff format check, mypy
+# strict, pytest) on every pull request and on pushes to main. GitHub-hosted
+# runners only: never point this at a self-hosted runner once the repository is
+# public, since a fork's pull request would then run code on that machine.
+name: check
+
+on:
+  pull_request:
+  # main only, so updating a pull request does not also trigger a push run.
+  push:
+    branches: [main]
+
+concurrency:
+  group: check-${{ github.ref }}
+  # Cancel superseded pull request runs; let every run on main finish.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    # The status name shown on pull requests ("check / make check"), and the one
+    # to select when requiring this check in a branch ruleset.
+    name: make check
+    runs-on: ubuntu-latest
+    # The default job timeout is 6 hours, so one hung test could burn 360 of the
+    # included minutes. A cached run takes about 1-2 minutes.
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # Nothing here pushes, so do not leave the token in .git/config.
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        with:
+          # Matches the python:3.13-slim image the Dockerfile ships.
+          python-version: "3.13"
+      # --locked fails the run if uv.lock is out of date with pyproject.toml.
+      - run: uv sync --locked --extra dev
+      - run: make check
