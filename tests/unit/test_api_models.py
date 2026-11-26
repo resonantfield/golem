@@ -4,10 +4,12 @@ from golem.api.models import (
     ChatCompletionChoice,
     ChatCompletionRequest,
     ChatCompletionResponse,
+    CompletionUsage,
     HealthResponse,
     ModelObject,
 )
 from golem.health.models import HealthState, HealthStatus
+from golem.llm.models import TokenUsage
 
 # ---------------------------------------------------------------------------
 # ChatCompletionRequest
@@ -35,6 +37,33 @@ def test_request_messages_preserved() -> None:
     msgs = [{"role": "user", "content": "Hello"}]
     req = ChatCompletionRequest(model="quick", messages=msgs)
     assert req.messages == msgs
+
+
+def test_request_stream_options_absent_or_null_means_no_usage() -> None:
+    absent = ChatCompletionRequest.model_validate({"model": "q", "messages": []})
+    null = ChatCompletionRequest.model_validate(
+        {"model": "q", "messages": [], "stream_options": None}
+    )
+    null_flag = ChatCompletionRequest.model_validate(
+        {"model": "q", "messages": [], "stream_options": {"include_usage": None}}
+    )
+    assert absent.stream_options is None
+    assert null.stream_options is None
+    assert null_flag.stream_options is not None
+    assert not null_flag.stream_options.include_usage
+
+
+def test_request_stream_options_include_usage_parsed_and_unknown_keys_ignored() -> None:
+    req = ChatCompletionRequest.model_validate(
+        {
+            "model": "q",
+            "messages": [],
+            "stream": True,
+            "stream_options": {"include_usage": True, "include_obfuscation": False},
+        }
+    )
+    assert req.stream_options is not None
+    assert req.stream_options.include_usage is True
 
 
 # ---------------------------------------------------------------------------
@@ -67,6 +96,31 @@ def test_response_defaults() -> None:
     )
     assert resp.object == "chat.completion"
     assert resp.usage is None
+
+
+def test_completion_usage_from_token_usage_copies_the_split() -> None:
+    usage = CompletionUsage.from_token_usage(
+        TokenUsage(prompt_tokens=120, completion_tokens=30, total_tokens=150)
+    )
+    assert usage.model_dump() == {
+        "prompt_tokens": 120,
+        "completion_tokens": 30,
+        "total_tokens": 150,
+    }
+
+
+def test_response_serialises_usage_in_openai_shape() -> None:
+    resp = ChatCompletionResponse(
+        id="chatcmpl-u",
+        model="quick",
+        choices=[ChatCompletionChoice(message={"role": "assistant", "content": "Hi"})],
+        usage=CompletionUsage(prompt_tokens=3, completion_tokens=2, total_tokens=5),
+    )
+    assert resp.model_dump()["usage"] == {
+        "prompt_tokens": 3,
+        "completion_tokens": 2,
+        "total_tokens": 5,
+    }
 
 
 def test_response_serialises() -> None:

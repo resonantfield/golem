@@ -22,6 +22,7 @@ from golem.exceptions import LLMClientError, LLMStallError, LLMTimeoutError
 from golem.health.checkable import probe_http_health
 from golem.health.models import HealthReason, HealthState, HealthStatus
 from golem.llm.models import TokenUsage, ToolSchema
+from golem.llm.usage import record_usage
 
 # Default per-probe timeout for the backend health check, in seconds.
 _HEALTH_TIMEOUT: float = 5.0
@@ -286,6 +287,10 @@ class LLMClient:
     ) -> tuple[AIMessage, TokenUsage]:
         """Parse a chat completion JSON response into langchain-core types.
 
+        Also records the call's usage into the active request tally
+        (:mod:`golem.llm.usage`), before parsing anything else, so a reply that
+        fails to parse still counts toward the request's reported usage.
+
         Args:
             data: Decoded JSON response from the backend.
             wire_reasoning_key: The reasoning key actually seen on the wire, when
@@ -297,6 +302,24 @@ class LLMClient:
         Returns:
             Tuple of ``(AIMessage, TokenUsage)``.
         """
+        # Usage first, and recorded into the request tally before anything else
+        # is parsed: the backend has served this call and spent the tokens, so a
+        # reply whose message or tool-call arguments fail to parse below must
+        # still count toward the request's reported usage. Both chat paths (plain
+        # and streamed) converge here, so this is the one recording point.
+        raw_usage: _JsonDict = data.get("usage") or {}
+        if not raw_usage:
+            # Debug, not warning: llama-server and vLLM always report usage, so
+            # this firing means a backend change worth looking at. The call still
+            # counts in the tally (as calls_without_usage), at zero tokens.
+            logger.debug("backend reported no usage", extra={"backend": self._name})
+        token_usage = TokenUsage(
+            prompt_tokens=raw_usage.get("prompt_tokens", 0),
+            completion_tokens=raw_usage.get("completion_tokens", 0),
+            total_tokens=raw_usage.get("total_tokens", 0),
+        )
+        record_usage(token_usage)
+
         choice: _JsonDict = data["choices"][0]
         message: _JsonDict = choice["message"]
         # Surfaced on AIMessage.response_metadata so callers (the finalize
@@ -362,13 +385,6 @@ class LLMClient:
             tool_calls=tool_calls,
             additional_kwargs=additional_kwargs,
             response_metadata={"finish_reason": finish_reason},
-        )
-
-        raw_usage: _JsonDict = data.get("usage") or {}
-        token_usage = TokenUsage(
-            prompt_tokens=raw_usage.get("prompt_tokens", 0),
-            completion_tokens=raw_usage.get("completion_tokens", 0),
-            total_tokens=raw_usage.get("total_tokens", 0),
         )
 
         return ai_message, token_usage
@@ -700,6 +716,12 @@ class LLMClient:
 
         Each yielded string is a raw ``data: ...`` SSE line. The streaming
         layer is responsible for parsing these into delta chunks.
+
+        Unlike :meth:`chat`, this does not record usage into the request tally
+        (:mod:`golem.llm.usage`) and does not ask the backend for a usage chunk.
+        A caller wiring it into a graph must request ``include_usage`` and pass
+        the final chunk's usage to :func:`~golem.llm.usage.record_usage`, or that
+        call drops out of the request's reported usage.
 
         Args:
             messages: Conversation history in langchain-core format.

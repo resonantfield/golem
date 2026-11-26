@@ -15,8 +15,10 @@ inside it until the end tag arrives, so status text is angle-bracket escaped
 import json
 import logging
 import re
+from dataclasses import dataclass
 from typing import Any
 
+from golem.api.models import ChatCompletionUsageChunk, CompletionUsage
 from golem.status import StatusEvent
 
 logger = logging.getLogger(__name__)
@@ -150,6 +152,45 @@ def format_token(token: str) -> str:
         An SSE ``data:`` line containing the neutralized token.
     """
     return _sse_chunk(neutralize_reasoning_tags(token))
+
+
+@dataclass(frozen=True)
+class CompletionEnvelope:
+    """The identity every chunk of one streamed completion shares.
+
+    Today only the terminal usage chunk carries it; the content chunks still use
+    the minimal ``choices``-only shape.
+
+    Args:
+        id: The completion identifier (``chatcmpl-...``), the same one the
+            blocking path returns.
+        created: Unix timestamp (seconds) when the request was accepted.
+        model: The model name the request asked for, echoed back.
+    """
+
+    id: str
+    created: int
+    model: str
+
+
+def format_usage_chunk(envelope: CompletionEnvelope, usage: CompletionUsage) -> str:
+    """Format the terminal usage chunk for a stream that asked for ``include_usage``.
+
+    Args:
+        envelope: The completion's shared id, created timestamp and model.
+        usage: The request's summed token usage.
+
+    Returns:
+        A ``data: {...}\\n\\n`` SSE line with an empty ``choices`` array and the
+        usage object, to be sent once before :func:`format_done`.
+    """
+    chunk = ChatCompletionUsageChunk(
+        id=envelope.id,
+        created=envelope.created,
+        model=envelope.model,
+        usage=usage,
+    )
+    return f"data: {chunk.model_dump_json()}\n\n"
 
 
 def format_done() -> str:
