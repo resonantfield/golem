@@ -3,7 +3,7 @@ name = "golem"
 dynamic = ["version"]
 description = "An expandable agentic harness for local LLMs"
 readme = "README.md"
-requires-python = ">=3.12"
+requires-python = ">=3.13"
 license = "Apache-2.0"
 
 dependencies = [
@@ -47,7 +47,7 @@ strict = true
 plugins = ["pydantic.mypy"]
 
 [tool.ruff]
-target-version = "py312"
+target-version = "py313"
 line-length = 99
 
 [tool.ruff.lint]

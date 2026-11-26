@@ -1,0 +1,45 @@
+# ShellCheck over the host-side serving scripts (serving/vllm-worker/bin). These
+# run on the GPU host, outside the Docker image, and no test exercises them, so
+# this is their only static check. The Python quality gate is the separate
+# check.yml workflow (`make check`). Scoped to the scripts so it does not run for
+# unrelated changes.
+name: shellcheck
+
+on:
+  push:
+    paths:
+      - "serving/**/*.sh"
+      - ".github/workflows/shellcheck.yml"
+  pull_request:
+    paths:
+      - "serving/**/*.sh"
+      - ".github/workflows/shellcheck.yml"
+
+concurrency:
+  group: shellcheck-${{ github.ref }}
+  # Cancel superseded pull request runs; let every push run finish.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  shellcheck:
+    # The status name shown on pull requests ("shellcheck / serving scripts").
+    name: serving scripts
+    runs-on: ubuntu-latest
+    # The default job timeout is 6 hours; a hung apt-get must not burn included
+    # minutes. A normal run (apt install plus the check) takes about a minute.
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # Nothing here pushes, so do not leave the token in .git/config.
+          persist-credentials: false
+      - name: Install shellcheck (distro package)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y shellcheck
+          shellcheck --version
+      - name: shellcheck serving scripts
+        run: shellcheck -x -P serving/vllm-worker/bin serving/vllm-worker/bin/*.sh
