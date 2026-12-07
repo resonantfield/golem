@@ -160,12 +160,13 @@ class FetchWebpageTool(ExternalTool[FetchWebpageArgs]):
     health_path = "/active"
 
     max_concurrency = 3
-    """Browserless is configured CONCURRENT=5, QUEUED=5, so 10 requests are
-    accepted and the rest are refused with HTTP 429. A research round issuing 9
-    workers times 3 parallel fetches demands 27 slots at once; the 2026-08-26 run
-    took 14 such rejections. 3 leaves headroom for Open WebUI sharing the same
-    instance. This value is reasoned from the Browserless configuration, not
-    measured against it like web_search's.
+    """Sized for the reference deployment's Browserless, which was configured
+    CONCURRENT=5, QUEUED=5 when this value was set: 10 requests were accepted and
+    the rest refused with HTTP 429. A research round issuing 9 workers times 3
+    parallel fetches demands 27 slots at once; the 2026-08-26 run took 14 such
+    rejections. 3 left headroom for Open WebUI, which shared that instance. This
+    value is reasoned from that Browserless configuration, not measured against
+    it like web_search's.
     """
 
     def __init__(self, base_url: str | None = None, token: str | None = None) -> None:

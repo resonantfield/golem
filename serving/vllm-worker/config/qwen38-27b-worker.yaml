@@ -21,7 +21,9 @@ enable-prefix-caching: true
 #   vllm-env.sh try <ver> --variant bf16kv --extra-args "--kv-cache-dtype auto"
 kv-cache-dtype: fp8
 
-# Workers do not use vision; no image/video inputs frees the encoder budget.
+# As benchmarked: no image/video inputs, which frees the encoder budget. The reference
+# deployment later enabled image input on this backend (it also serves Golem's Quick
+# topology); the benchmark's KV pool and slot figures were measured with it off.
 limit-mm-per-prompt: '{"image": 0, "video": 0}'
 
 # Qwen3.x reasoning and tool-call formats (verified by tools/smoke.py on every try).

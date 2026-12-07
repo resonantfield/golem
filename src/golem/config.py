@@ -34,33 +34,50 @@ def _default_thinking_off_kwargs() -> dict[str, bool | int | str]:
 
 
 class BackendConfig(BaseModel):
-    """A single llama-server endpoint.
+    """A single LLM backend endpoint (llama-server, vLLM, or another OpenAI-compatible server).
 
     Args:
-        url: Base URL for the llama-server instance (e.g. ``http://host:8080/v1``).
+        url: The backend's OpenAI-compatible base URL, normally ending in
+            ``/v1`` (e.g. ``http://host:8080/v1``). Chat calls go to
+            ``{url}/chat/completions``; health probes use the same URL with a
+            trailing ``/v1`` removed.
         model_name: Model identifier as reported by the server.
         capabilities: Set of capability tags (e.g. ``{"text", "vision", "reasoning"}``).
         server_type: The backend's server implementation, which selects the
             health-probe strategy: ``"llama-server"`` (launch with ``--metrics``
             for rich probing), ``"vllm"``, or ``"openai-generic"`` (liveness
             only). Required, with no default.
-        mtp_enabled: Whether multi-token prediction is enabled on this backend.
+        mtp_enabled: Placeholder: meant to record whether multi-token
+            prediction is enabled on this backend, but no code reads it; it is
+            only shown on the status page.
         max_context_tokens: Maximum context window in tokens.
-        max_predict_tokens: Maximum tokens the model will generate per request.
-        reasoning_format: Output format for reasoning traces, e.g. ``"deepseek"``.
+        max_predict_tokens: Placeholder: no code reads it and it is never sent
+            with requests; it is only shown on the status page. Generation caps
+            come from the research limits (``worker_turn_max_tokens``,
+            ``finalize.max_tokens``) and fixed supervisor caps; Quick sends no
+            ``max_tokens``, so the server's own limit applies.
+        reasoning_format: ``"deepseek"`` strips inline ``<think>...</think>``
+            reasoning out of message content; any other value, or ``None``,
+            leaves content as returned. Reasoning the server returns in a
+            separate field (``reasoning`` or ``reasoning_content``) is read
+            either way.
         slots: Number of concurrent in-flight LLM calls this backend can serve.
             One for an MTP llama-server (``--parallel 1``); higher for a backend
             that batches (e.g. vLLM). The research admission layer sizes its
             per-backend slot pool from this.
-        llm_request_timeout_seconds: Per-request HTTP timeout for chat calls to
-            this backend, in seconds. Sized for long local generations; raise it
-            for slow backends. Superseded by stall-based timeouts in a future
-            change.
-        supports_structured_output: Whether this backend honors a JSON-schema
-            structured-output constraint on the request (e.g. vLLM's
-            ``structured_outputs`` parameter). When false, structured-output
-            requests are issued without the constraint and callers rely on
-            tolerant parsing.
+        llm_request_timeout_seconds: httpx timeout in seconds for chat calls to
+            this backend, applied to each of connect, read, write and pool. Quick
+            and research worker calls do not stream, so for them the read timeout
+            bounds how long one generation may take; sized for long local
+            generations, raise it for slow backends. Research supervisor calls
+            stream with no read timeout and are bounded by
+            ``limits.supervisor_stall_timeout_seconds`` instead; for them this
+            value covers only connect, write and pool.
+        supports_structured_output: Whether to send vLLM's ``structured_outputs``
+            JSON-schema constraint on requests that carry a schema (only the
+            research worker's finalize call does). No other structured-output
+            form is sent, so enable it only for vLLM. When false, those requests
+            go without the constraint and callers rely on tolerant parsing.
         thinking_off_kwargs: The ``chat_template_kwargs`` that disable thinking
             on this backend for a single request; both production serving
             stacks (vLLM and llama.cpp) honor ``{"enable_thinking": False}``.
@@ -91,7 +108,10 @@ class TopologyLimits(BaseModel):
         max_llm_calls: Maximum number of LLM calls allowed.
         max_tool_calls: Maximum number of tool calls allowed.
         max_total_tokens: Maximum total tokens (prompt + completion) allowed.
-        max_wall_clock_seconds: Maximum wall-clock time allowed in seconds.
+        max_wall_clock_seconds: Placeholder: parsed and shown on the status page
+            but not enforced, because the ``react`` (Quick) topology sets no
+            wall-clock deadline. Only the research topology enforces one
+            (``ResearchLimits.max_wall_clock_seconds``).
     """
 
     model_config = ConfigDict(extra="forbid")
@@ -106,9 +126,16 @@ class ResearchRoleBudget(BaseModel):
     """Per-agent budget for one role in the research topology.
 
     Args:
-        max_llm_calls: Maximum LLM calls this role may make.
-        max_tool_calls: Maximum tool calls this role may make.
-        max_total_tokens: Maximum total tokens (prompt + completion) for the role.
+        max_llm_calls: For a worker, the cap on research-loop turns (the
+            finalize call and its retries are not counted). For the supervisor,
+            checked only before each assess step, so decompose and synthesis
+            always run and a run can end above it.
+        max_tool_calls: For a worker, the cap on tool calls; a turn whose batch
+            of tool calls would cross it ends the loop. Not read for the
+            supervisor, which has no tools.
+        max_total_tokens: Cumulative prompt plus completion tokens over the
+            role's counted calls. A worker checks it between loop steps; the
+            supervisor checks it with ``max_llm_calls`` before each assess step.
     """
 
     model_config = ConfigDict(extra="forbid")
@@ -122,8 +149,10 @@ class FinalizeSettings(BaseModel):
     """Parameters for the research worker's finalize call and its salvage retry.
 
     Replaces the former worker-module constants (temperature 0.2, max_tokens
-    3000) with thinking-safe values: sampling matched to Qwen3 thinking mode
-    and headroom that reasoning cannot consume.
+    3000) with values for thinking mode: sampling matched to Qwen3 thinking
+    mode and a larger completion cap. Reasoning tokens count against that cap,
+    so a long reasoning trace can still use all of it; that is the
+    ``REASONING_ONLY`` outcome the salvage retry handles.
 
     Args:
         max_tokens: Completion cap for a finalize call.
@@ -160,8 +189,19 @@ class ResearchLimits(BaseModel):
         worker: Each worker's per-agent budget.
         max_workers: Breadth cap on subtasks dispatched per round.
         max_rounds: Iteration depth cap.
-        max_wall_clock_seconds: Master wall-clock stop for the whole run.
-        max_call_retries: Failover attempts per failed LLM call.
+        max_wall_clock_seconds: Wall-clock budget for the research phase,
+            counted from when the request starts the run. It bounds slot waits,
+            ends worker loops between turns, and stops assess from starting
+            another round (assess also stops when under 120 s remain). Calls
+            already running are not interrupted and synthesis is exempt, so the
+            response can arrive after it.
+        max_call_retries: Total attempts one research LLM call gets, the first
+            included, before ``BackendsExhaustedError`` is raised. An unreachable
+            backend (marked down, then failed over), a call timeout, or a stream
+            stall each uses one attempt; a timed-out or stalled backend that a
+            fresh probe does not show dead or stalled may be retried. 2 means
+            one retry; 0 or 1 means a single attempt. HTTP error responses are
+            not retried.
         supervisor_stall_timeout_seconds: Liveness bound for a streaming
             supervisor call: the maximum silence (seconds since the last token
             event) tolerated before the stream is aborted as stalled. Healthy
@@ -197,9 +237,18 @@ class TopologyConfig(BaseModel):
     """How a topology maps roles to backends.
 
     Args:
-        display_name: Human-readable name shown in the model selector.
-        builder: Name of the graph builder function to use (e.g. ``"react"``).
-        stream_thinking: Whether to stream reasoning traces to the user.
+        display_name: The model id this topology is listed under in
+            ``/v1/models``, so the name chat clients such as Open WebUI show and
+            send. A request's ``model`` may be the topology key or this name;
+            uniqueness is not checked.
+        builder: Which graph to build: ``"react"`` (Quick) or ``"research"``. Any
+            other value is skipped at startup with a log line; the topology is
+            still listed in ``/v1/models``, but requests to it get HTTP 400.
+        stream_thinking: Whether to stream reasoning traces to the user as
+            status events. React streams the agent's reasoning each turn;
+            research streams each worker's reasoning each loop turn and never
+            the supervisor's (decompose, assess and synthesis show status lines
+            instead).
         role_backends: Mapping of role names to backend keys. A single role
             value is one backend name, except ``worker`` which may be an ordered
             list (priority order) and is normalized to a list.
@@ -238,11 +287,14 @@ class TopologyConfig(BaseModel):
 
 
 class ServerConfig(BaseModel):
-    """FastAPI server settings.
+    """Bind address and port, read only by the ``python -m golem`` entry point.
+
+    The container image's CMD and ``make serve`` start uvicorn with
+    ``--host 0.0.0.0 --port 8100`` and ignore these.
 
     Args:
-        host: Host address to bind the server to.
-        port: Port number to listen on.
+        host: Host address ``python -m golem`` binds to.
+        port: Port ``python -m golem`` listens on.
     """
 
     host: str = "0.0.0.0"
@@ -255,17 +307,25 @@ class GolemConfig(BaseSettings):
     Args:
         backends: Mapping of backend name to BackendConfig.
         topologies: Mapping of topology name to TopologyConfig.
-        personas_dir: Directory containing persona definition files.
+        personas_dir: Placeholder reserved for the planned collaborative
+            topology's persona library; no code reads it. It is only shown on
+            the status page.
         tools_manifest: Dotted import paths for tool classes to register.
         project_context_file: Path to the golem.md project context file.
-        log_level: Level for Golem's own loggers (e.g. ``"INFO"``, ``"DEBUG"``).
+        log_level: Root logging level (e.g. ``"INFO"``, ``"DEBUG"``): it applies
+            to Golem and to every library logger without its own level. The
+            ``httpx``, ``httpcore`` and ``uvicorn.access`` loggers follow
+            ``log_third_party_level`` instead, and the trafilatura extraction
+            loggers are pinned to ERROR. An unrecognized name falls back to INFO
+            (``GOLEM_LOG_LEVEL``).
         log_format: Log renderer: ``"auto"`` (console at DEBUG, JSON otherwise),
             ``"json"``, or ``"console"`` (``GOLEM_LOG_FORMAT``).
         log_third_party_level: Level for the chatty ``httpx``/``httpcore``/
             ``uvicorn.access`` loggers, independent of ``log_level``. ``"WARNING"``
-            keeps them quiet; ``"DEBUG"`` includes the httpcore firehose
-            (``GOLEM_LOG_THIRD_PARTY_LEVEL``).
-        server: FastAPI server settings.
+            keeps them quiet; ``"INFO"`` adds httpx's request lines, with each
+            URL's query string redacted; ``"DEBUG"`` also includes the httpcore
+            firehose (``GOLEM_LOG_THIRD_PARTY_LEVEL``).
+        server: Bind address and port for ``python -m golem``.
         health_interval: Seconds between periodic health probes
             (``GOLEM_HEALTH_INTERVAL``).
         health_timeout: Per-probe timeout for the health monitor in seconds

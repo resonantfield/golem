@@ -50,7 +50,7 @@ clean: ## Remove virtualenv, caches, and build artifacts
 version: ## Show current version
 	@git describe --tags --dirty --always
 
-release: check ## Tag a release (usage: make release v=0.2.0)
+release: check ## Tag a release and push the tag to origin (usage: make release v=0.2.0)
 	git tag v$(v)
 	git push origin v$(v)
 	@echo "Tagged and pushed v$(v)"
@@ -59,12 +59,15 @@ release: check ## Tag a release (usage: make release v=0.2.0)
 IMAGE ?= resonantfield/golem
 REGISTRY ?=
 
-# v0.1.0 -> 0.1.0; override with `make build PKG_VERSION=0.2.0`
-PKG_VERSION ?= $(shell git describe --tags --abbrev=0 2>/dev/null | sed 's/^v//' || echo 0.0.0)
+# PKG_VERSION is set at the top from `git describe --tags --always --dirty`:
+# v0.2.0 -> 0.2.0; three commits past it -> 0.2.0.post3+g<hash>; uncommitted
+# changes append +dirty on a tag or .dirty past one; no reachable tag -> the bare
+# commit hash. IMG_TAG swaps + for - for the image tag. Override with
+# `make build PKG_VERSION=0.2.0`.
 
 .PHONY: build save up down logs
 
-build: ## Build the image (override with `make build PKG_VERSION=0.2.0)
+build: ## Build the image (override with `make build PKG_VERSION=0.2.0`)
 	sudo docker build --network=host --no-cache \
 		--build-arg VERSION=$(PKG_VERSION) \
 		-t $(IMAGE):$(IMG_TAG) -t $(IMAGE):latest .
@@ -72,8 +75,12 @@ build: ## Build the image (override with `make build PKG_VERSION=0.2.0)
 save: ## Export the image to a tarball for docker load (override with `make save PKG_VERSION=0.2.0`)
 	sudo docker save $(IMAGE):$(IMG_TAG) $(IMAGE):latest | zstd -T0 -o golem-$(PKG_VERSION).tar.zst
 
-up: ## Start Golem via docker compose
-	VERSION=$(PKG_VERSION) sudo docker compose up -d
+# VERSION goes after sudo: sudo's env_reset drops variables set before it.
+# --pull never --no-build: if this checkout's tag was never built (say the tree
+# went dirty after 'make build'), fail instead of letting compose pull or build
+# one without the flags 'build' passes.
+up: ## Start the image 'build' made from this checkout (fails if that tag is missing)
+	sudo VERSION=$(IMG_TAG) docker compose up -d --pull never --no-build
 
 down: ## Stop Golem
 	sudo docker compose down

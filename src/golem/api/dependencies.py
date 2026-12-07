@@ -187,7 +187,8 @@ def get_graph(app: FastAPI, model_name: str) -> Any:  # noqa: ANN401 -- compiled
 
     Args:
         app: The FastAPI application instance.
-        model_name: The topology name from the request ``model`` field.
+        model_name: The topology key, already resolved from the request's
+            ``model`` field (which may be the key or the display name).
 
     Raises:
         HTTPException: 404 if the topology is not known; 400 if it exists

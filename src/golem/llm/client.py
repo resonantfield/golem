@@ -1,4 +1,4 @@
-"""Async HTTP client for a single llama-server backend."""
+"""Async HTTP client for a single OpenAI-compatible LLM backend."""
 
 import asyncio
 import json
@@ -43,7 +43,7 @@ _JsonDict = dict[str, Any]
 
 
 class LLMClient:
-    """Async client for a single llama-server backend.
+    """Async client for a single LLM backend.
 
     Accepts and returns langchain-core message types directly.
     The conversion to/from OpenAI wire format is internal to this class.
@@ -442,6 +442,9 @@ class LLMClient:
             LLMTimeoutError: If the request exceeds the configured timeout.
             LLMStallError: If a streamed call goes silent past the stall timeout.
             LLMClientError: If the server returns an HTTP error.
+            httpx.RequestError: If the connection to the backend fails.
+                Transport errors other than timeouts are not wrapped; the
+                admission layer catches them to fail over.
         """
         if stall_timeout_seconds is not None:
             return await self._chat_streaming(
@@ -506,7 +509,7 @@ class LLMClient:
         fragments separately and tool-call fragments by index, and taking usage
         and finish_reason from the final chunk. A monotonic stall clock resets on
         every event; if the gap exceeds ``stall_timeout_seconds`` the stream is
-        closed (closing the stream is what frees the llama-server slot) and
+        closed (closing the stream is what frees the backend's slot) and
         :class:`LLMStallError` is raised. The stall clock also covers
         time-to-first-event: a 17K-token prefill at the Spark's ~650 tok/s is
         ~27s, well inside the default threshold. There is no total-duration cap:
@@ -539,6 +542,8 @@ class LLMClient:
             LLMStallError: If no SSE event arrives within the stall timeout.
             LLMTimeoutError: On a connect/transport timeout.
             LLMClientError: If the server returns an HTTP error.
+            httpx.RequestError: If the connection to the backend fails (not
+                wrapped, as in :meth:`chat`).
         """
         url = f"{self._config.url}/chat/completions"
         payload = self._build_payload(

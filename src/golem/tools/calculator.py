@@ -10,7 +10,8 @@ from golem.status import StatusEmitter
 from golem.tools.base import BaseTool, ToolMetadata, ToolResult
 
 # simpleeval separates callable functions from constant names.
-# Only these identifiers are available inside evaluated expressions.
+# Only these identifiers, plus the list/tuple/dict/set constructors that
+# EvalWithCompoundTypes adds, are available inside evaluated expressions.
 _SAFE_FUNCTIONS: dict[str, Any] = {  # noqa: ANN401 -- simpleeval API requires open dict
     "sqrt": math.sqrt,
     "sin": math.sin,
@@ -45,10 +46,13 @@ class CalculatorArgs(BaseModel):
 class CalculatorTool(BaseTool[CalculatorArgs]):
     """Safely evaluate a mathematical expression.
 
-    Uses ``simpleeval`` which restricts evaluation to a whitelist of
-    operations and names -- no builtins, no imports, no attribute access.
-    Supports: +, -, *, /, //, %, **, (), and the functions/constants in
-    :data:`_SAFE_NAMES`.
+    Uses ``simpleeval`` (``EvalWithCompoundTypes``), which allows only
+    whitelisted operators, functions, and names: no imports, and no access to
+    underscore-prefixed attributes or a few blocked methods such as ``format``.
+    Supports: +, -, *, /, //, %, **, (), the functions in
+    :data:`_SAFE_FUNCTIONS` (to which ``EvalWithCompoundTypes`` adds the
+    ``list``, ``tuple``, ``dict`` and ``set`` constructors, along with compound
+    literals), and the constants in :data:`_SAFE_NAMES`.
     """
 
     @property

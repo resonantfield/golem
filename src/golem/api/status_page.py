@@ -334,7 +334,8 @@ def _backend_row(
         row: The backend's probe view (health plus stall/mark-down flags).
         now: The reference time for the probe-age cell.
         supervisor_backends: Backends for which a nonzero waiting count is
-            flagged (a single-slot supervisor should never queue).
+            flagged (research admits calls to them against its slot pool, so
+            they should not queue).
         window: How the probe window is described in the engine cell.
 
     Returns:
@@ -349,7 +350,11 @@ def _backend_row(
     running = str(health.requests_running) if health.requests_running is not None else "-"
     waiting = str(health.requests_waiting) if health.requests_waiting is not None else "-"
     if health.requests_waiting and name in supervisor_backends:
-        # A queue on the single-slot supervisor means double-dispatch.
+        # A queue on a supervisor backend means it got more concurrent calls than
+        # it serves: calls from outside one admission pool (a Quick topology on
+        # the same backend, which bypasses admission, or another research
+        # topology sharing it), more configured slots than the server has, or a
+        # double-dispatch.
         waiting += f' <span class="warn">{_WARN}</span>'
 
     if health.state is BackendState.BUSY:
@@ -508,7 +513,8 @@ def _topology_row(name: str, topology: TopologyConfig) -> str:
     """Render one topology's builder and role backends, with its limits beneath.
 
     Args:
-        name: The topology name, which clients send as the model id.
+        name: The topology key (requests may use it, or the display name that
+            ``/v1/models`` lists as the model id).
         topology: The topology's configuration.
 
     Returns:

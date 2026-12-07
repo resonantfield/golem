@@ -28,8 +28,8 @@ jobs:
     # The status name shown on pull requests ("shellcheck / serving scripts").
     name: serving scripts
     runs-on: ubuntu-latest
-    # The default job timeout is 6 hours; a hung apt-get must not burn included
-    # minutes. A normal run (apt install plus the check) takes about a minute.
+    # The default job timeout is 6 hours; a hung apt-get must not hold a runner
+    # that long. A normal run (apt install plus the check) takes about a minute.
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

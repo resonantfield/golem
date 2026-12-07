@@ -1,8 +1,7 @@
 """SSE streaming helpers for the Golem API.
 
 Status events are formatted as visible markdown inline in the response
-stream (Option A), making them readable in Open WebUI without any
-frontend changes.
+stream, making them readable in Open WebUI without any frontend changes.
 
 This module is also the output boundary's only sanitization. Open WebUI
 opens a collapsed reasoning block when streamed assistant content contains
@@ -26,7 +25,7 @@ logger = logging.getLogger(__name__)
 # The tags Open WebUI interprets in streamed assistant content: its
 # DEFAULT_REASONING_TAGS and DEFAULT_SOLUTION_TAGS (backend/open_webui/utils/
 # middleware.py) plus the <details>/<summary> blocks its frontend renders as
-# collapsibles (recon/recon-think-tag-leak.md, section 6). Case-insensitive with
+# collapsibles. Case-insensitive with
 # attributes allowed, since Open WebUI's own start-tag regex is ``<name(\s.*?)?>``.
 # Each alternative matches only the tag's opening character, so the replacement
 # neutralizes that character and leaves the rest of the text untouched. The
@@ -52,8 +51,7 @@ def escape_status_text(text: str) -> str:
     worker's reasoning, tool arguments, tool errors), and so do worker agent
     names (the supervisor chooses each ``Researcher:<label>``); a bare
     ``<think>`` in either makes Open WebUI open a reasoning block that swallows
-    the rest of the stream, final report included
-    (recon/recon-think-tag-leak.md, sections 2 and 6). Applied by
+    the rest of the stream, final report included. Applied by
     :func:`format_status_event` to the summary and the agent name of every
     event type. Together with :func:`neutralize_reasoning_tags` this is the
     only sanitization on the output path.
@@ -82,9 +80,8 @@ def neutralize_reasoning_tags(text: str) -> str:
     and ``<|end_of_solution|>``, and replaces the U+25C1 bracket with
     ``&#9665;`` when it opens ``think`` or ``/think``. Open WebUI treats any of
     these in streamed content as the start of a reasoning or collapsible block
-    and holds the rest of the stream inside it until the end tag
-    (recon/recon-think-tag-leak.md, section 6). Every other angle bracket
-    passes through unchanged, so markdown autolinks such as
+    and holds the rest of the stream inside it until the end tag. Every other
+    angle bracket passes through unchanged, so markdown autolinks such as
     ``<https://example.org>`` and comparisons keep working. Applied by
     :func:`format_token` to streamed content and by the blocking response to
     the final message, so both modes return the same text. Together with
@@ -140,16 +137,17 @@ def format_status_event(event: StatusEvent) -> str:
 
 
 def format_token(token: str) -> str:
-    """Format a response token as an SSE chunk.
+    """Format response text as an SSE content chunk.
 
-    The token passes through :func:`neutralize_reasoning_tags` first, so a
+    The text passes through :func:`neutralize_reasoning_tags` first, so a
     reasoning tag in the final answer cannot open a block on the client.
 
     Args:
-        token: A streamed token from the LLM.
+        token: Response text: the status separator or the complete final
+            answer, which is sent as one chunk.
 
     Returns:
-        An SSE ``data:`` line containing the neutralized token.
+        An SSE ``data:`` line containing the neutralized text.
     """
     return _sse_chunk(neutralize_reasoning_tags(token))
 

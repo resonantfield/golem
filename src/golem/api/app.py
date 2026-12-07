@@ -77,9 +77,11 @@ class CorrelationIdMiddleware:
 
     For each HTTP request, reuses an inbound ``x-request-id`` or
     ``x-correlation-id`` header when present, otherwise generates a fresh
-    UUID7. The ID is bound via ``structlog.contextvars`` so every stdlib log
-    record emitted during the request carries it, and is cleared afterwards
-    so it never leaks across requests on the same worker.
+    UUID7. The ID is bound via ``structlog.contextvars`` so every log record
+    routed through structlog during the request carries it, and is cleared
+    afterwards so it never leaks across requests on the same worker. An
+    unhandled exception escapes after the clear, so uvicorn's error line for it
+    carries no ID.
 
     Args:
         app: The downstream ASGI application.
@@ -130,7 +132,9 @@ def _convert_messages(raw: list[dict[str, Any]]) -> list[Any]:  # noqa: ANN401
 
     Only ``user``, ``assistant``, and ``system`` roles are converted; others
     (``tool``) are skipped, as is an assistant turn with no text.
-    The last user message is what drives the agent for M1.
+    The whole converted history is passed to the graph; a research
+    continuation then keeps only the latest user turn (see
+    ``_seed_research_state``).
 
     Args:
         raw: List of OpenAI-format message dicts.
@@ -198,9 +202,13 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
 def _supervisor_backends(app: FastAPI) -> frozenset[str]:
     """Return the backend names used in a ``supervisor`` role across topologies.
 
-    The status page flags a nonzero waiting count on these single-slot backends,
-    where a queue means double-dispatch. Returns an empty set if no config is
-    present yet.
+    The status page flags a nonzero waiting count on these backends. A research
+    topology admits at most ``slots`` calls to each backend at once, so a queue
+    there means the backend got more concurrent calls than it serves: calls from
+    outside that one admission pool (a Quick topology on the same backend, which
+    bypasses admission, or a second research topology sharing it), more
+    configured ``slots`` than the server has, or a double-dispatch. Returns an
+    empty set if no config is present yet.
 
     Args:
         app: The FastAPI application instance.
@@ -343,7 +351,7 @@ def create_app(config: GolemConfig | None = None) -> FastAPI:
         """
         cfg: GolemConfig = request.app.state.golem_config
 
-        # Resolve model name: try display_name first, then internal key.
+        # Resolve model name: try the internal key first, then display_name.
         topology_key = _resolve_topology(cfg, body.model)
         topology = cfg.topologies[topology_key]
         graph = get_graph(request.app, topology_key)
@@ -444,7 +452,7 @@ def create_app(config: GolemConfig | None = None) -> FastAPI:
         final_message = result["messages"][-1]
         content: str = final_message.content if hasattr(final_message, "content") else ""
         # Same neutralization the streaming path applies in format_token, so
-        # both modes return the same text (spec-m2-status-escape, section 3).
+        # both modes return the same text.
         content = neutralize_reasoning_tags(content)
 
         # Usage is always reported on a blocking response, as OpenAI does; there

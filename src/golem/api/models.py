@@ -34,9 +34,9 @@ class ChatCompletionRequest(BaseModel):
         stream: If ``True``, stream the response as SSE chunks.
         stream_options: Streaming options; only ``include_usage`` is honored,
             and only when ``stream`` is true.
-        temperature: Sampling temperature passed to the LLM.
-        max_tokens: Maximum tokens to generate, or ``None`` for the
-            backend default.
+        temperature: Accepted for OpenAI compatibility and ignored; each
+            topology sets its own sampling.
+        max_tokens: Accepted for OpenAI compatibility and ignored.
     """
 
     model: str
@@ -111,7 +111,7 @@ class ChatCompletionChoice(BaseModel):
     """A single choice in a chat completion response.
 
     Args:
-        index: Choice index (always 0 in M1).
+        index: Choice index (always 0: Golem returns a single choice).
         message: The assistant message dict.
         finish_reason: Reason the generation stopped.
     """

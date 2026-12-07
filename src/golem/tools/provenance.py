@@ -5,9 +5,11 @@ are indistinguishable from real reads once they become a ``Source``. This module
 records where every URL came from so the fabrication rate is a number rather than
 an inference.
 
-It measures; it never blocks. Every fetch still runs, and ``classify`` only
-labels the result. Excluding model-originated sources from citations is a
-one-line predicate to enable later, once the rate is known.
+It measures and enforces. ``classify`` labels each URL ``fetch_webpage`` is
+asked to read, and ``fetch_webpage`` refuses one that classifies as ``MODEL``
+before any network call; the ``rejected`` set lets a retry of an
+already-refused URL get a sharper refusal. ``UNKNOWN`` (no registry active)
+fails open: the fetch runs and a warning is logged.
 
 The registry lives in a :class:`~contextvars.ContextVar` because
 ``asyncio.gather`` copies the context per task: each worker dispatched from a

@@ -20,9 +20,10 @@ Every supervisor LLM call routes through the :class:`AdmissionRouter` as the
 Synthesis is cited and the run is continuable: synthesis builds a numbered
 citable set from the findings' sources, instructs inline ``[n]`` citation, guards
 citation integrity with one repair retry, splits used from referenced sources,
-and surfaces gaps. A hard-limit stop (the round cap, the deadline, or the
-supervisor budget) sets ``stopped_on_limit`` and ends the report with a
-deterministic continuation offer; :func:`parse_continuation` detects that offer
+and surfaces gaps. A hard stop (the round cap, the deadline, too little wall
+clock left for another round, the supervisor budget, or a contained assess
+failure) sets ``stopped_on_limit`` and ends the report with a deterministic
+continuation offer; :func:`parse_continuation` detects that offer
 on a follow-up request so the run carries the prior report forward.
 """
 
@@ -132,10 +133,11 @@ _SYNTHESIS_DEGRADED_PREAMBLE = (
 # is non-numeric, so it never collides with an inline [n] citation marker.
 CONTINUATION_MARKER = "[golem:continue]"
 
-# Stop-reason phrases. The continuation footer and the modelless preamble
-# draw from this one source (via state["stop_reason"]), so they never disagree
-# the way the old constant footer did (it always said "round cap, time budget, or
-# call budget" even when synthesis had degraded because the model was unreachable).
+# Stop-reason phrases. The synthesis continuation footer interpolates the one in
+# state["stop_reason"], so it names the stop that actually happened (the old
+# constant footer always said "round cap, time budget, or call budget"). The
+# modelless report ignores state["stop_reason"] and always names
+# _STOP_MODEL_UNREACHABLE, matching its fixed preamble.
 _STOP_ROUND_CAP = "the round cap was reached"
 _STOP_DEADLINE = "the time budget ran out"
 _STOP_LOW_CLOCK = "the time budget was nearly spent"
@@ -193,8 +195,9 @@ def parse_continuation(messages: list[BaseMessage]) -> str | None:
     A continuation is detected from the request's message history: the most
     recent assistant turn carrying :data:`CONTINUATION_MARKER` is a limit-stopped
     report the user chose to continue. Thread identity is per-request (the
-    ``thread_id`` is the correlation id), so no checkpoint persists across turns;
-    the resent history is the only signal. The carried-forward text is the report
+    ``thread_id`` is a fresh server-generated id for every request, separate from
+    the correlation id), so no checkpoint persists across turns; the resent
+    history is the only signal. The carried-forward text is the report
     with its trailing continuation offer stripped, so the boilerplate does not
     accumulate across continuations.
 
@@ -343,9 +346,11 @@ def _finding_census(findings: list[Finding]) -> str:
 def _origin_counts(sources: Iterable[Source]) -> dict[str, int]:
     """Count sources by how their URL was obtained, as structured log fields.
 
-    The ``sources_model`` count is the fabrication signal: URLs a worker produced
-    from nothing, having neither searched for them nor followed a link. Counting
-    only; nothing gates on the result and nothing aggregates across runs.
+    The ``sources_model`` count was the fabrication signal. ``fetch_webpage`` now
+    refuses a model-originated URL before a Source is minted, so this count is
+    zero by construction and the ``rejected a model-originated URL`` warning is
+    the remaining measure. Counting only; nothing gates on the result and nothing
+    aggregates across runs.
 
     Args:
         sources: The sources to tally.
@@ -550,7 +555,8 @@ async def run_round(
     Args:
         state: The current research state (must carry a plan).
         worker: The compiled worker graph reused across rounds.
-        admission: The admission router (passed to workers for repair calls).
+        admission: The admission router (passed to workers for their finalize
+            and salvage calls).
         writer: The run's status writer, threaded to each worker.
         limits: The research topology's nested limits; the worker call budget
             sizes each worker's recursion_limit.
@@ -647,12 +653,14 @@ async def assess(
     """Decide whether to run another round or synthesize, behind hard guards.
 
     The hard guards run first and give the model no vote past the bounds: the
-    round cap, the wall-clock deadline, and the supervisor budget each route
-    straight to synthesize. All three are hard-limit stops, so each sets
-    ``stopped_on_limit``, which drives the continuation offer at synthesis. Only a
-    model-chosen finish (FinishResearch) leaves the flag False. Otherwise the
-    supervisor weighs the findings and either continues with a new capped plan or
-    finishes. An unparseable assess decision finishes (bias to done).
+    round cap, the wall-clock deadline, less than ``_DISPATCH_FLOOR_SECONDS`` of
+    wall clock left, and the supervisor budget each route straight to synthesize
+    and set ``stopped_on_limit``, which drives the continuation offer at
+    synthesis. A contained transport/admission failure of the assess call does
+    the same. Otherwise the supervisor weighs the findings and either continues
+    with a new capped plan or finishes. A model-chosen finish (FinishResearch)
+    and an assess reply still unparseable after its repair both finish without
+    setting the flag (bias to done).
 
     Args:
         state: The current research state.
@@ -733,14 +741,14 @@ async def _run_with_heartbeat[T](
 ) -> T:
     """Await ``coro``, emitting a throttled status heartbeat while it runs.
 
-    The supervisor calls stream internally (section 1), so a multi-minute
-    generation would otherwise leave the SSE stream silent. While awaiting the
-    call, re-emit ``summary`` at most every :data:`_SYNTHESIS_HEARTBEAT_SECONDS`.
-    (Implementation latitude: a timer while awaiting the streaming call, rather
-    than a per-delta callback threaded through the client; the observable contract
-    -- a heartbeat at least every interval during a long generation -- is
-    identical and stays in the graph layer. Repeated identical beats are collapsed
-    to SSE keepalives downstream, D4.)
+    The supervisor calls stream internally (the admission layer streams every
+    supervisor-role call under a stall timeout), so a multi-minute generation
+    would otherwise leave the SSE stream silent. While awaiting the call, re-emit
+    ``summary`` at most every :data:`_SYNTHESIS_HEARTBEAT_SECONDS`. (This is a
+    timer while awaiting the streaming call, rather than a per-delta callback
+    threaded through the client; the observable behavior, a heartbeat at least
+    every interval during a long generation, is the same and stays in the graph
+    layer. Repeated identical beats are collapsed to SSE keepalives downstream.)
 
     Args:
         coro: The awaitable to run to completion (a supervisor call).
@@ -841,12 +849,12 @@ def _build_modelless_report(findings: list[Finding], numbered: list[NumberedSour
 
     Used when synthesis is unreachable after a retry. Compiles each finding's
     content under its subtask heading, surfaces open gaps and empty/errored
-    subtasks, and lists every gathered source via the same citation helper as
-    normal synthesis (all as consulted, since there is no model text to cite
-    from). Leads with an honest degradation preamble and always appends the
-    continuation offer, since a modelless degradation is itself a reason to
-    continue. With PR-1 landed the findings carry real content, so this is a
-    genuinely useful document rather than a stub.
+    subtasks, and lists every gathered source via the same
+    :func:`render_sources_section` helper as normal synthesis (all of them,
+    since there is no model text to cite from). Leads with an honest degradation
+    preamble and always appends the continuation offer, since a modelless
+    degradation is itself a reason to continue. The findings carry real content,
+    so this is a genuinely useful document rather than a stub.
 
     Args:
         findings: The findings accumulated across the run.
@@ -1025,8 +1033,9 @@ def research_recursion_limit(limits: ResearchLimits) -> int:
     """Return a LangGraph recursion limit that fits ``max_rounds`` rounds.
 
     The longest path is decompose, then ``max_rounds`` of run_round plus assess,
-    then synthesize. Headroom keeps the default 25-step limit from cutting the
-    loop short.
+    then synthesize; the limit is that path plus headroom. It sits far below
+    LangGraph's own default (10007 in the locked version), so it also bounds a
+    runaway loop. Workers set their own limit (see ``run_worker``).
 
     Args:
         limits: The research topology's nested limits.

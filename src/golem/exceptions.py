@@ -26,7 +26,7 @@ class ConfigurationError(GolemError):
 
 
 class LLMClientError(GolemError):
-    """Error communicating with a llama-server backend.
+    """Error communicating with an LLM backend.
 
     Args:
         message: Human-readable description of the error.
@@ -142,8 +142,9 @@ class DeadlineExceededError(GolemError):
 class BackendsExhaustedError(GolemError):
     """Every candidate backend failed to answer within the retry budget.
 
-    Raised by the admission layer when repeated request-path reachability
-    failures use up ``max_call_retries`` without a successful call.
+    Raised by the admission layer when request-path failures (an unreachable
+    backend, a call timeout, or a stream stall) use up ``max_call_retries``
+    attempts without a successful call.
 
     Args:
         message: Human-readable description of the exhaustion.

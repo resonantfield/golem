@@ -95,8 +95,9 @@ async def _enforce_call_budget(
     Checks the LLM-call and token budgets before an LLM call. On exhaustion it
     emits a ``budget_warning`` and returns an ``AIMessage`` tagged with
     :data:`_BUDGET_EXHAUSTED_KEY` so :func:`should_continue` routes the loop to
-    its end. Shared by :func:`call_model` and the research worker's model node so
-    both enforce budgets and terminate identically.
+    its end. Used by :func:`call_model` only; the research worker's model node
+    does not call it, because the worker loop's routers enforce its budget and
+    route to the finalize phase instead.
 
     Args:
         usage: The current budget tally.
@@ -215,9 +216,11 @@ async def execute_tools(
        b. Invoke the tool via ``registry.invoke``.
        c. Emit a ``"tool_result"`` status event.
        d. Build a ``ToolMessage`` with the result.
-    4. Update ``budget_usage`` (counting only calls that reached the wire; a
-       provenance rejection is refused locally and is not charged) and return
-       state updates.
+    4. Update ``budget_usage`` (every call is charged except a first-time
+       provenance rejection, ``PROVENANCE_REJECTION``, which is refused before
+       any network call; a repeat rejection, an unconfigured-service message,
+       and argument validation failures are charged even though they make no
+       call) and return state updates.
 
     Args:
         state: Current agent state.
@@ -277,8 +280,10 @@ async def execute_tools(
 
     results = await asyncio.gather(*[_invoke_one(tc) for tc in tool_calls])
     tool_messages = [message for message, _, _ in results]
-    # Accumulate citable sources read by the tools this round. Empty for tools
-    # that touch no URLs, so golem-quick behaves identically (its tools emit none).
+    # Accumulate citable sources read by the tools this round. Only fetch_webpage
+    # returns any; golem-quick binds every registered tool, so it accumulates
+    # them too when fetch_webpage is registered, but nothing in the react path
+    # reads them.
     sources = [source for _, tool_sources, _ in results for source in tool_sources]
     billable_calls = sum(1 for _, _, billable in results if billable)
 

@@ -4,6 +4,8 @@ services:
       context: .
       args:
         VERSION: ${VERSION:-0.0.0}
+    # `make up` sets VERSION to the tag `make build` produced from this checkout;
+    # without it, this runs :latest (which `make save` exports too).
     image: resonantfield/golem:${VERSION:-latest}
     container_name: golem
     restart: unless-stopped
@@ -16,9 +18,12 @@ services:
       SEARXNG_URL: ${SEARXNG_URL:-http://searxng:8080}
       BROWSERLESS_URL: ${BROWSERLESS_URL:-http://browserless:3000}
       # BROWSERLESS_TOKEN comes from .env via env_file.
-      # Qwen backend URLs are NOT here; they live in the mounted golem.yaml.
+      # LLM backend URLs are NOT here; they live in the mounted golem.yaml.
     volumes:
       - ./golem.yaml:/app/golem.yaml:ro
+      # Optional project context (project_context_file, default golem.md,
+      # resolved against the working directory /app). Not mounted by default.
+      # - ./golem.md:/app/golem.md:ro
     networks:
       - openwebui
 
