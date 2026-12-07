@@ -35,8 +35,10 @@ class AgentState(TypedDict):
         correlation_id: Request-scoped identifier for log correlation.
         budget_usage: Running tally of resource consumption.
         sources: Pages fetched during the run that may be cited. Uses
-            ``operator.add`` to accumulate. Empty for tools that touch no URLs,
-            so golem-quick behaves identically.
+            ``operator.add`` to accumulate. Only ``fetch_webpage`` adds any. A
+            research worker turns them into its finding's sources; golem-quick
+            accumulates them too when ``fetch_webpage`` is registered, but
+            nothing in the react path reads them.
     """
 
     messages: Annotated[list[BaseMessage], add_messages]

@@ -1,4 +1,4 @@
-"""CLI entrypoint: ``python -m golem`` or ``uv run golem``."""
+"""CLI entrypoint: ``python -m golem`` (``uv run python -m golem`` from a checkout)."""
 
 import uvicorn
 

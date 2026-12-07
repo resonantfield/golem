@@ -73,7 +73,7 @@ class ToolRegistry:
         """List all registered tools, optionally filtered by tags.
 
         Args:
-            tags: If provided, only tools whose tag set intersects are returned.
+            tags: If provided, only tools carrying every one of these tags are returned.
 
         Returns:
             List of matching :class:`~golem.tools.base.BaseTool` instances.
@@ -87,7 +87,7 @@ class ToolRegistry:
         """List metadata for all registered tools.
 
         Args:
-            tags: If provided, only tools whose tag set intersects are returned.
+            tags: If provided, only tools carrying every one of these tags are returned.
 
         Returns:
             List of :class:`~golem.tools.base.ToolMetadata` instances.

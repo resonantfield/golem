@@ -21,8 +21,9 @@ class ResearchState(TypedDict):
     """State for the research supervisor graph.
 
     Args:
-        messages: Conversation history. The query, plus the prior report
-            prepended as context on a continuation. Uses ``add_messages``.
+        messages: Conversation history; uses ``add_messages``. On a
+            continuation only the new user turn is kept; the prior report rides
+            ``carry_forward``, not this list.
         findings: Findings accumulated across all rounds. Uses ``operator.add``.
         plan: The current round's plan, last-write-wins; ``None`` before
             decompose or for a direct answer.
@@ -32,17 +33,26 @@ class ResearchState(TypedDict):
             the answer even if a non-None ``plan`` is present, making the
             degrade-then-research fall-through structurally unrepresentable.
         round: Number of rounds completed so far.
-        deadline: ``loop.time() + max_wall_clock_seconds``, the master stop.
+        deadline: ``loop.time() + max_wall_clock_seconds``; bounds slot waits,
+            new worker turns, and new rounds. Synthesis is exempt, so a run can
+            end after the deadline has passed.
         budget_usage: The supervisor's own running budget tally.
-        stopped_on_limit: True when a hard limit (the round cap, the wall-clock
-            deadline, or the supervisor budget) forced the stop; drives the
-            synthesis continuation offer. A model-chosen finish leaves it False.
-        stop_reason: A short human phrase naming why the run stopped, set wherever
-            ``stopped_on_limit`` is; the continuation footer and the modelless
-            preamble draw from this one source so they never disagree. ``None``
-            when the run finished on the model's own decision.
-        report: The synthesized report, also the continuation carry-forward;
-            ``None`` until synthesize runs.
+        stopped_on_limit: True when a hard stop routed the run to synthesis: the
+            round cap, the wall-clock deadline, too little wall clock left to
+            dispatch another round, the supervisor budget, or a contained assess
+            failure. Drives the synthesis continuation offer. A model-chosen
+            finish, or an assess reply still unparseable after its repair,
+            leaves it False.
+        stop_reason: A short human phrase naming why the run stopped, set
+            wherever ``stopped_on_limit`` is; the synthesis continuation footer
+            interpolates it. The modelless report does not read it: it always
+            names the unreachable report model, matching its fixed preamble.
+            ``None`` when the run finished without a limit stop.
+        report: The final answer text: the synthesized report, or on the direct
+            path decompose's answer or fallback message (returned by
+            finalize_direct). ``None`` until decompose or synthesize sets it. A
+            later continuation reads the report back from the resent chat
+            history, not from this field.
         carry_forward: On a continuation, the prior run's report (its offer
             stripped) carried forward as decompose context; ``None`` on a fresh
             run. Only the report is carried, never the raw findings, so context

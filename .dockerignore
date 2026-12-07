@@ -12,6 +12,9 @@ build/
 *.egg-info/
 *.tar
 golem-*.tar
+# `make save` exports (zstd-compressed). Not needed by the build, and each one is
+# tens of MB that would otherwise be sent with every build context.
+*.tar.zst
 golem.yaml
 .env
 .vscode/

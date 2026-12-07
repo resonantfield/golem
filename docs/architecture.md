@@ -2,71 +2,73 @@
 
 ## What is Golem?
 
-Golem is an expandable agentic harness for local LLMs. It orchestrates multiple agent topologies -- from simple single-agent loops to multi-agent collaborative sessions -- against locally-served models, with a plugin-based tool system and real-time status streaming.
+Golem is an expandable agentic harness for local LLMs. It orchestrates agent topologies against locally served models, with a plugin-based tool system and real-time status streaming. Two topologies run today: a single-agent ReAct loop (Quick) and a bounded supervisor/worker research topology (Research). A multi-agent collaborative topology is planned (M3).
 
 Named after the animated beings from Jewish folklore: crafted from raw materials, brought to life to follow instructions and carry out tasks.
 
 ## Design Goals
 
-1. **Local-first inference.** All LLM calls target locally-served models (currently Qwen 3.6 via llama-server). Cloud backends (e.g., OpenRouter) are supported as optional fallbacks, not dependencies.
+1. **Local-first inference.** All LLM calls target locally served models through OpenAI-compatible servers (llama-server and vLLM in the reference deployment).
 
 2. **Multiple agent topologies.** Different tasks call for different orchestration patterns. A simple question shouldn't invoke a 15-step research pipeline, and a complex research task shouldn't be squeezed through a single ReAct loop.
 
-3. **Plugin-based extensibility.** Adding a tool or persona should never require modifying core orchestration code. New capabilities are registered, not wired in.
+3. **Plugin-based extensibility.** Adding a tool or persona should never require modifying core orchestration code. New capabilities are registered, not wired in. Tools meet this today, with two couplings for tools meant for research workers (see Adding a New Tool); personas arrive with the collaborative topology.
 
-4. **Intermediate visibility.** Long-running agent sessions (research, collaborative analysis) stream status updates in real-time. The user always knows which agent is working and what it's doing.
+4. **Intermediate visibility.** Long-running agent sessions (research today, collaborative analysis later) stream status updates in real time. Status lines name the agent that is working and what it is doing; thinking lines are the one exception (see Status Streaming).
 
-5. **Production-quality code.** Strict typing, structured logging, typed exceptions, and comprehensive tests. This is open source software intended to be read and evaluated.
+5. **Production-quality code.** Strict typing, structured logging, typed exceptions, and comprehensive tests, enforced in CI: every pull request and every push to main runs `make check` (ruff lint, ruff format check, mypy strict, pytest), and ShellCheck lints the host-side serving scripts whenever they change. This is open source software intended to be read and evaluated.
 
 ---
 
 ## Hardware Context
 
-The reference deployment runs on an NVIDIA DGX Spark:
+Golem reaches its model servers over HTTP through the OpenAI-compatible API and knows each one through its `golem.yaml` entry, chiefly a URL, a `server_type` (`llama-server`, `vllm` or `openai-generic`, which selects the health-probe strategy) and a `slots` count, the number of calls it can serve at once. Topologies map their roles to these backends by name, so changing hardware is a config change, not a code change.
 
-- 128 GB unified memory, 273 GB/s bandwidth
-- Two llama-server instances serving Qwen 3.6 models:
-  - **Qwen 3.6-27B** (dense, 27B active parameters): strong reasoning, used for supervisor roles and complex tasks
-  - **Qwen 3.6-35B-A3B** (MoE, ~3B active parameters): fast inference, used for focused worker tasks
-- Both models: 131K context, q8_0 KV cache, MTP speculative decoding, multimodal support via mmproj
-- MTP constrains each instance to a single parallel slot (`--parallel 1`)
+### Reference deployment
 
-The harness itself runs in a Docker container, separate from the inference hardware. It connects to the llama-server endpoints over the network.
+| Role | Server | Hardware | Slots | Vision |
+|---|---|---|---|---|
+| Research supervisor | llama-server with MTP speculative decoding | NVIDIA DGX Spark (128 GB unified memory, 273 GB/s bandwidth) | 1 | on |
+| Research workers and Quick | vLLM | one dedicated GPU | 4 | on |
+
+The vLLM worker's host-side tooling (launch scripts, systemd units, smoke gate, benchmark harness) lives in [serving/vllm-worker](../serving/vllm-worker/README.md), and the measurements behind its configuration, including the 4-slot choice, are in the [benchmark report](benchmarks/2026-11-01-qwen38-27b-rtx3090.md). Image input was off for those benchmark runs and was enabled afterwards. None of the serving tooling is part of the Golem image.
+
+The harness itself runs in a Docker container, separate from the inference hardware. It reaches the model servers at the URLs in `golem.yaml`, and the tool services (SearXNG for `web_search`, Browserless for `fetch_webpage`) by service name on the Docker network it shares with Open WebUI. It runs as a single uvicorn worker: the admission layer's slot counts, the health monitor and the `MemorySaver` checkpointer all live in process memory, so a second worker would keep its own slot counts and over-admit the backends. Build and deployment steps are in the [README](../README.md).
 
 ### Parallelism Constraints
 
-The single-slot constraint from MTP means the only path to concurrent LLM execution is cross-model parallelism -- sending requests to both the 27B and 35B-A3B simultaneously. Intra-model parallelism (multiple requests to the same model) would require disabling MTP or running additional instances.
+MTP constrains a llama-server instance to a single parallel slot (`--parallel 1`), so the supervisor backend serves one call at a time. A batching server such as vLLM serves several calls at once, up to its `max-num-seqs` and what its KV cache can hold; the reference worker serves 4. Research capacity is the live sum of free slots over healthy backends (see Why a slot-and-health-aware admission layer?).
 
-This constraint directly influenced the topology design: the supervisor pattern is valuable not primarily for speed (calls are largely sequential) but for separation of concerns -- giving each agent a focused tool set, a tuned system prompt, and potentially a different model.
+The supervisor's own calls are inherently sequential (decompose, then an assessment after each round, then synthesis), so the supervisor pattern is valuable not primarily for speed but for separation of concerns: each agent gets a focused tool set, a tuned system prompt, and potentially a different model. The parallelism comes from the workers, whose calls in a round run concurrently on the batching backend.
 
-Tool execution, however, is genuinely parallelizable. Tools don't touch the GPU, so `asyncio.gather()` on concurrent tool calls is free performance.
+Tool execution is parallel too. Tools don't touch the GPU, so the tool calls of one model turn run concurrently via `asyncio.gather()`, bounded per tool by `ExternalTool.max_concurrency` (see Tool Lifecycle Hooks).
 
 ---
 
 ## System Architecture
 
 ```
-Open WebUI (frontend)
+Open WebUI (or any OpenAI-compatible client)
     |
-    | OpenAI-compatible API (SSE streaming)
+    | /v1/chat/completions (SSE streaming or blocking)
     v
 FastAPI Layer
     |
-    | Resolves topology from model name
+    | Resolves the topology from the model name (config key or display_name)
     v
-Graph Registry
+Compiled LangGraph graph (one per topology, built at startup)
     |
-    | Returns compiled LangGraph for the requested topology
-    v
-LangGraph Agent Graph  (react: single loop; research: supervisor + workers)
+    +---> Quick: agent node ----------------------------------------> LLMClient ---> backend
     |
-    +---> Node: call_model() ---> LLM Client -----------------> llama-server
-    |          (research routes via AdmissionRouter: slot + health placement)
+    +---> Research: decompose / assess / synthesize, worker loops
+    |         ---> AdmissionRouter (slot + health placement, failover) ---> LLMClient ---> backends
     |
-    +---> Node: execute_tools() ---> Tool Registry ---> Tool implementations
-    |                                                    (web_search, fetch_webpage call out)
+    +---> tools node ---> Tool Registry ---> Tool implementations
+    |                                         (web_search -> SearXNG, fetch_webpage -> Browserless)
     |
-    +---> StatusEmitter ---> SSE queue ---> streamed to user
+    +---> StatusEmitter ---> LangGraph custom stream ---> SSE handler ---> streamed to user
+
+Backends: llama-server, vLLM, or another OpenAI-compatible server.
 
 Health Monitor (background) ---> probes backends + tools ---> /health, status page
                             \--> consulted by AdmissionRouter for live placement
@@ -74,23 +76,23 @@ Health Monitor (background) ---> probes backends + tools ---> /health, status pa
 
 ### Layer Responsibilities
 
-**FastAPI Layer** (`golem/api/`): Thin HTTP surface. Validates requests, resolves topology, streams responses. Implements the OpenAI-compatible chat completions API so Open WebUI (or any OpenAI-compatible client) can connect without modification. Does not contain business logic.
+**FastAPI Layer** (`golem/api/`): Thin HTTP surface with no agent logic. It serves `POST /v1/chat/completions` (streaming and blocking), `GET /v1/models` (one model per topology, with the topology's `display_name` as its id), `GET /health`, and a human status page at `GET /`. It implements the OpenAI-compatible chat completions API so Open WebUI (or any OpenAI-compatible client) can connect without modification. A request names its topology by display name or config key; an unknown name gets HTTP 404, and a topology whose builder is neither `react` nor `research` gets HTTP 400. The layer converts the OpenAI messages to langchain-core types (user, assistant and system turns; tool turns and text-less assistant turns are dropped), seeds the topology's initial state, installs the request-scoped usage tally (and, for Quick, the URL provenance registry), and streams status and the final answer. The request's `temperature` and `max_tokens` are accepted but not used: sampling is set by Golem's own call sites.
 
-**Agent Layer** (`golem/agent/`): LangGraph graph definitions, reusable node functions, and agent state models. Node functions are plain async functions with dependency injection -- they receive LLM clients, tool registries, and status emitters as parameters, making them testable in isolation.
+**Agent Layer** (`golem/agent/`): LangGraph graph definitions, reusable node functions, prompts, and agent state models. `graph.py` and `nodes.py` hold the Quick ReAct loop; `agent/research/` holds the research supervisor graph, the worker subgraph and its finalize phase, the citation helpers, and the research data models. Node functions are plain async functions with dependency injection: the builders close over the dependencies and pass them as keyword arguments, so nodes are testable in isolation. Quick's model node receives an `LLMClient`; research nodes receive the `AdmissionRouter` instead. Tool registries and status emitters are injected the same way.
 
-**Tool Layer** (`golem/tools/`): Plugin-based tool system. Tools inherit from `BaseTool`, register with the `ToolRegistry`, and are discovered at startup from an explicit manifest. The registry supports pre/post execution hooks for logging, metrics, and auditing; hooks observe rather than gate, so concurrency limiting lives on `ExternalTool` instead (see Tool Lifecycle Hooks).
+**Tool Layer** (`golem/tools/`): Plugin-based tool system. Tools inherit from `BaseTool` (self-contained) or `ExternalTool` (backed by an HTTP service), are loaded at startup from the `tools_manifest` list of dotted class paths, and register by name with the `ToolRegistry`. The registry supports pre/post execution hooks for logging, metrics, and auditing; hooks observe rather than gate, so concurrency limiting lives on `ExternalTool` instead (see Tool Lifecycle Hooks). `fetch_webpage` is the only tool that produces citable sources, and a per-run URL provenance registry decides which URLs it may fetch (see URL provenance and source integrity).
 
-**LLM Layer** (`golem/llm/`): Async HTTP client wrapping `httpx`, targeting OpenAI-compatible endpoints. Handles reasoning format parsing (extracting `<think>` blocks), error recovery, and timeout management. The `ModelRouter` selects backends based on capability requirements. For the research topology, an `AdmissionRouter` sits in front of the client: it routes every supervisor and worker call through a slot-and-health-aware admission layer (placement on a healthy backend with a free slot, deadline-bounded waiting under contention, transport-error failover, and a degraded fallback to the supervisor backend when no worker backend is healthy). The client's `chat` also records each call's token usage into a request-scoped tally that the API layer reports per request (see Token Usage Reporting).
+**LLM Layer** (`golem/llm/`): `LLMClient` is an async HTTP client wrapping `httpx`, one per OpenAI-compatible backend. It converts messages to and from the wire format, extracts reasoning (the server's split reasoning field, plus `<think>` blocks when the backend's `reasoning_format` is `deepseek`), applies a JSON-schema structured-output constraint only on backends that declare `supports_structured_output`, can send per-request `chat_template_kwargs` (the thinking-off switch), and maps failures to typed exceptions. A call is either a plain POST bounded by the backend's `llm_request_timeout_seconds` or, for research supervisor calls, a stream that is aborted when it goes silent for `supervisor_stall_timeout_seconds`. The `ModelRouter` holds one client per configured backend and returns them by name; each topology maps its roles to backend names in config. For the research topology, an `AdmissionRouter` sits in front of the clients: it routes every supervisor and worker call through a slot-and-health-aware admission layer (placement on a healthy backend with a free slot, deadline-bounded waiting under contention, failover on transport errors, and a degraded fallback to the supervisor backend when no worker backend is available). Quick bypasses it and calls its backend's client directly. The client's `chat` also records each call's token usage into a request-scoped tally that the API layer reports per request (see Token Usage Reporting).
 
-**Health Monitor** (`golem/health/`): A background task that probes every backend and external tool on a fixed interval and records an immutable per-component health snapshot (state, reason, latency). It backs the `/health` endpoint and the human status page, and the research admission layer consults it for live backend placement and marks a backend down on a request-path transport failure. A down backend marks the system `degraded`; a down tool is surfaced but does not, since tools are optional.
+**Health Monitor** (`golem/health/`): A background task that probes every backend and external tool at startup and then on a fixed interval. Backends are probed through a strategy chosen by `server_type` that classifies occupancy (dead, idle, busy, unknown) and token progress without running inference; tools get a liveness check of their service. It backs the `/health` endpoint and the human status page, the research admission layer consults it for live backend placement, and the admission layer marks a backend down on a request-path failure. A down backend marks the system `degraded`; a down tool is surfaced but does not, since tools are optional.
 
-**Status System** (`golem/status.py`): The `StatusEmitter` protocol is injected into every node function and tool. Status events are pushed to an async queue, read by the SSE streaming handler, and formatted as inline markdown in the response stream. This provides real-time visibility into agent activity without requiring frontend changes. In the research topology, each worker emits under a `Researcher:<label>` name and the supervisor under `Supervisor`, threaded through one stream.
+**Status System** (`golem/status.py`): The `StatusEmitter` protocol is injected into every node function and tool. The production emitter wraps the node's LangGraph `StreamWriter`: each event goes onto the graph's custom stream, which the SSE streaming handler consumes (`astream(stream_mode="custom")`) and formats as inline markdown in the response stream. This provides real-time visibility into agent activity without requiring frontend changes. In the research topology the supervisor emits under `Supervisor` and each worker under `Researcher:<label>`. LangGraph does not carry the writer across the worker subgraph's imperative invocation, so the research graph passes its writer to each worker through the invocation config and every event reaches the one stream. Tools receive an emitter, but the current tools emit nothing; the tools node reports each call and its result.
 
 ---
 
 ## Agent Topologies
 
-Golem supports multiple orchestration patterns, exposed to the user as different "models" in the Open WebUI interface. The user selects a topology by choosing the appropriate model name.
+Golem supports multiple orchestration patterns, exposed to the user as different "models" in the Open WebUI interface. The user selects a topology by choosing the appropriate model name. Behavioral limits worth knowing before relying on either topology are listed under [Known limitations](../README.md#known-limitations) in the README.
 
 ### Quick (ReAct)
 
@@ -100,6 +102,10 @@ A single agent with a tool-calling loop. The LLM decides on each iteration wheth
 User -> [Agent] -> tool call? -> [Tools] -> back to Agent
                 -> final answer? -> Response
 ```
+
+Quick runs on the backend mapped to its `default` role and calls that backend's client directly. It does not go through the admission layer, so its calls are not counted against the backend's `slots`, are not placed by health, and get no failover. It is offered every registered tool, not only the `research`-tagged ones. It sends the conversation the client resent, with one leading system message: Golem's prompt (golem.md, if present, then the ReAct instructions), with any client system messages (an Open WebUI system prompt or memory block, for example) merged beneath it. Message content, images included, passes through to the backend unchanged.
+
+Quick's budget is the flat `max_llm_calls`, `max_tool_calls` and `max_total_tokens`. When the LLM-call or token budget runs out, the loop ends with a short budget message as the reply; once the tool budget is spent, further tool calls get a budget-exhausted result instead of running. The flat `max_wall_clock_seconds` is accepted but nothing enforces it for Quick (see [configuration.md](configuration.md)). Quick reads golem.md once, when its graph is built at startup.
 
 Best for: simple questions, quick lookups, calculations, single-step tasks.
 
@@ -116,15 +122,41 @@ assess --continue--> run_round    (new subtasks; bounded by max_rounds)
 assess --done------> synthesize -> END
 ```
 
-Each worker is the Quick ReAct loop reused in isolation, restricted to the `research`-tagged tools (`web_search`, `fetch_webpage`) and given its own per-agent budget. The supervisor runs on the 27B model (stronger reasoning for decomposition and synthesis); workers run on the configured worker backends. The graph fans out every subtask and the admission layer (below) throttles them to available slots, so independent workers run concurrently across backends (cross-model parallelism) up to the live slot capacity.
+Each worker is an isolated ReAct loop. It reuses Quick's tool node but has its own model node, which routes every call through the admission layer as the `worker` role, and it is offered only the `research`-tagged tools (`web_search`, `fetch_webpage`). A separate finalize phase then turns the worker's transcript into a structured finding. The supervisor runs on the backend mapped to the `supervisor` role; workers run on the `worker` backends in priority order. The graph fans out every subtask of a round at once (at most `max_workers`; a larger plan is trimmed) and the admission layer throttles them to free slots, so workers run concurrently across and within backends up to the live slot capacity.
 
-The whole run is bounded: a configurable round cap, separate per-agent LLM/tool/token budgets for the supervisor and each worker, and a global wall-clock deadline as the master stop. When any hard limit is hit the run still synthesizes a report (graceful synthesize-on-stop) and appends a human-gated continuation offer; on the next turn the prior report is carried forward and the supervisor re-plans from its stated gaps.
+The supervisor plans from the latest user turn only (plus, on a continuation, the carried-forward report). Earlier turns and client system messages are not passed to the supervisor or the workers, and the topology does not handle image input.
 
-Synthesis is grounded. The report cites sources inline as `[n]` drawn only from a fixed, deduped, numbered set built from the pages workers actually fetched. An integrity guard verifies every citation resolves (one repair retry, then any still-dangling marker is stripped), the numbered set is split into cited ("used") and gathered-but-uncited ("referenced") sources appended as a sources section, and remaining gaps (uncovered angles, empty or errored subtasks) are surfaced in the report.
+#### Workers: research loop, then finalize
+
+A worker starts from a fresh state: the worker instructions with golem.md prepended, then the subtask framed from its spec (objective, scope, output format, optional source hints), a zeroed budget, and no sources. Each loop turn is capped at `worker_turn_max_tokens`. The loop ends when the model sends a turn with no tool calls, or when one of its stops fires: any of the three worker budgets (the tool budget is batch-aware, so a turn whose requested tool calls would overshoot it is not executed), the run deadline, LangGraph recursion headroom, or a contained failure of a loop call. A worker budget ends only that worker, never the run: the worker goes on to finalize (if it read a page), and its finding is at best PARTIAL. When one LLM call or under 12,000 tokens of budget remain, a short wrap-up reminder is appended to the next loop call.
+
+A worker that read no page skips finalize and returns a contentless finding (EMPTY, or ERRORED when the loop itself failed). Otherwise the worker makes one toolless consolidation call as the `worker` role, outside its budget. The call sees the transcript with the wrap-up reminders and the worker's system message removed (so golem.md does not reach it), trimmed from the middle when it exceeds a character budget, and instructions to restructure the last draft (completing it if it was cut off, or, with no draft, writing from the pages read) into a `WorkerResult` JSON object. Backends that declare `supports_structured_output` also receive the schema as a constraint; a tolerant parser (whole text, fenced block, first balanced object, then the text as prose) reads the reply. A reply with no content, one that ignored the schema, or a stub (shorter than `content_floor_chars`, or cut off mid-structure) gets one salvage retry with thinking turned off through the placed backend's `thinking_off_kwargs` (when `salvage_retry` is on, the default). Each finalize call is retried once on a transport failure. If the first call fails both times, the loop's last assistant message is parsed instead; if only the salvage call fails, the first call's result stands.
+
+The finding's status follows from what came back: ERRORED when a failure left no content; EMPTY when there is no content or no source; PARTIAL when the loop was cut short, the finalize outcome was not clean, or the worker listed uncovered gaps; OK otherwise. A terminal turn cut off by the per-turn cap adds a code-written entry to `uncovered`. The finding's sources are the pages the worker read, and they survive every stop path.
+
+#### Bounds, stops and continuation
+
+The run is bounded by the round cap (`max_rounds`), the supervisor's own LLM-call and token budget, each worker's budget, and a wall-clock deadline (`max_wall_clock_seconds`) set when the run is seeded. The deadline bounds slot waits, new worker turns, and new rounds. A call already in flight is not interrupted, and synthesis is exempt, so a run can finish after the deadline has passed.
+
+Before each assessment, hard guards route straight to synthesis, in this order: the round cap, the deadline, less than 120 seconds of wall clock left (too little to finish another round), and the spent supervisor budget. An assess call that fails outright (no slot before the deadline, retries exhausted, or a backend error) also routes there. Each of these is a limit stop: it records a stop reason, and the run still synthesizes a report (graceful synthesize-on-stop). Only the model's own "done" decision, or an assess reply still unparseable after its one repair, ends the run without a limit stop.
+
+A limit-stopped report ends with a continuation offer appended in code, not written by the model, which names the stop reason and carries the marker `[golem:continue]`. Golem keeps no conversation state between requests (each graph run gets a fresh, server-generated `thread_id`), so continuation is detected from the history the client resends: when the latest assistant turn carries the marker, the prior report (offer stripped) is handed to decompose as context, with instructions to plan from its stated gaps, and only the new user turn is kept as the query. Budgets, deadline, round count, and findings all start fresh, so each continuation is its own bounded run. Only the report is carried forward, never the raw findings, so context stays bounded across continuations.
+
+#### URL provenance and source integrity
+
+A source is a page a worker actually read, not a search hit. Each run keeps a URL provenance registry of three sets: URLs in the user's own text, URLs that `web_search` returned (results and infobox links), and links found on pages fetched successfully (up to 200 per page). Research installs one registry per worker, seeded from the latest user turn and any carried-forward report; Quick installs one per request, seeded from every user turn. `fetch_webpage` classifies the requested URL before any network call and refuses one that appears in none of the sets, telling the model to search instead. The first refusal of a URL is not charged to the tool budget; a repeat attempt at the same URL is.
+
+A fetched page can still be refused. A page with no extractable content returns a plain message, and a not-found page, a bot-block or challenge page, or a short extraction (under 200 characters) becomes a typed tool error; none of them yields a source. A page that declares a canonical URL on the same host is cited under that canonical URL. Only a successful read returns a `Source`; `web_search` returns none.
+
+Synthesis is grounded. The citable set is the sources of every finding that has content, deduplicated by normalized URL (a trailing slash or a tracking parameter does not mint a second number) and numbered by first appearance. The report cites sources inline as `[n]` drawn only from that set. An integrity guard verifies every citation resolves (one repair retry, then any still-dangling marker is stripped). The appended `## Sources` section lists only the sources the final text cites; if no citation survived, it lists the whole numbered set instead. Remaining gaps (uncovered angles, empty or errored subtasks) are surfaced in the report.
+
+#### Supervisor resilience
+
+Supervisor calls (decompose, assess, synthesis, and their repairs) stream from the backend and are bounded by liveness rather than duration: a stream silent for `supervisor_stall_timeout_seconds` is aborted as stalled, while a generation that keeps producing tokens can run for minutes. Each call also carries a fixed runaway cap on generated tokens. While a supervisor call runs, a heartbeat status line is emitted every 15 seconds so the stream never sits silent. A decompose or assess reply that fails to parse gets one repair call, counted against the supervisor budget. When decompose still cannot be parsed, or its call fails outright, the run returns a short fallback message instead of researching, with no synthesis and no continuation offer. Synthesis cannot fail the run: it waits for a slot under its own 120-second window instead of the run deadline, retries once after a failed call, and after a second failure returns a report compiled directly from the findings, listing every gathered source and ending with the continuation offer.
 
 Best for: research questions, multi-faceted analysis, tasks requiring multiple information sources.
 
-### Collaborative (Multi-Agent Deliberation) -- planned (M3, not yet implemented)
+### Collaborative (Multi-Agent Deliberation): planned (M3, not yet implemented)
 
 Multiple agents with distinct personas take turns contributing to a shared conversation. An organizer agent selects which personas to include based on the task, and a router manages turn order and termination.
 
@@ -142,7 +174,7 @@ User -> [Organizer] -> select personas, define session
         [Router] -> done? -> synthesize -> Response
 ```
 
-Personas are defined as templates (system prompt + optional tool set) stored in a persona library. The organizer selects and parameterizes them dynamically -- two instances of the same "advocate" persona can defend opposing positions.
+Personas are defined as templates (system prompt + optional tool set) stored in a persona library. The organizer selects and parameterizes them dynamically, so two instances of the same "advocate" persona can defend opposing positions.
 
 Best for: writing and editing, design evaluation, multi-perspective analysis, deep learning/understanding.
 
@@ -152,61 +184,65 @@ Best for: writing and editing, design evaluation, multi-perspective analysis, de
 
 ### Why a custom LLM client instead of LangChain's ChatOpenAI?
 
-LangChain's `ChatOpenAI` works but introduces the `langchain-openai` dependency tree, obscures error handling with local endpoints, and makes it harder to implement model routing between multiple local backends. A custom `httpx` wrapper provides full control over:
+LangChain's `ChatOpenAI` works but introduces the `langchain-openai` dependency tree, obscures error handling with local endpoints, and makes per-call placement across several local backends harder. A custom `httpx` wrapper provides full control over:
 
-- Timeout management (local models can take 30+ seconds on long generations)
-- Reasoning format parsing (`<think>` block extraction for Qwen's deepseek format)
+- Timeout management (local models can take 30+ seconds on long generations): a per-backend request timeout for plain calls, and a stall clock instead of a duration cap for streamed supervisor calls
+- Reasoning extraction, from both a server-split reasoning field and inline `<think>` blocks (Qwen's deepseek format)
+- Per-backend request features: structured output only where the backend supports it, and per-request `chat_template_kwargs` such as the thinking-off switch
 - Error handling with typed exceptions specific to our backend configuration
-- Health checking against llama-server's `/health` endpoint
 
 The client accepts and returns `langchain-core` message types directly, avoiding a conversion layer while maintaining compatibility with LangGraph's state management.
 
 ### Why langchain-core message types instead of custom types?
 
-LangGraph uses `langchain-core` message types (`HumanMessage`, `AIMessage`, `ToolMessage`) throughout its state management and reducers. Defining parallel custom types and maintaining conversion functions would add an adapter layer with no practical benefit. The LLM client handles OpenAI-format serialization internally -- that conversion is a client implementation detail, not an architectural boundary.
+LangGraph uses `langchain-core` message types (`HumanMessage`, `AIMessage`, `ToolMessage`) throughout its state management and reducers. Defining parallel custom types and maintaining conversion functions would add an adapter layer with no practical benefit. The LLM client handles OpenAI-format serialization internally; that conversion is a client implementation detail, not an architectural boundary.
 
 ### Why ABC for tools instead of Protocol?
 
 Tools use `BaseTool` as an Abstract Base Class (with `Generic[ArgsT]` for type-safe argument handling) rather than a structural Protocol. The reasons:
 
-- **Shared validation logic.** `BaseTool.run()` handles argument validation via Pydantic and exception wrapping for every tool. Tool authors implement only `execute()` with the business logic.
+- **Shared validation logic.** `BaseTool.run()` handles argument validation via Pydantic and exception wrapping for every tool. A self-contained tool implements only `metadata` and `execute()` with the business logic. `ExternalTool` implements `execute()` itself (the concurrency permit and the availability gate), so a service-backed tool implements `metadata` and `_execute()` instead.
 - **Immediate error detection.** Forgetting to implement an abstract method raises `TypeError` at instantiation, not at call time during an agent session.
-- **Clean contract.** "Inherit from `BaseTool[YourArgsType]`, implement `metadata` and `execute()`" is a simple, enforceable contract.
+- **Clean contract.** "Inherit from `BaseTool[YourArgsType]`, implement `metadata` and `execute()`" (or, for a service, "inherit from `ExternalTool[YourArgsType]`, implement `metadata` and `_execute()`") is a simple, enforceable contract.
 
 The coupling cost (tools import the base class) is acceptable because all tools live in the same codebase.
 
 ### Why StatusEmitter is a Protocol (not ABC)
 
-Unlike tools, `StatusEmitter` is an injection point -- nodes and tools receive it as a dependency. A Protocol enables different implementations without inheritance:
+Unlike tools, `StatusEmitter` is an injection point: nodes and tools receive it as a dependency. A Protocol enables different implementations without inheritance:
 
-- `StreamingStatusEmitter`: production use, pushes to an async queue for SSE
+- `StreamingStatusEmitter`: production use, writes each event to the LangGraph custom stream through the node's `StreamWriter`
 - `CollectingStatusEmitter`: testing, collects events for assertions
 
-Any callable matching the interface works, which simplifies testing.
+Any object with an async `emit(event_type, summary)` method satisfies the interface, which simplifies testing.
 
 ### Why expose topologies as model names?
 
-Open WebUI queries `/v1/models` and presents available models in a dropdown. By mapping each topology to a model name (`golem-quick`, `golem-research`, `golem-collab`), users select their orchestration pattern through the existing UI with zero frontend work. This also means any OpenAI-compatible client can use Golem by targeting the appropriate model name.
+Open WebUI queries `/v1/models` and presents available models in a dropdown. Golem lists one model per topology, using the topology's `display_name` as the model id (for example `Golem Quick`), and a request may name a topology by that display name or by its config key. Users select their orchestration pattern through the existing UI with zero frontend work. This also means any OpenAI-compatible client can use Golem by targeting the appropriate model name.
 
-### Why capability-tagged backends?
+### Why roles map to named backends?
 
-Each backend declares its capabilities (`text`, `vision`, `reasoning`). The `ModelRouter` matches task requirements to capable backends. This abstraction handles:
+Each topology maps its roles to backends by name in `golem.yaml` (`default` for Quick; `supervisor` and an ordered `worker` list for Research), and each backend declares its `server_type` and `slots`. This handles:
 
-- **Current state**: two local models with overlapping capabilities
-- **Future state**: cloud backends (OpenRouter) alongside local models, with cost and capability differences
-- **Hardware changes**: adding or removing models requires only config changes, not code changes
+- **Current state**: a single-slot llama-server for the supervisor and a batching vLLM server for the workers and Quick
+- **Hardware changes**: adding, removing, or moving a model server requires only config changes, not code changes
+- **Live capacity**: research capacity follows the declared slots of whichever backends are healthy, with no restart when one appears or disappears
+
+A backend's `capabilities` tags are informational: the status page shows them and checks the `vision` tag against what the server reports.
 
 ### Why budget tracking?
 
-Agent loops can run away. A research topology with multiple workers generating long outputs can consume the 131K context window or run for minutes. Per-topology configurable limits on LLM calls, tool calls, total tokens, and wall-clock time prevent runaway execution and provide resource usage visibility. The research topology carries separate budgets for the supervisor and each worker, plus a round cap and a global wall-clock deadline; hitting any of them stops the run gracefully into synthesis rather than erroring.
+Agent loops can run away. A research topology with multiple workers generating long outputs can fill a backend's context window or run for minutes. Configurable limits on LLM calls, tool calls, and total tokens prevent runaway execution in both topologies. The research topology carries separate budgets for the supervisor and each worker, plus a round cap and a global wall-clock deadline. A worker budget ends only that worker's research loop, and the worker still returns a finding; the round cap, the deadline, and the supervisor budget stop the run gracefully into synthesis rather than erroring. Quick has no enforced wall-clock limit. Budgets are control signals, not usage reports; for what a request consumed, see Token Usage Reporting.
 
 ### Why a slot-and-health-aware admission layer?
 
-MTP pins each llama-server to a single slot, so concurrency comes only from spreading calls across backends, and a backend can be unreachable at any moment. Rather than choosing a backend once at build time (health-blind), the research topology routes every LLM call through an `AdmissionRouter`: a slot is one in-flight call, held only for its duration. Each call is placed on the first healthy candidate backend with a free slot (worker calls prefer the configured worker backends in priority order, falling back to the supervisor backend when none are healthy), waits under contention bounded by the run deadline, and fails over to the next candidate on a transport error, marking the failed backend down. Capacity is therefore the live sum of free slots over healthy backends, recomputed per call, with no restart or config reload when a backend appears or disappears.
+A backend serves a fixed number of concurrent calls (one for an MTP llama-server, several for a batching server such as vLLM), and a backend can be unreachable at any moment. Rather than choosing a backend once at build time (health-blind), the research topology routes every LLM call through an `AdmissionRouter`: a slot is one in-flight call, held only for its duration. Each call is placed on the first available candidate backend with a free slot (worker calls prefer the configured worker backends in priority order, falling back to the supervisor backend when none is available) and waits under contention, bounded by the run deadline.
+
+A transport error other than a timeout (the backend did not answer) marks the backend down and fails over to the next candidate. A call timeout or a stream stall triggers a fresh probe instead: the backend is marked down only if the probe finds it dead, or busy and stalled (no token progress for 60 seconds), and otherwise the retry may reuse it. `max_call_retries` caps the total attempts per call, the first included, so a value of 2 allows one retry; an HTTP error from a reachable backend is not retried. Capacity is therefore the live sum of free slots over healthy backends, recomputed per call, with no restart or config reload when a backend appears or disappears. The layer covers Research only: Quick calls its backend directly, so its calls do not count against `slots`.
 
 ### Why inline citations from a fixed source set?
 
-A research report is only trustworthy if its claims trace to sources. Synthesis is handed a numbered set built deterministically from the pages workers fetched (deduped by URL), and is told to cite only from it. The numbers that resolve are enforced in code, not trusted from the model: an integrity guard does one repair retry and then strips any dangling marker, so the report never ships a citation that points nowhere. Keeping the citable set fixed and external to the model also keeps the door open for a separate citation pass over richer stored findings later (M4) without reworking synthesis.
+A research report is only trustworthy if its claims trace to sources. Synthesis is handed a numbered set built deterministically from the pages workers read successfully (deduped by normalized URL; refused URLs, rejected pages, and search hits never enter it; see URL provenance and source integrity), and is told to cite only from it. The numbers that resolve are enforced in code, not trusted from the model: an integrity guard does one repair retry and then strips any dangling marker, so the report never ships a citation that points nowhere. Keeping the citable set fixed and external to the model also keeps the door open for a separate citation pass over richer stored findings later (M4) without reworking synthesis.
 
 ---
 
@@ -214,26 +250,32 @@ A research report is only trustworthy if its claims trace to sources. Synthesis 
 
 ### Adding a New Tool
 
-1. Create a file in `golem/tools/` (e.g., `web_search.py`)
+1. Create a module for the tool (e.g., `golem/tools/my_tool.py`)
 2. Define a Pydantic model for the tool's arguments
-3. Subclass `BaseTool[YourArgsType]`
+3. Subclass `BaseTool[YourArgsType]` for a self-contained tool, or `ExternalTool[YourArgsType]` for one backed by an HTTP service
 4. Implement the `metadata` property (name, description, args schema, tags)
-5. Implement `execute()` with the tool's logic
-6. Add the dotted import path to the `tools_manifest` list in `golem.yaml`
+5. Implement the operation:
+   - `BaseTool`: `async execute(args, emitter) -> ToolResult`. Report a failure by returning `ToolResult(success=False, data="", error=...)` (`data` is required); an exception is also caught by `run()` and returned as a failed result.
+   - `ExternalTool`: set `health_path`, read the base URL (and any token) from `os.environ` in `__init__` so the class still constructs with no arguments, and implement `async _execute(args) -> tuple[str, list[Source]]`. Return soft messages as text, raise `ToolError` for a typed failure, and call `_mark_unavailable()` on a per-call service failure. Do not override `execute()`, which holds the concurrency permit and the availability gate. Override `max_concurrency` when the upstream service has a known limit.
+   - Never override `run()` on either base.
+6. Add the dotted class path (`"package.module.ClassName"`) to the `tools_manifest` list in `golem.yaml` (and in `golem.yaml.example` for a tool that ships with Golem)
 
-No core code changes required. The registry discovers and registers the tool at startup.
+The registry imports and instantiates every listed class at startup with no arguments; a bad path, or a class that is not a `BaseTool`, fails startup with a configuration error. An `ExternalTool` is picked up by the health monitor automatically. Quick is offered every registered tool; research workers are offered only tools whose tags include `research`. For a research tool, two couplings apply, and apart from them no core code changes are required:
+
+- The worker prompt describes `web_search` and `fetch_webpage` by name, so a new research tool is offered to workers but not described to them until the prompt is updated.
+- A tool that returns URLs the agent may later read must record them with `golem.tools.provenance.record_searched()`, as `web_search` does, or `fetch_webpage` refuses them.
 
 ### Tool Lifecycle Hooks
 
-The `ToolRegistry` supports pre-execution and post-execution hooks -- async callables that run before and after every tool invocation. Uses include:
+The `ToolRegistry` supports pre-execution and post-execution hooks: async callables that run before and after every tool invocation. None is registered today. Intended uses include:
 
 - **Logging**: record every tool call with inputs, outputs, and duration
 - **Metrics**: track call counts, durations, and failure rates per tool
 - **Auditing**: record tool usage for post-hoc analysis of agent behavior
 
-Hooks observe; they do not gate. A pre-hook returns `None` and its exceptions are caught and logged, so it cannot block, delay, or veto a call, and the post-hook is not `finally`-guaranteed, so anything a pre-hook acquires has no reliable release. Gating uses -- concurrency limiting, rate limiting, and the eventual human approval of high-impact tool calls -- therefore cannot be built on hooks as they stand; each needs a change to the invoke contract.
+Hooks observe; they do not gate. A pre-hook returns `None` and its exceptions are caught and logged, so it cannot block, delay, or veto a call, and the post-hook is not `finally`-guaranteed, so anything a pre-hook acquires has no reliable release. Gating uses (concurrency limiting, rate limiting, and the eventual human approval of high-impact tool calls) therefore cannot be built on hooks as they stand; each needs a change to the invoke contract.
 
-Concurrency limiting accordingly lives on `ExternalTool.execute` instead. Each external tool holds its own `asyncio.Semaphore`, sized by a `max_concurrency` class attribute that subclasses override. The permit is taken before the availability check (which issues its own outbound re-probe) and released in a `finally` on every exit path, and a caller that waits past `acquire_timeout` gets a failed result without taking a permit. Because tool instances are process singletons shared by every worker, this bounds a tool's total outbound concurrency for the process. `web_search` caps at 3, a measured value set by an upstream engine's bot-blocker threshold rather than a preference; the base default of 64 is deliberately non-binding.
+Concurrency limiting accordingly lives on `ExternalTool.execute` instead. Each external tool holds its own `asyncio.Semaphore`, sized by a `max_concurrency` class attribute that subclasses override. The permit is taken before the availability check (which issues its own outbound re-probe) and released in a `finally` on every exit path, and a caller that waits past `acquire_timeout` gets a failed result without taking a permit. Because tool instances are process singletons shared by every worker, this bounds a tool's total outbound concurrency for the process. `web_search` caps at 3, a value measured in August 2026 against an upstream search engine's bot-blocker threshold rather than a preference. `fetch_webpage` also caps at 3, reasoned (not measured) from the reference deployment's Browserless limits as they were configured when the cap was set (`CONCURRENT=5`, `QUEUED=5`), leaving headroom for Open WebUI, which shared that instance. The base default of 64 is deliberately non-binding.
 
 Hooks are registered on the registry, not on individual tools. They apply uniformly.
 
@@ -241,19 +283,24 @@ Hooks are registered on the registry, not on individual tools. They apply unifor
 
 ## Configuration
 
-Golem uses a layered configuration approach:
+Golem uses a layered configuration approach. The complete settings reference (every field and default, which settings are enforced and which are placeholders, environment variables, loading and validation) is in [configuration.md](configuration.md).
 
 ### golem.yaml
 
-Runtime configuration: backend definitions, topology settings, tool manifest, budget limits. This file contains environment-specific values (endpoint URLs, model names) and should not be committed to version control. A `golem.yaml.example` with placeholder values is provided.
+Runtime configuration: backend definitions, topologies (role mapping, limits, thinking display), the tool manifest, the golem.md path, logging, health probing, and server settings. Golem reads `golem.yaml` from its working directory once at startup, so a change takes effect on restart. This file contains environment-specific values (endpoint URLs, model names) and is gitignored. `golem.yaml.example`, with placeholder values, is the annotated starting point.
 
 ### golem.md
 
-Project context injected into every agent's system prompt. Contains persistent instructions about user preferences, available services, and behavioral guidelines. Think of it as the agent's long-term memory that doesn't require a database -- editable with a text editor, version-controllable, and effective immediately on restart.
+Optional project context prepended to Golem's system prompts: persistent instructions about user preferences, available services, and behavioral guidelines. Think of it as long-term memory that doesn't require a database: editable with a text editor and version-controllable. Its reach and reload behavior differ by topology:
+
+- **Quick** reads it once at startup, into its single system prompt; edits take effect on restart.
+- **Research** re-reads it at the start of each run whenever the file's modification time changed, so edits take effect on the next run. It reaches the decompose, assess, and synthesis prompts and every worker's loop prompt, but not the worker finalize and salvage calls, which use their own system prompt.
+
+A missing file means no extra context. The path is `project_context_file` (default `golem.md`, relative to the working directory). The shipped `compose.yaml` mounts only `golem.yaml`, so the container runs without a golem.md unless one is mounted at `/app/golem.md`.
 
 ### Environment Variables
 
-All configuration values can be overridden via environment variables with the `GOLEM_` prefix. Secrets (API keys for cloud backends) should always use environment variables, never config files.
+Top-level settings can be overridden with `GOLEM_`-prefixed environment variables (for example `GOLEM_LOG_LEVEL` or `GOLEM_HEALTH_INTERVAL`), which take priority over `golem.yaml`. A nested section (`backends`, `topologies`, `server`) is overridden with a JSON object, deep-merged into the YAML, and the `tools_manifest` list with a JSON list, which replaces the YAML list; there is no nested delimiter, so a form like `GOLEM_SERVER__PORT` is ignored. The external tools read their own unprefixed variables, `SEARXNG_URL`, `BROWSERLESS_URL`, and `BROWSERLESS_TOKEN`, and a tool whose URL is unset reports itself as not configured. Golem loads no `.env` file itself; in the container, compose supplies `.env` through `env_file`, which is where `BROWSERLESS_TOKEN`, the only secret today, belongs.
 
 ---
 
@@ -261,31 +308,52 @@ All configuration values can be overridden via environment variables with the `G
 
 ### Structured Logging
 
-All logging routes through `structlog`. Three independent knobs control output, all in `golem.yaml` (each with a `GOLEM_`-prefixed env override): `log_level` sets the verbosity of Golem's own loggers; `log_format` picks the renderer (`json` for one structured object per line, `console` for colourised human-readable, or `auto` = console at DEBUG and JSON otherwise); and `log_third_party_level` sets the level for the chatty `httpx`/`httpcore`/`uvicorn.access` loggers separately, so raising Golem to DEBUG does not pull in the httpcore firehose unless asked. Logging is configured at process startup on both entry points (`python -m golem` and the container's `uvicorn --factory`). Every log entry within a request includes a correlation ID (UUID7, time-ordered) that threads through all LLM calls, tool executions, and status events for that request. Filter by correlation ID to trace a single request through the entire system.
+All logging routes through `structlog`. Three independent knobs control output, all in `golem.yaml` (each with a `GOLEM_`-prefixed env override): `log_level` sets the root logger's level, so it governs Golem's own loggers and every library logger without a level of its own; `log_format` picks the renderer (`json` for one structured object per line, `console` for colourised human-readable, or `auto` = console at DEBUG and JSON otherwise); and `log_third_party_level` sets the level for the chatty `httpx`/`httpcore`/`uvicorn.access` loggers separately, so raising Golem to DEBUG does not pull in the httpcore firehose unless asked. In JSON output, a logged exception's traceback is rendered as text under the `exception` key. The root log handler redacts the query string of every `httpx.URL` log argument, so httpx's INFO `HTTP Request:` line shows `?<redacted>` in place of the query: the Browserless token and `web_search` queries, which travel as query parameters, stay out of those lines. Golem's own log lines are not redacted: `web_search` logs the query text at WARNING when a search comes back empty with engines unresponsive. The extraction libraries behind `fetch_webpage` (trafilatura and its helpers) are pinned to ERROR so fetched page content does not leak into the logs through them.
+
+Logging is configured at process startup on both entry points (`python -m golem` and the container's `uvicorn --factory`). Under `python -m golem`, uvicorn's own loggers flow through structlog too; under the uvicorn CLI (the container and `make serve`), uvicorn keeps its own handlers, so its lines bypass structlog and carry no correlation ID.
+
+Every log entry routed through structlog within a request includes a correlation ID that threads through all LLM calls, tool executions, and status events for that request. The middleware reuses an inbound `x-request-id` or `x-correlation-id` header when present, otherwise generates a UUID7 (time-ordered), and returns the ID as `x-request-id`. Filter by correlation ID to trace a single request through the entire system. Each graph run also gets a separate, server-generated `thread_id`, logged on its `graph invoke` line, so a reused client header can never alias checkpointer state.
 
 ### Health Monitor and Status Page
 
-A background `HealthMonitor` probes every backend and external tool at startup and then every `health_interval` seconds. Each probe records an immutable `HealthStatus` snapshot (state, reason, last-checked time, latency). `GET /health` returns 200 always (it is a liveness endpoint) with a per-component map and an `ok`/`degraded` status driven by backend health; `GET /` renders the same data as a human status page, together with the loaded configuration: the file it came from and when that file last changed, each backend's settings checked against what its server reports (model, context length, slots, vision), the topologies, and the remaining settings. The research admission layer reads the monitor for placement and marks a backend unavailable on a request-path transport failure, which the next periodic probe clears once the backend returns.
+A background `HealthMonitor` probes every backend and external tool at startup (that first round is awaited before Golem serves requests) and then every `health_interval` seconds. A down component is recorded, never fatal: Golem starts and serves with any backend or tool unreachable.
+
+**Backend probes.** Every strategy starts with liveness (`GET /health` on the server root); a failure reads `dead`. The `llama-server` and `vllm` strategies then read the server's Prometheus `/metrics` to classify occupancy as `idle`, `busy`, or `unknown` and, across two samples, whether a busy backend is making token progress. llama-server must be launched with `--metrics`, or it reads `unknown`. The `openai-generic` strategy is liveness only and reads `unknown` when alive. None of these requests runs inference. A backend that stays busy with no decode progress for 60 seconds counts as stalled.
+
+**Availability for placement.** A backend may receive research calls once it has been probed, as long as its last state is not `dead` and no request-path mark-down is active; `unknown` counts as available, since slot accounting bounds concurrency. The admission layer marks a backend down when a call fails with a transport error other than a timeout, or when a timed-out or stalled call's fresh probe finds it dead or stalled. The next probe that does not read `dead`, periodic or on demand, clears the mark, so a backend marked down while busy and stalled is placeable again within one `health_interval` if it is still alive.
+
+**Tools.** An external tool is probed with a liveness request to its `health_path`. A tool cached as unavailable is re-probed once at invoke time, and a per-call failure marks it unavailable, so live traffic keeps its health fresh.
+
+`GET /health` returns 200 always (it is a liveness endpoint, and the container's health check) with a per-component map and an `ok`/`degraded` status: `degraded` when any backend is unprobed, dead, or marked down. Tool health never flips it. `GET /` renders the same data as a human status page, auto-refreshing at half the probe interval: per backend, its occupancy, running and waiting requests, token progress or stall, decode throughput, and server-specific readings (llama-server MTP acceptance and peak sequence length; vLLM KV-cache use and capacity, queue time, and preemptions), with a warning when a supervisor backend has requests waiting, since a queue there means the backend was sent more concurrent calls than it serves. The page also shows the loaded configuration: the file it came from and when that file last changed, each backend's settings checked against what its server reports (model, context length, slots, vision), the topologies, and the remaining settings.
 
 ### Status Streaming
 
-Status events stream to the user in real-time as inline markdown within the SSE response:
+Status events stream to the user in real time as inline markdown within the SSE response. An illustrative research run:
 
 ```
-> **[Supervisor]** Decomposing task into 3 subtopics...
-> **[Researcher:US]** Searching for "US AI regulation 2025"...
-> **[Researcher:US]** Reading whitehouse.gov/ai-executive-order...
-> *[thinking]* The US approach focuses on executive orders rather than legislation...
+> **[Supervisor]** Planned 3 subtask(s).
+> **[Supervisor]** Dispatching 3 researcher(s) for round 1.
+> *[thinking]* Researching the subtask...
+> **[Researcher:US policy]** web_search({"query": "US AI regulation 2025"})
+> **[Researcher:US policy]** web_search -> success
+> **[Researcher:US policy]** fetch_webpage({"url": "https://..."})
+> **[Researcher:US policy]** fetch_webpage -> success
+> **[Supervisor]** Round 1 complete: 3 finding(s), 2 ok, 1 partial.
+> **[Supervisor]** Writing the research report.
+
+---
 
 Here is my analysis:
 ...
 ```
 
-Thinking tokens (from the model's `<think>` blocks) are optionally streamed, controlled by `stream_thinking` per topology.
+Each line names its agent: `golem` for Quick, `Supervisor`, and `Researcher:<label>` for each worker, where the label is the short title the supervisor gave the subtask. Thinking lines (`*[thinking]*`) are the exception: they carry no agent label, so the reasoning of parallel workers interleaves unattributed. With `stream_thinking` on, Quick shows the model's reasoning after each turn and Research shows each worker's reasoning after each loop turn; the supervisor's reasoning is never shown, and its long calls show heartbeat lines instead. Reasoning comes from the server's split reasoning field or, with `reasoning_format: deepseek`, from `<think>` blocks, and each LLM call's reasoning arrives as one status line after the call returns, not token by token.
+
+After the graph finishes, a `---` separator (when any status was shown) divides the status block from the final answer, which arrives as one chunk; token-level answer streaming is planned (M2.5). A status line identical to the previous visible one, such as a repeated heartbeat, is sent as an SSE keepalive comment rather than another visible line. Status text is angle-bracket escaped, and reasoning tags in the answer are neutralized, so neither can open a reasoning block in Open WebUI that swallows the rest of the stream.
 
 ### Token Usage Reporting
 
-Each response reports what the request consumed, in the OpenAI `usage` shape (`prompt_tokens`, `completion_tokens`, `total_tokens`). A streaming request gets it only when it asks for `stream_options.include_usage`: the stream then ends with one extra chunk carrying an empty `choices` array and the usage object, sent after the final answer and before `data: [DONE]`. A blocking response always carries `usage`. In Open WebUI, the per-model Usage capability is what sends `include_usage`, so for streamed replies that checkbox decides whether a Golem model's replies carry usage; a model whose Stream Chat Response parameter is off gets the blocking path and always carries it. Golem's content chunks still carry only `choices`, so openai-python's `.stream()` helper, which keeps only chunks marked `object: "chat.completion.chunk"`, sees just the usage chunk and returns a completion with empty `choices`; plain iteration over `create(stream=True)` gets both the content and the usage.
+Each response reports what the request consumed, in the OpenAI `usage` shape (`prompt_tokens`, `completion_tokens`, `total_tokens`). A streaming request gets it only when it asks for `stream_options.include_usage`: the stream then ends with one extra chunk carrying an empty `choices` array and the usage object, sent after the final answer and before `data: [DONE]`. A blocking response always carries `usage`. In Open WebUI (as of 0.13.5, the version tested), the per-model Usage capability is what sends `include_usage`, so for streamed replies that checkbox decides whether a Golem model's replies carry usage; a model whose Stream Chat Response parameter is off gets the blocking path and always carries it. Golem's content chunks still carry only `choices`, so openai-python's `.stream()` helper, which keeps only chunks marked `object: "chat.completion.chunk"`, sees just the usage chunk and returns a completion with empty `choices`; plain iteration over `create(stream=True)` gets both the content and the usage.
 
 The figures are the sum over every successful backend call the request made: every ReAct turn for Quick; for Research, every supervisor call (decompose, assess, synthesize and their repair calls), every worker loop turn, and the worker finalize and salvage calls that the per-agent budgets deliberately leave uncounted. `total_tokens` is always `prompt_tokens + completion_tokens`. Four consequences follow:
 
@@ -300,23 +368,25 @@ Collection happens at one point: `LLMClient._parse_response`, which both paths o
 
 ## Roadmap
 
-### M1: Walking Skeleton -- delivered
+### M1: Walking Skeleton (delivered)
 ReAct topology end-to-end. Config, LLM client, tool registry, status streaming, FastAPI layer. Two example tools (datetime, calculator). Open WebUI integration.
 
-### M1.5: Containerization, Research Tools, Health Substrate -- delivered
+### M1.5: Containerization, Research Tools, Health Substrate (delivered)
 Docker image and compose deployment. The `research`-tagged external tools `web_search` (SearXNG) and `fetch_webpage` (Browserless + trafilatura), backed by an `ExternalTool` base with an availability gate and soft-failure messages. The health package (`HealthStatus`, `HealthCheckable`, shared HTTP probe, `HealthMonitor`), backends conformed to it, and a `/health` endpoint plus a human status page that read the monitor.
 
-### M2: Research Topology -- delivered
-Bounded supervisor/worker research graph: decompose, parallel worker dispatch, assess over bounded rounds, graceful synthesize-on-stop. The slot-and-health-aware `AdmissionRouter` (per-call placement, deadline-bounded slot waits, transport-error failover, degraded supervisor floor) for cross-model concurrency. Source capture from `fetch_webpage`, inline `[n]` citations grounded in a fixed numbered set with a deterministic integrity guard and used/referenced split, gap surfacing, and human-gated continuation across a limit boundary. Hot-reload for `golem.md`.
+### M2: Research Topology (delivered as v0.2.0)
+Bounded supervisor/worker research graph: decompose, parallel worker dispatch, assess over bounded rounds, graceful synthesize-on-stop. The slot-and-health-aware `AdmissionRouter` (per-call placement, deadline-bounded slot waits, failover, timeout and stall classification, degraded supervisor floor) for concurrency across and within backends. Server-type-aware health probes (occupancy, token progress, stall detection) and a status page that checks each backend's config against what its server reports. The worker finalize phase with its thinking-off salvage retry, and supervisor resilience (stall-bounded streaming, contained step failures, a modelless synthesis fallback). URL provenance enforcement and fetched-page rejection, source capture from `fetch_webpage`, inline `[n]` citations grounded in a fixed numbered set with a deterministic integrity guard (cited sources only), gap surfacing, and human-gated continuation across a limit boundary. golem.md hot reload (Research). Per-request token usage reporting. CI running `make check` on every pull request.
 
-### M3: Collaborative Topology -- planned
+### 0.2.x (planned)
+OpenTelemetry tracing. Measuring `MemorySaver` checkpoint growth.
+
+### M3: Collaborative Topology (planned)
 Persona library and registry. Collaborative organizer. Turn-based multi-agent deliberation. Dynamic persona selection.
 
-### M4: Memory and Polish -- planned
+### M4: Memory and Polish (planned)
 Long-term memory store (SQLite or Redis). Conversation persistence (a durable checkpointer in place of the in-process `MemorySaver`). Compaction and pinning, a raw-findings store with a separate citation pass over richer findings. Error recovery and retry logic. Documentation.
 
 ### Future
-- Cloud backend support via OpenRouter (fallback, benchmarking)
 - Final-answer token-level streaming for the research report (M2.5)
 - Self-escalation (ReAct agent recognizes when to invoke a more complex topology)
 - Planning tools (explicit plan creation and tracking in agent state)

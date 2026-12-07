@@ -1,4 +1,4 @@
-# vllm-worker: always-on vLLM worker backend for Golem
+# vllm-worker: supervised vLLM worker backend for Golem
 
 Host-side tooling that serves a Golem worker model with vLLM on one dedicated NVIDIA GPU, as a
 systemd **user** service. It is not part of the Golem container image.
@@ -55,7 +55,7 @@ systemctl --user enable --now golem-vllm-worker.service
 everything under `evidence/`, then stops it and restores production. Variants:
 
 ```bash
-bin/vllm-env.sh try <ver> --variant fp8kv --extra-args "--kv-cache-dtype fp8" --bench quick
+bin/vllm-env.sh try <ver> --variant bf16kv --extra-args "--kv-cache-dtype auto" --bench quick
 bin/vllm-env.sh try <ver> --variant diag --bench quick --bench-shapes "short loop" --bench-concurrency "1 2 4" --bench-observe
 ```
 
@@ -83,7 +83,7 @@ CLI flags without dashes). Defaults come from the reference measurements:
 | `kv-cache-dtype` | fp8 | 1.75x the KV pool of BF16, slightly faster decode |
 | `max-num-seqs` | 4 | measured safe concurrency; a 5th request queues instead of preempting |
 | `max-num-batched-tokens` | 8192 | chunked prefill size; lowering it reduces activation peaks (untested) |
-| `limit-mm-per-prompt` | image 0, video 0 | workers do not use vision |
+| `limit-mm-per-prompt` | image 0, video 0 | as benchmarked: image and video input off, which frees the encoder budget. The reference deployment later enabled image input on this backend, which also serves Golem's Quick topology; the benchmark's KV pool and slot figures were measured with it off |
 | `reasoning-parser` / `tool-call-parser` | qwen3 / qwen3_coder | verified by the smoke gate |
 
 `worker.env` holds host settings: paths, GPU UUID, ports, model repo and revision, MTP toggle,
@@ -102,17 +102,18 @@ fails, review by hand). Applied patches are recorded in `<venv>/.golem-patches`,
 |---|---|---|
 | `0001-qwen3_5-embed-quant-config` | `Qwen3_5Model` builds `embed_tokens` without `quant_config`/`prefix`, so int8 compressed-tensors embeddings never reach `CompressedTensorsEmbeddingWNA16Int` and fail to load. Adds both kwargs; unquantized embeddings are unaffected. | vllm-project/vllm issue #54304, PR #62636 |
 
-MTP on the reference checkpoint additionally needs HyperQwen's draft-vocab patch, which is not
-included, so `--mtp` is expected to fail on it.
+As of the 2026-11-01 benchmark report, MTP on the reference checkpoint also needed HyperQwen's
+draft-vocab patch, which is not included here, so `--mtp` was expected to fail on it.
 
 ## Smoke gate
 
 Required: `/health`; the served model with `max_model_len` 32768; chat with thinking on; chat with
 `chat_template_kwargs.enable_thinking=false` returning no reasoning (Golem's finalize retry path);
-a tool call parsed by `qwen3_coder`; JSON-schema structured output with thinking on (Golem's
-finalize path). Recorded: the reasoning field name (`reasoning` vs `reasoning_content`, which the
-Golem client must read), vLLM version, KV pool size. Raw request/response pairs are kept in
-`evidence/.../raw/`.
+a tool call parsed by `qwen3_coder`; JSON-schema structured output with thinking on (the engine
+feature behind Golem's finalize path; this check sends the schema as `response_format`, while
+Golem sends vLLM's `structured_outputs` parameter). Recorded: the reasoning field name
+(`reasoning` vs `reasoning_content`; the Golem client reads either), vLLM version, KV pool size.
+Raw request/response pairs are kept in `evidence/.../raw/`.
 
 ## Benchmark
 
@@ -121,8 +122,8 @@ Shapes approximate Golem worker traffic: `loop` 12K/1.5K, `writeup` 22K/6K, `cei
 tokens in/out (shared 3000-token prefix), plus `short` 512/512 for diagnosing batching. Each shape
 climbs until its first preemption. `summary.md` recommends `slots` = the highest `writeup` level
 with zero preemptions, every request completed, stream >= `MIN_STREAM_TPS` (15) and TTFT p95 <=
-`MAX_TTFT_P95_S` (45 s). The TTFT criterion is pessimistic for `writeup` (random prompts, no prefix
-reuse); judge it with the KV and preemption columns.
+`MAX_TTFT_P95_S` (45 s). The TTFT criterion is pessimistic for `writeup` (random tokens after a
+3000-token shared prefix, so little prefix reuse); judge it with the KV and preemption columns.
 
 Levels above the server's `max-num-seqs` measure queueing, not capacity: to sweep higher, add
 `--extra-args "--max-num-seqs 12"` to the `try`.
@@ -152,7 +153,7 @@ table: the instrument that separates GPU throttling, CPU-bound engine loops and 
 ```bash
 bin/vllm-env.sh latest
 bin/vllm-env.sh install <ver>
-bin/vllm-env.sh try <ver> --bench quick --bench-observe    # compare evidence/*/bench/summary.md
+bin/vllm-env.sh try <ver> --bench quick --bench-observe    # compare evidence/vllm-*/*/bench/summary.md
 bin/vllm-env.sh promote <ver>                              # restarts the service on the new venv
 bin/vllm-env.sh rollback                                   # if anything regresses
 bin/vllm-env.sh prune                                      # keeps current, previous, newest other
@@ -177,14 +178,18 @@ backends:
   <worker-backend-name>:
     url: "http://<gpu-host>:8000/v1"
     model_name: "qwen3.8-27b-uncensored"
-    capabilities: [text, reasoning]
+    capabilities: [text, reasoning]    # add vision if you enable image input
+    server_type: vllm
+    supports_structured_output: true   # worker finalize sends its JSON-schema constraint
     max_context_tokens: 32768
-    max_predict_tokens: 8192
     reasoning_format: null
-    slots: 4                  # = max-num-seqs
+    slots: 4                           # = max-num-seqs
 ```
 
-Clients outside Golem (for example Open WebUI) share the same `max-num-seqs` slots.
+Everything else that calls this endpoint shares the same `max-num-seqs` slots without being
+counted in the research admission layer's `slots`: clients outside Golem (for example Open WebUI)
+and, when Quick is mapped to this backend as in the reference deployment, Golem's Quick topology,
+which calls its backend directly. Requests beyond `max-num-seqs` queue in vLLM.
 
 ## Tests
 

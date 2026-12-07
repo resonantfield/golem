@@ -8,10 +8,12 @@ not merely in the structlog ``configure(processors=...)`` list.
 """
 
 import io
+import json
 import logging
 import sys
 from collections.abc import Iterator
 
+import httpx
 import pytest
 import structlog
 
@@ -135,3 +137,56 @@ def test_third_party_level_defaults_to_warning(restore_logging: None) -> None:
     configure_logging("DEBUG")
     for name in ("httpx", "httpcore", "uvicorn.access"):
         assert logging.getLogger(name).level == logging.WARNING
+
+
+def test_json_mode_renders_exception_traceback_as_text(
+    restore_logging: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """In JSON mode a logged exception carries its formatted traceback.
+
+    Without an exception formatter in the JSON chain, the stdlib ``exc_info``
+    tuple reaches ``JSONRenderer`` raw and serializes as
+    ``"<traceback object at 0x...>"``, losing the traceback entirely.
+    """
+    buffer = io.StringIO()
+    monkeypatch.setattr(sys, "stdout", buffer)
+    configure_logging("INFO", log_format="json")
+
+    try:
+        raise ValueError("boom-detail")
+    except ValueError as exc:
+        logging.getLogger("golem.agent.research.worker").warning("call failed", exc_info=exc)
+
+    output = buffer.getvalue()
+    assert "<traceback object" not in output
+    record = json.loads(output.strip().splitlines()[-1])
+    assert "Traceback (most recent call last)" in record["exception"]
+    assert "ValueError: boom-detail" in record["exception"]
+
+
+async def test_httpx_request_line_redacts_query_string(
+    restore_logging: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """httpx's INFO request line never carries the URL query string.
+
+    fetch_webpage and the Browserless health probe send the token as a query
+    parameter, and web_search sends the user's query as ``q=``; httpx logs the
+    full request URL at INFO, so ``log_third_party_level: INFO`` would write both
+    to the logs. The line itself, with scheme, host, and path, must survive.
+    """
+    buffer = io.StringIO()
+    monkeypatch.setattr(sys, "stdout", buffer)
+    configure_logging("INFO", log_format="json", third_party_level="INFO")
+
+    transport = httpx.MockTransport(lambda request: httpx.Response(200))
+    async with httpx.AsyncClient(transport=transport) as client:
+        await client.post("http://browserless:3000/content?launch=x&token=SECRET-TOKEN")
+        await client.get("http://searxng:8080/search", params={"q": "private question"})
+
+    output = buffer.getvalue()
+    assert "SECRET-TOKEN" not in output
+    assert "private" not in output
+    assert "HTTP Request: POST http://browserless:3000/content?" in output
+    assert "HTTP Request: GET http://searxng:8080/search?" in output

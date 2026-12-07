@@ -1,11 +1,11 @@
 """The research worker: an isolated ReAct subgraph and its Finding assembly.
 
 A worker investigates one :class:`~golem.agent.research.models.SubtaskSpec` in
-isolation. It reuses the M1 ReAct loop (the ``execute_tools`` node and the
-``should_continue`` router) but swaps the model node for one that routes through
-the :class:`~golem.llm.admission.AdmissionRouter` as a ``worker`` role, filters
-tools to the ``research`` tag, and is compiled with no checkpointer so it nests
-cleanly under the research graph.
+isolation. It reuses the M1 ``execute_tools`` node but swaps the model node for
+one that routes through the :class:`~golem.llm.admission.AdmissionRouter` as a
+``worker`` role, replaces ``should_continue`` with its own budget-, deadline- and
+headroom-aware routers, filters tools to the ``research`` tag, and is compiled
+with no checkpointer so it nests cleanly under the research graph.
 
 The graph is built once via :func:`build_research_worker` and reused across
 rounds; the per-run wall-clock deadline and the worker's display label ride the
@@ -69,9 +69,10 @@ logger = logging.getLogger(__name__)
 
 RESEARCH_TAG = "research"
 
-# Static worker instructions. golem.md is injected per-invocation as the project
-# context (kept short, since it rides into every worker) by run_worker; this
-# string carries only the role, the tools, and the WorkerResult contract.
+# Static worker instructions. run_worker prepends golem.md to it per invocation
+# as the project context, in full (so keep golem.md short: it rides into every
+# worker); this string carries only the role, the tools, and the WorkerResult
+# contract.
 WORKER_SYSTEM_PROMPT = (
     "You are a Golem research worker. You investigate one focused subtask and "
     "report what you found, grounded in pages you actually read.\n\n"
@@ -1195,7 +1196,8 @@ async def run_worker(
         subtask: The subtask to investigate.
         subtask_id: The graph-assigned UUID7 tying the finding to its subtask.
         worker: The compiled worker graph from :func:`build_research_worker`.
-        admission: The admission router (loop calls and the finalize call).
+        admission: The admission router for the finalize call and its salvage
+            retry; the loop calls use the router the worker graph was built with.
         deadline: The run's wall-clock deadline (loop-clock base).
         correlation_id: The run's correlation id, threaded into worker state.
         project_context: The resolved golem.md content for this run, if any.

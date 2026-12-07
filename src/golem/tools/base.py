@@ -14,10 +14,13 @@ ArgsT = TypeVar("ArgsT", bound=BaseModel)
 class ToolError(Exception):
     """A tool-level failure carrying a clean, agent-facing message.
 
-    Raised from a tool's operation (e.g. :meth:`ExternalTool._execute`) to yield a
-    ``ToolResult(success=False)`` whose error is exactly ``message`` -- a typed
-    failure the agent can reason about, distinct from a soft success message and
-    without the generic wrapper :meth:`BaseTool.run` puts on unexpected exceptions.
+    Raised from :meth:`ExternalTool._execute` to yield a ``ToolResult(success=False)``
+    whose error is exactly ``message``: a typed failure the agent can reason about,
+    distinct from a soft success message and without the generic wrapper
+    :meth:`BaseTool.run` puts on unexpected exceptions. Only
+    :meth:`ExternalTool.execute` translates it; raised from a plain
+    :meth:`BaseTool.execute`, it gets that generic wrapper like any other
+    exception.
 
     Args:
         message: The agent-facing error text.

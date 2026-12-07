@@ -556,10 +556,10 @@ _LLAMA_NAMES = _MetricNames(
     generation_tokens="llamacpp:tokens_predicted_total",
 )
 
-# llama-server enrichment metrics, pinned from the 2026-11-04 recon (build
-# dde879b). The spec_decode counters are tallied only when a request completes
-# (two mid-generation reads held steady while n_decode_total advanced), so they
-# back a lifetime MTP acceptance figure, not a live one.
+# llama-server enrichment metrics, pinned from a live capture on 2026-11-04
+# (build dde879b). The spec_decode counters are tallied only when a request
+# completes (two mid-generation reads held steady while n_decode_total advanced),
+# so they back a lifetime MTP acceptance figure, not a live one.
 _LLAMA_PEAK_TOKENS: Final = "llamacpp:n_tokens_max"
 _LLAMA_SPEC_DRAFT_TOKENS: Final = "llamacpp:spec_decode_num_draft_tokens_total"
 _LLAMA_SPEC_ACCEPTED: Final = "llamacpp:spec_decode_num_accepted_tokens_total"
@@ -585,8 +585,8 @@ _VLLM_NAMES = _MetricNames(
     kv_cache="vllm:kv_cache_usage_perc",
 )
 
-# vLLM enrichment metrics, pinned from the 2026-11-04 recon (0.32.0). The cache
-# capacity lives in cache_config_info's labels, not its value.
+# vLLM enrichment metrics, pinned from a live capture on 2026-11-04 (0.32.0). The
+# cache capacity lives in cache_config_info's labels, not its value.
 _VLLM_PREEMPTIONS: Final = "vllm:num_preemptions_total"
 _VLLM_QUEUE_SUM: Final = "vllm:request_queue_time_seconds_sum"
 _VLLM_QUEUE_COUNT: Final = "vllm:request_queue_time_seconds_count"

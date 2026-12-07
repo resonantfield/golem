@@ -2,9 +2,11 @@
 
 Required checks cover what Golem workers depend on: the served model and context length,
 plain chat, chat with thinking disabled per request (the finalize retry path), tool calling,
-and JSON-schema structured output with thinking on (the finalize path). Informational
-checks record the reasoning field name (``reasoning`` vs ``reasoning_content``, the
-client-breaking gate), the vLLM version, and the KV pool size.
+and JSON-schema structured output with thinking on (the engine feature behind the finalize
+path; this check sends the schema as ``response_format``, while Golem sends vLLM's
+``structured_outputs`` parameter). The checks also record the reasoning field name
+(``reasoning`` vs ``reasoning_content``; the Golem client reads either), the vLLM version,
+and the KV pool size.
 
 Writes ``smoke.json`` and raw responses under ``--out-dir/raw``. Exit status is 0 only if
 every required check passed. Stdlib only; run with ``python -I``.

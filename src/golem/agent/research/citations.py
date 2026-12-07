@@ -11,7 +11,8 @@ graph so they can be unit-tested in isolation:
   back out of a report and check them against the set (the integrity guard).
 - :func:`split_used_referenced` splits the set into the sources the report
   actually cited (used) and the rest it gathered but did not cite (referenced).
-  Only the cited half is rendered; the rest is dropped.
+  Only the cited half is rendered (the whole set when nothing was cited); the
+  rest is dropped.
 - :func:`strip_invalid_citations` removes any dangling marker the model still
   emitted after the one allowed repair, so the report never ships a citation that
   points nowhere.
@@ -162,8 +163,10 @@ def render_sources_section(sources: list[NumberedSource]) -> str:
     One flat list under ``## Sources``. The former "Additional sources consulted"
     group is gone: it collected every page any worker fetched whether or not it
     grounded a claim, which made an error page indistinguishable from a real
-    reference. Synthesis passes the cited set; the modelless fallback, which emits
-    no citation markers at all, passes everything it gathered.
+    reference. Synthesis passes the cited set, or the whole numbered set when no
+    citation survived (the model cited none, or the integrity guard stripped the
+    last marker); the modelless fallback, which emits no citation markers at all,
+    passes everything it gathered.
 
     Args:
         sources: The numbered sources to list.

@@ -1,7 +1,7 @@
 # The Python quality gate (`make check`: ruff lint, ruff format check, mypy
 # strict, pytest) on every pull request and on pushes to main. GitHub-hosted
-# runners only: never point this at a self-hosted runner once the repository is
-# public, since a fork's pull request would then run code on that machine.
+# runners only: never point this at a self-hosted runner, since in a public
+# repository a fork's pull request would then run code on that machine.
 name: check
 
 on:
@@ -24,8 +24,8 @@ jobs:
     # to select when requiring this check in a branch ruleset.
     name: make check
     runs-on: ubuntu-latest
-    # The default job timeout is 6 hours, so one hung test could burn 360 of the
-    # included minutes. A cached run takes about 1-2 minutes.
+    # The default job timeout is 6 hours; cap it so one hung test cannot hold a
+    # runner that long. A cached run takes about 1-2 minutes.
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

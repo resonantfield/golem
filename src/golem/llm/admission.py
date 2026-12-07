@@ -4,9 +4,12 @@ The research topology routes every supervisor and worker LLM call through an
 :class:`AdmissionRouter` instead of calling a backend client directly. The
 admission router does three things the bare :class:`~golem.llm.router.ModelRouter`
 does not: it places a call on a healthy backend chosen by role priority, it
-admits the call against a per-backend slot pool so concurrency never exceeds what
-each backend can serve, and it fails over to the next candidate when a live call
-reveals a backend is unreachable.
+admits the call against a per-backend slot pool so one research topology's calls
+never exceed each backend's configured ``slots``, and it fails over to the next
+candidate when a live call reveals a backend is unreachable. Each research
+topology builds its own router and so its own pool, and Quick (react) calls do
+not pass through this layer, so calls from another topology are not counted
+against these slots.
 
 A slot is one in-flight LLM call. It is held only for the duration of the call
 and released between calls, so worker conversation state never occupies a slot.
@@ -64,8 +67,9 @@ class AdmissionRouter:
         role_backends: Resolved role-to-backends mapping. ``supervisor`` is a
             one-element list; ``worker`` is a priority-ordered list. Every name
             must be known to ``router``.
-        max_call_retries: Total call attempts a single :meth:`chat` makes before
-            raising :class:`BackendsExhaustedError` on repeated reachability failures.
+        max_call_retries: Total call attempts a single :meth:`chat` makes, the
+            first included, before raising :class:`BackendsExhaustedError` on
+            repeated reachability failures, call timeouts, or stream stalls.
         supervisor_stall_timeout_seconds: Liveness bound passed to the client on
             supervisor-role calls so they stream and abort on silence; worker-role
             calls pass ``None`` and stay non-streaming.
@@ -228,7 +232,8 @@ class AdmissionRouter:
 
         Raises:
             DeadlineExceededError: If no slot is acquired before the deadline.
-            BackendsExhaustedError: If reachability failures use up the retry budget.
+            BackendsExhaustedError: If reachability failures, call timeouts, or
+                stream stalls use up the retry budget.
             LLMClientError: If a reachable backend returns an error; this is the
                 caller's concern and is not retried.
         """
@@ -353,7 +358,7 @@ class AdmissionRouter:
             )
 
     def _raise_exhausted(self, role: Role, name: str, exc: Exception, attempts: int) -> NoReturn:
-        """Log the underlying transport cause and raise BackendsExhaustedError.
+        """Log the underlying cause and raise BackendsExhaustedError.
 
         The give-up records the underlying error (type, message, traceback, and
         HTTP status if the wrapper carries one) before wrapping it, so the cause
@@ -363,7 +368,8 @@ class AdmissionRouter:
         Args:
             role: The call's role.
             name: The last backend attempted.
-            exc: The underlying transport error.
+            exc: The underlying failure: a transport error, a call timeout, or
+                a stream stall.
             attempts: The number of attempts made.
 
         Raises:

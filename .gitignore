@@ -1,4 +1,9 @@
-docs/
+# docs/ also holds private specs and recons; only the public docs are tracked.
+# docs/* (not docs/) so the negations below can re-include files inside it.
+docs/*
+!docs/architecture.md
+!docs/configuration.md
+!docs/benchmarks/
 recon/
 
 # Byte-compiled / optimized
