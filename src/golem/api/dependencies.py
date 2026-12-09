@@ -13,6 +13,7 @@ from typing import Any
 
 from fastapi import FastAPI, HTTPException
 
+from golem import __version__
 from golem.agent.graph import build_react_graph
 from golem.agent.research.graph import build_research_graph
 from golem.config import (
@@ -30,6 +31,7 @@ from golem.llm.client import LLMClient
 from golem.llm.router import ModelRouter
 from golem.tools.external import ExternalTool
 from golem.tools.registry import ToolRegistry
+from golem.tracing import EndpointCheck, TracingRuntime, build_tracing
 
 logger = logging.getLogger(__name__)
 
@@ -60,12 +62,15 @@ async def setup_dependencies(
     *,
     config_source: ConfigSource | None = None,
     probe_factory: Callable[[str], BackendProbe] = build_probe,
+    tracing: TracingRuntime | None = None,
+    config_sha256: str | None = None,
 ) -> None:
     """Create and store all shared resources on ``app.state``.
 
     Creates ``LLMClient`` instances, a ``ModelRouter``, a ``ToolRegistry``
     from the tools manifest, a ``HealthMonitor``, and compiled graphs for every
-    topology with a supported builder (``"react"`` or ``"research"``).
+    topology with a supported builder (``"react"`` or ``"research"``), and the
+    tracing runtime.
 
     Args:
         app: The FastAPI application instance.
@@ -78,6 +83,12 @@ async def setup_dependencies(
         probe_factory: Builds the health-probe strategy for a backend's
             ``server_type``; defaults to the real registry. Tests inject a
             no-network strategy here.
+        tracing: A pre-built tracing runtime to use instead of building one
+            from ``config.observability.tracing``. Tests inject one with an
+            in-memory exporter. An injected runtime is not endpoint-checked
+            here.
+        config_sha256: SHA-256 of the golem.yaml bytes, recorded in trace
+            metadata. ``None`` when the config was not loaded from a file.
     """
     if config is None:
         config_source = describe_config_source(yaml_path)
@@ -154,6 +165,16 @@ async def setup_dependencies(
     await monitor.check_all()
     health_task = asyncio.create_task(monitor.run_periodic())
 
+    # The tracing runtime is per process, like the monitor and the admission
+    # slot counts; the deployment runs one uvicorn worker. The endpoint check
+    # runs in the background: startup never waits on the trace store or fails
+    # because of it.
+    tracing_check_task: asyncio.Task[EndpointCheck] | None = None
+    if tracing is None:
+        tracing = build_tracing(config.observability.tracing, service_version=__version__)
+        if tracing.available:
+            tracing_check_task = asyncio.create_task(tracing.check_endpoint())
+
     app.state.golem_config = config
     app.state.config_source = config_source
     app.state.router = router
@@ -162,10 +183,13 @@ async def setup_dependencies(
     app.state.clients = clients
     app.state.health_monitor = monitor
     app.state.health_task = health_task
+    app.state.tracing = tracing
+    app.state.tracing_check_task = tracing_check_task
+    app.state.config_sha256 = config_sha256
 
 
 async def teardown_dependencies(app: FastAPI) -> None:
-    """Cancel the health monitor task and close all HTTP client connections.
+    """Cancel the background tasks, close the HTTP clients and shut tracing down.
 
     Args:
         app: The FastAPI application instance.
@@ -180,6 +204,17 @@ async def teardown_dependencies(app: FastAPI) -> None:
     for name, client in clients.items():
         await client.close()
         logger.info("Closed LLM client", extra={"backend": name})
+
+    check_task: asyncio.Task[EndpointCheck] | None = getattr(app.state, "tracing_check_task", None)
+    if check_task is not None and not check_task.done():
+        check_task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await check_task
+    tracing: TracingRuntime | None = getattr(app.state, "tracing", None)
+    if tracing is not None:
+        # Off the event loop: the flush blocks for up to its timeout when the
+        # trace store is unreachable.
+        await asyncio.to_thread(tracing.shutdown)
 
 
 def get_graph(app: FastAPI, model_name: str) -> Any:  # noqa: ANN401 -- compiled LangGraph type is not exported from the public API

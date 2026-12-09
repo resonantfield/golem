@@ -29,6 +29,7 @@ on a follow-up request so the run carries the prior report forward.
 
 import asyncio
 import logging
+from collections import Counter
 from collections.abc import Callable, Coroutine, Iterable
 from typing import Any
 
@@ -39,6 +40,7 @@ from langgraph.types import StreamWriter
 from pydantic import TypeAdapter, ValidationError
 from uuid_utils import uuid7
 
+from golem import tracing
 from golem.agent.research.citations import (
     NumberedSource,
     build_numbered_sources,
@@ -88,6 +90,7 @@ from golem.llm.models import TokenUsage
 from golem.status import StatusEmitter, StreamingStatusEmitter
 from golem.tools.provenance import SourceOrigin
 from golem.tools.registry import ToolRegistry
+from golem.tracing import SpanAttributes
 from golem.urls import extract_urls
 
 logger = logging.getLogger(__name__)
@@ -422,9 +425,10 @@ async def _decide[DecisionT](
         the initial parse and the single repair failed; ``calls`` is the number of
         supervisor LLM calls made (1 or 2); ``tokens`` is their summed token usage.
     """
-    ai_message, usage = await admission.chat(
-        "supervisor", list(messages), deadline=deadline, max_tokens=max_tokens
-    )
+    with tracing.labels(phase="decide"):
+        ai_message, usage = await admission.chat(
+            "supervisor", list(messages), deadline=deadline, max_tokens=max_tokens
+        )
     total_tokens = usage.total_tokens
     text = _message_text(ai_message)
     try:
@@ -440,13 +444,14 @@ async def _decide[DecisionT](
         AIMessage(content=text),
         HumanMessage(content=_SUPERVISOR_REPAIR_INSTRUCTION),
     ]
-    ai_repair, usage_repair = await admission.chat(
-        "supervisor",
-        repair_messages,
-        deadline=deadline,
-        temperature=0.0,
-        max_tokens=repair_max_tokens,
-    )
+    with tracing.labels(phase="decide_repair"):
+        ai_repair, usage_repair = await admission.chat(
+            "supervisor",
+            repair_messages,
+            deadline=deadline,
+            temperature=0.0,
+            max_tokens=repair_max_tokens,
+        )
     total_tokens += usage_repair.total_tokens
     repair_text = _message_text(ai_repair)
     try:
@@ -490,6 +495,7 @@ async def decompose(
     """
     await emitter.emit("thinking", "Deciding whether to answer directly or plan research.")
     query = _latest_query(state["messages"])
+    tracing.set_attributes({SpanAttributes.INPUT_VALUE: query})
     messages = decompose_messages(
         query,
         state["golem_md"],
@@ -514,6 +520,12 @@ async def decompose(
         # Contain a transport/admission failure the way run_worker does: degrade
         # to a direct fallback answer rather than propagating and killing the run.
         _log_step_degraded("decompose", exc, state["round"])
+        tracing.set_attributes(
+            {
+                "golem.decision": "transport_fallback",
+                SpanAttributes.OUTPUT_VALUE: _DECOMPOSE_TRANSPORT_FALLBACK,
+            }
+        )
         return {
             "plan": None,
             "direct": True,
@@ -524,14 +536,30 @@ async def decompose(
 
     if decision is None:
         logger.warning("decompose could not be parsed; degrading to a direct answer")
+        tracing.set_attributes(
+            {"golem.decision": "parse_fallback", SpanAttributes.OUTPUT_VALUE: _DECOMPOSE_FALLBACK}
+        )
         return {"plan": None, "direct": True, "report": _DECOMPOSE_FALLBACK, "budget_usage": usage}
     if isinstance(decision, DirectAnswer):
         await emitter.emit("speaking", "Answering directly; no research needed.")
+        tracing.set_attributes(
+            {"golem.decision": "answer", SpanAttributes.OUTPUT_VALUE: decision.answer}
+        )
         return {"plan": None, "direct": True, "report": decision.answer, "budget_usage": usage}
 
     subtasks = _cap_subtasks(decision.subtasks, limits.max_workers)
     plan = ResearchPlan(plan=decision.plan, subtasks=subtasks)
     await emitter.emit("delegating", f"Planned {len(subtasks)} subtask(s).")
+    if tracing.is_active():
+        tracing.set_attributes(
+            {
+                "golem.decision": "plan",
+                "golem.plan.subtasks": len(subtasks),
+                "golem.plan.trimmed": len(subtasks) < len(decision.subtasks),
+                SpanAttributes.OUTPUT_VALUE: plan.model_dump_json(),
+                SpanAttributes.OUTPUT_MIME_TYPE: tracing.JSON_MIME_TYPE,
+            }
+        )
     return {"plan": plan, "budget_usage": usage}
 
 
@@ -596,7 +624,13 @@ async def run_round(
         )
         for subtask, subtask_id in dispatched
     ]
-    results = await asyncio.gather(*tasks, return_exceptions=True)
+    tracing.set_attributes(
+        {"golem.round.number": round_no, "golem.round.subtasks": len(dispatched)}
+    )
+    # The label must be active when gather creates the worker tasks, so every
+    # span beneath a worker carries its round.
+    with tracing.labels(round_number=round_no):
+        results = await asyncio.gather(*tasks, return_exceptions=True)
 
     findings: list[Finding] = []
     for (subtask, subtask_id), result in zip(dispatched, results, strict=True):
@@ -636,11 +670,37 @@ async def run_round(
         },
     )
 
+    if tracing.is_active():
+        counts = Counter(finding.status for finding in findings)
+        tracing.set_attributes(
+            {f"golem.round.findings.{status.value}": counts[status] for status in FindingStatus}
+        )
     census = _finding_census(findings)
     summary = f"Round {round_no} complete: {len(findings)} finding(s)"
     summary = f"{summary}, {census}." if census else f"{summary}."
     await emitter.emit("synthesizing", summary)
     return {"findings": findings, "round": round_no}
+
+
+def _trace_assess_stop(
+    stop_reason: str, *, guard: str | None = None, decision: str | None = None
+) -> None:
+    """Record a limit stop on the ``research.assess`` span. No-op when untraced.
+
+    Args:
+        stop_reason: The stop reason stored in state.
+        guard: Which hard guard fired, when one did.
+        decision: The decision value, when the stop came from the assess call
+            itself failing instead of a guard.
+    """
+    tracing.set_attributes(
+        {
+            "golem.assess.guard": guard,
+            "golem.decision": decision,
+            "golem.stopped_on_limit": True,
+            "golem.stop_reason": stop_reason,
+        }
+    )
 
 
 async def assess(
@@ -674,10 +734,12 @@ async def assess(
     """
     if state["round"] >= limits.max_rounds:
         await emitter.emit("synthesizing", f"Round cap ({limits.max_rounds}) reached.")
+        _trace_assess_stop(_STOP_ROUND_CAP, guard="round_cap")
         return {"plan": None, "stopped_on_limit": True, "stop_reason": _STOP_ROUND_CAP}
     remaining = state["deadline"] - asyncio.get_running_loop().time()
     if remaining <= 0:
         await emitter.emit("synthesizing", "Wall-clock deadline reached; synthesizing.")
+        _trace_assess_stop(_STOP_DEADLINE, guard="deadline")
         return {"plan": None, "stopped_on_limit": True, "stop_reason": _STOP_DEADLINE}
     if remaining < _DISPATCH_FLOOR_SECONDS:
         # Too little wall clock left to finish another round; do not dispatch
@@ -687,9 +749,11 @@ async def assess(
             f"Under {int(_DISPATCH_FLOOR_SECONDS)}s of wall clock remaining; "
             "synthesizing instead of another round.",
         )
+        _trace_assess_stop(_STOP_LOW_CLOCK, guard="dispatch_floor")
         return {"plan": None, "stopped_on_limit": True, "stop_reason": _STOP_LOW_CLOCK}
     if _supervisor_budget_spent(state["budget_usage"], limits.supervisor):
         await emitter.emit("synthesizing", "Supervisor budget spent; synthesizing.")
+        _trace_assess_stop(_STOP_BUDGET, guard="supervisor_budget")
         return {"plan": None, "stopped_on_limit": True, "stop_reason": _STOP_BUDGET}
 
     await emitter.emit("thinking", "Assessing the findings gathered so far.")
@@ -716,12 +780,14 @@ async def assess(
         # limit flag set. An assess failure costs one planning round, never the
         # run; the flag drives the continuation offer.
         _log_step_degraded("assess", exc, state["round"])
+        _trace_assess_stop(_STOP_STEP_FAILURE, decision="transport_failure")
         return {"plan": None, "stopped_on_limit": True, "stop_reason": _STOP_STEP_FAILURE}
     usage = _add_supervisor_usage(state["budget_usage"], calls, tokens)
 
     if isinstance(decision, ContinueResearch):
         subtasks = _cap_subtasks(decision.subtasks, limits.max_workers)
         await emitter.emit("delegating", f"Continuing research with {len(subtasks)} subtask(s).")
+        tracing.set_attributes({"golem.decision": "continue", "golem.stopped_on_limit": False})
         return {"plan": ResearchPlan(plan=decision.plan, subtasks=subtasks), "budget_usage": usage}
 
     # FinishResearch, or an unparseable decision (after the one repair): bias to
@@ -729,6 +795,12 @@ async def assess(
     # stop, so it does not set stopped_on_limit: the run completed its rounds and a
     # garbled assess reply is not a reason to offer continuation.
     await emitter.emit("synthesizing", "Findings are sufficient; synthesizing.")
+    tracing.set_attributes(
+        {
+            "golem.decision": "unparseable" if decision is None else "done",
+            "golem.stopped_on_limit": False,
+        }
+    )
     return {"plan": None, "budget_usage": usage}
 
 
@@ -827,9 +899,12 @@ async def _synthesize_with_retry(
     last_exc: Exception | None = None
     for attempt in (1, 2):
         try:
-            ai_message, usage = await _synthesis_call_with_heartbeat(
-                admission, emitter, messages, max_tokens=_SYNTHESIZE_MAX_TOKENS
-            )
+            # The label must be active when the heartbeat creates the call's
+            # task, so it wraps this outermost await.
+            with tracing.labels(phase="synthesis"):
+                ai_message, usage = await _synthesis_call_with_heartbeat(
+                    admission, emitter, messages, max_tokens=_SYNTHESIZE_MAX_TOKENS
+                )
             return ai_message, usage, attempt
         except (BackendsExhaustedError, DeadlineExceededError, LLMClientError) as exc:
             last_exc = exc
@@ -932,6 +1007,18 @@ async def synthesize(
         # Both attempts failed: degrade to a modelless terminal report. No model
         # tokens were produced, so the supervisor budget is unchanged.
         report = _build_modelless_report(findings, numbered)
+        tracing.set_attributes(
+            {
+                "golem.synthesis.modelless": True,
+                "golem.citations.numbered": len(numbered),
+                "golem.citations.cited": 0,
+                "golem.citations.repaired": False,
+                "golem.citations.stripped": 0,
+                # The modelless report always ends with the offer.
+                "golem.continuation_offered": True,
+                SpanAttributes.OUTPUT_VALUE: report,
+            }
+        )
         return {
             "report": report,
             "messages": [AIMessage(content=report)],
@@ -946,6 +1033,8 @@ async def synthesize(
     # marker that still dangles so the report never ships a dead citation. The
     # repair call is itself contained: a failure there degrades to stripping, not
     # a raise.
+    repaired = False
+    stripped = 0
     invalid = find_invalid_citations(report, valid)
     if invalid:
         logger.warning(
@@ -954,13 +1043,15 @@ async def synthesize(
         )
         repair_messages = synthesize_repair_messages(messages, report, invalid, valid)
         try:
-            repair_message, repair_usage = await _synthesis_call_with_heartbeat(
-                admission,
-                emitter,
-                repair_messages,
-                temperature=0.0,
-                max_tokens=_SYNTHESIZE_MAX_TOKENS,
-            )
+            with tracing.labels(phase="citation_repair"):
+                repair_message, repair_usage = await _synthesis_call_with_heartbeat(
+                    admission,
+                    emitter,
+                    repair_messages,
+                    temperature=0.0,
+                    max_tokens=_SYNTHESIZE_MAX_TOKENS,
+                )
+            repaired = True
             report = _message_text(repair_message)
             calls += 1
             tokens += repair_usage.total_tokens
@@ -969,8 +1060,10 @@ async def synthesize(
                 "citation repair call failed; stripping dangling markers instead",
                 extra={"error_type": type(exc).__name__},
             )
-        if find_invalid_citations(report, valid):
+        still_invalid = find_invalid_citations(report, valid)
+        if still_invalid:
             logger.warning("citations still unresolved after repair; stripping dangling markers")
+            stripped = len(still_invalid)
             report = strip_invalid_citations(report, valid)
 
     # Only the cited half is rendered: a gathered-but-uncited page backed no
@@ -987,6 +1080,17 @@ async def synthesize(
         reason = state.get("stop_reason") or _STOP_ROUND_CAP
         report = f"{report}\n\n{_continuation_offer(reason)}"
 
+    tracing.set_attributes(
+        {
+            "golem.synthesis.modelless": False,
+            "golem.citations.numbered": len(numbered),
+            "golem.citations.cited": len(used),
+            "golem.citations.repaired": repaired,
+            "golem.citations.stripped": stripped,
+            "golem.continuation_offered": bool(state["stopped_on_limit"]),
+            SpanAttributes.OUTPUT_VALUE: report,
+        }
+    )
     usage = _add_supervisor_usage(state["budget_usage"], calls, tokens)
     return {"report": report, "messages": [AIMessage(content=report)], "budget_usage": usage}
 
@@ -998,6 +1102,7 @@ async def finalize_direct(
 ) -> dict[str, Any]:  # noqa: ANN401 -- LangGraph partial-state update
     """Return the direct answer (stored in ``report``) as the final message."""
     await emitter.emit("speaking", "Returning the direct answer.")
+    tracing.set_attributes({SpanAttributes.OUTPUT_VALUE: state["report"] or ""})
     return {"messages": [AIMessage(content=state["report"] or "")]}
 
 
@@ -1080,24 +1185,29 @@ def build_research_graph(
 
     async def decompose_node(state: ResearchState, writer: StreamWriter) -> dict[str, Any]:  # noqa: ANN401
         emitter = _supervisor_emitter(writer, state["correlation_id"])
-        return await decompose(state, admission=admission, limits=limits, emitter=emitter)
+        with tracing.span("research.decompose", kind=tracing.CHAIN):
+            return await decompose(state, admission=admission, limits=limits, emitter=emitter)
 
     async def run_round_node(state: ResearchState, writer: StreamWriter) -> dict[str, Any]:  # noqa: ANN401
-        return await run_round(
-            state, worker=worker, admission=admission, writer=writer, limits=limits
-        )
+        with tracing.span("research.run_round", kind=tracing.CHAIN):
+            return await run_round(
+                state, worker=worker, admission=admission, writer=writer, limits=limits
+            )
 
     async def assess_node(state: ResearchState, writer: StreamWriter) -> dict[str, Any]:  # noqa: ANN401
         emitter = _supervisor_emitter(writer, state["correlation_id"])
-        return await assess(state, admission=admission, limits=limits, emitter=emitter)
+        with tracing.span("research.assess", kind=tracing.CHAIN):
+            return await assess(state, admission=admission, limits=limits, emitter=emitter)
 
     async def synthesize_node(state: ResearchState, writer: StreamWriter) -> dict[str, Any]:  # noqa: ANN401
         emitter = _supervisor_emitter(writer, state["correlation_id"])
-        return await synthesize(state, admission=admission, emitter=emitter)
+        with tracing.span("research.synthesize", kind=tracing.CHAIN):
+            return await synthesize(state, admission=admission, emitter=emitter)
 
     async def finalize_direct_node(state: ResearchState, writer: StreamWriter) -> dict[str, Any]:  # noqa: ANN401
         emitter = _supervisor_emitter(writer, state["correlation_id"])
-        return await finalize_direct(state, emitter=emitter)
+        with tracing.span("research.finalize_direct", kind=tracing.CHAIN):
+            return await finalize_direct(state, emitter=emitter)
 
     workflow = StateGraph(ResearchState)
     workflow.add_node("decompose", decompose_node)

@@ -10,10 +10,11 @@ from pathlib import Path
 from typing import Any
 
 import structlog
-from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import HTMLResponse, StreamingResponse
+from fastapi import FastAPI, HTTPException, Request, Response
+from fastapi.responses import HTMLResponse, PlainTextResponse, RedirectResponse, StreamingResponse
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, SystemMessage
 
+from golem import tracing
 from golem.agent.prompts import resolve_golem_md
 from golem.agent.research.graph import parse_continuation, research_recursion_limit
 from golem.agent.state import BudgetUsage
@@ -23,10 +24,19 @@ from golem.api.models import (
     ChatCompletionRequest,
     ChatCompletionResponse,
     CompletionUsage,
+    GolemRunSummary,
     HealthResponse,
     ModelObject,
+    TracedChatCompletionResponse,
 )
-from golem.api.status_page import render_status_page
+from golem.api.run_trace import (
+    config_sha256,
+    request_attributes,
+    summarize_run,
+    summary_attributes,
+    usage_attributes,
+)
+from golem.api.status_page import TracingStatus, render_status_page
 from golem.api.streaming import (
     CompletionEnvelope,
     format_done,
@@ -35,6 +45,7 @@ from golem.api.streaming import (
     format_usage_chunk,
     neutralize_reasoning_tags,
 )
+from golem.api.tracing_middleware import TracingMiddleware
 from golem.config import (
     ConfigSource,
     GolemConfig,
@@ -47,6 +58,7 @@ from golem.llm.usage import UsageTally, activate_usage_tally, deactivate_usage_t
 from golem.logging_config import configure_logging
 from golem.status import StatusEvent, current_correlation_id, new_correlation_id
 from golem.tools.provenance import activate, deactivate
+from golem.tracing import TraceMode, TracingRuntime
 from golem.urls import extract_urls
 
 logger = logging.getLogger(__name__)
@@ -186,13 +198,16 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     """
     yaml_path = Path("golem.yaml")
     config_source = describe_config_source(yaml_path)
+    config_digest = config_sha256(yaml_path)
     config = load_config(yaml_path)
     configure_logging(
         config.log_level,
         log_format=config.log_format,
         third_party_level=config.log_third_party_level,
     )
-    await setup_dependencies(app, config=config, config_source=config_source)
+    await setup_dependencies(
+        app, config=config, config_source=config_source, config_sha256=config_digest
+    )
     logger.info("Golem startup complete")
     yield
     await teardown_dependencies(app)
@@ -251,6 +266,10 @@ def create_app(config: GolemConfig | None = None) -> FastAPI:
     else:
         app = FastAPI(title="Golem", lifespan=lifespan)
 
+    # Starlette runs the middleware added last outermost. The tracing middleware
+    # must run inside the correlation-id one, so the correlation id is already
+    # bound when the root span is opened.
+    app.add_middleware(TracingMiddleware)
     app.add_middleware(CorrelationIdMiddleware)
 
     # -------------------------------------------------------------------------
@@ -290,6 +309,8 @@ def create_app(config: GolemConfig | None = None) -> FastAPI:
         monitor: HealthMonitor | None = getattr(request.app.state, "health_monitor", None)
         config: GolemConfig | None = getattr(request.app.state, "golem_config", None)
         config_source: ConfigSource | None = getattr(request.app.state, "config_source", None)
+        runtime: TracingRuntime | None = getattr(request.app.state, "tracing", None)
+        tracing_status = TracingStatus.from_runtime(runtime) if runtime is not None else None
         now = datetime.now(UTC)
         if monitor is None:
             body = render_status_page(
@@ -299,6 +320,7 @@ def create_app(config: GolemConfig | None = None) -> FastAPI:
                 now=now,
                 config=config,
                 config_source=config_source,
+                tracing=tracing_status,
             )
         else:
             body = render_status_page(
@@ -309,8 +331,48 @@ def create_app(config: GolemConfig | None = None) -> FastAPI:
                 supervisor_backends=_supervisor_backends(request.app),
                 config=config,
                 config_source=config_source,
+                tracing=tracing_status,
             )
         return HTMLResponse(body)
+
+    # -------------------------------------------------------------------------
+    # Tracing switch (the status page's form buttons post here; no auth)
+    # -------------------------------------------------------------------------
+
+    def _switch_tracing(request: Request, *, enabled: bool) -> Response:
+        """Flip the runtime tracing switch and send the browser back to the page.
+
+        Args:
+            request: The request, for ``app.state``.
+            enabled: The new switch state.
+
+        Returns:
+            A 303 redirect to the status page, or 409 with a one-line reason
+            when no trace endpoint is configured.
+        """
+        runtime: TracingRuntime | None = getattr(request.app.state, "tracing", None)
+        if runtime is None or not runtime.available:
+            return PlainTextResponse(
+                "Tracing is not configured: set observability.tracing.endpoint in golem.yaml.",
+                status_code=409,
+            )
+        runtime.set_enabled(enabled)
+        logger.info("tracing switched on" if enabled else "tracing switched off")
+        if enabled:
+            # Held on app.state so the task is not garbage-collected mid-flight
+            # and teardown can cancel it.
+            request.app.state.tracing_check_task = asyncio.create_task(runtime.check_endpoint())
+        return RedirectResponse("/", status_code=303)
+
+    @app.post("/tracing/on", include_in_schema=False)
+    async def tracing_on(request: Request) -> Response:
+        """Turn tracing on until the next restart, then redirect to the status page."""
+        return _switch_tracing(request, enabled=True)
+
+    @app.post("/tracing/off", include_in_schema=False)
+    async def tracing_off(request: Request) -> Response:
+        """Turn tracing off until the next restart, then redirect to the status page."""
+        return _switch_tracing(request, enabled=False)
 
     # -------------------------------------------------------------------------
     # Models
@@ -349,11 +411,13 @@ def create_app(config: GolemConfig | None = None) -> FastAPI:
             ``StreamingResponse`` for SSE, or a ``ChatCompletionResponse``
             for blocking requests.
         """
+        started = time.perf_counter()
         cfg: GolemConfig = request.app.state.golem_config
 
         # Resolve model name: try the internal key first, then display_name.
         topology_key = _resolve_topology(cfg, body.model)
         topology = cfg.topologies[topology_key]
+        tracing.rename(tracing.REQUEST_SCOPE, f"golem.{topology_key}")
         graph = get_graph(request.app, topology_key)
 
         # Reuse the ID the middleware bound for logging so logs, agent state,
@@ -401,6 +465,20 @@ def create_app(config: GolemConfig | None = None) -> FastAPI:
             },
         )
 
+        if tracing.is_active():
+            tracing.annotate(
+                tracing.REQUEST_SCOPE,
+                request_attributes(
+                    cfg=cfg,
+                    topology_key=topology_key,
+                    request_messages=body.messages,
+                    stream=body.stream,
+                    thread_id=thread_id,
+                    monitor=getattr(request.app.state, "health_monitor", None),
+                    config_digest=getattr(request.app.state, "config_sha256", None),
+                ),
+            )
+
         completion_id = f"chatcmpl-{correlation_id}"
 
         if body.stream:
@@ -446,9 +524,16 @@ def create_app(config: GolemConfig | None = None) -> FastAPI:
             result = await graph.ainvoke(initial_state, config=config)
         finally:
             _log_request_usage(usage_tally, correlation_id=correlation_id, thread_id=thread_id)
+            if tracing.is_active():
+                tracing.annotate(tracing.REQUEST_SCOPE, usage_attributes(usage_tally))
             deactivate_usage_tally(usage_token)
             if react_token is not None:
                 deactivate(react_token)
+        # One summary feeds both the root span and the response block, so the
+        # two cannot disagree. Built only for a traced request.
+        run_summary = summarize_run(result) if tracing.is_active() else None
+        if run_summary is not None:
+            tracing.annotate(tracing.REQUEST_SCOPE, summary_attributes(run_summary))
         final_message = result["messages"][-1]
         content: str = final_message.content if hasattr(final_message, "content") else ""
         # Same neutralization the streaming path applies in format_token, so
@@ -457,11 +542,38 @@ def create_app(config: GolemConfig | None = None) -> FastAPI:
 
         # Usage is always reported on a blocking response, as OpenAI does; there
         # is no opt-in for it (stream_options applies only to streaming).
+        choices = [ChatCompletionChoice(message={"role": "assistant", "content": content})]
+        usage = CompletionUsage.from_token_usage(usage_tally.snapshot())
+        trace_id = tracing.current_trace_id()
+        # Eval mode means the request was forced with x-golem-trace and traced.
+        # Only then does the response carry the run summary; every other
+        # response keeps the plain shape, so Open WebUI never sees the field.
+        if (
+            run_summary is not None
+            and trace_id is not None
+            and tracing.current_mode() is TraceMode.EVAL
+        ):
+            return TracedChatCompletionResponse(
+                id=completion_id,
+                model=body.model,
+                choices=choices,
+                usage=usage,
+                golem=GolemRunSummary(
+                    trace_id=trace_id,
+                    topology=topology_key,
+                    duration_ms=int((time.perf_counter() - started) * 1000),
+                    direct=run_summary.direct,
+                    rounds=run_summary.rounds,
+                    stop_reason=run_summary.stop_reason,
+                    stopped_on_limit=run_summary.stopped_on_limit,
+                    findings=run_summary.findings,
+                    usage=usage,
+                    llm_calls=usage_tally.llm_calls,
+                    calls_without_usage=usage_tally.calls_without_usage,
+                ),
+            )
         return ChatCompletionResponse(
-            id=completion_id,
-            model=body.model,
-            choices=[ChatCompletionChoice(message={"role": "assistant", "content": content})],
-            usage=CompletionUsage.from_token_usage(usage_tally.snapshot()),
+            id=completion_id, model=body.model, choices=choices, usage=usage
         )
 
     return app
@@ -641,23 +753,37 @@ async def _stream_graph(
                 saw_status = True
                 yield format_status_event(event)
         snapshot = await graph.aget_state(config)
+        if tracing.is_active():
+            tracing.annotate(
+                tracing.REQUEST_SCOPE, summary_attributes(summarize_run(snapshot.values))
+            )
         final = snapshot.values["messages"][-1]
         content: str = final.content if hasattr(final, "content") else ""
         if content:
             if saw_status:
                 yield format_token("\n\n---\n\n")
             yield format_token(content)
+    except (asyncio.CancelledError, GeneratorExit):
+        # A client disconnect ends this generator early: by cancellation of the
+        # response task, or by closing the generator. Mark the trace and let it
+        # propagate. Work still in flight ends later and joins the same trace.
+        tracing.annotate(tracing.REQUEST_SCOPE, {"golem.client_disconnected": True})
+        raise
     except Exception as exc:  # noqa: BLE001 -- errors must not crash the SSE stream
         logger.exception(
             "Graph execution error during streaming",
             exc_info=exc,
             extra={"correlation_id": correlation_id},
         )
+        # Swallowed here, so it never reaches the root span's own block.
+        tracing.record_exception(exc, scope=tracing.REQUEST_SCOPE)
     finally:
         # Logged here, not after the finally: a client disconnect cancels this
         # generator, skipping everything below, so the log is the only record of
         # what a cancelled run consumed.
         _log_request_usage(usage_tally, correlation_id=correlation_id, thread_id=thread_id)
+        if tracing.is_active():
+            tracing.annotate(tracing.REQUEST_SCOPE, usage_attributes(usage_tally))
         deactivate_usage_tally(usage_token)
         if token is not None:
             deactivate(token)

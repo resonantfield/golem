@@ -37,6 +37,7 @@ from langgraph.managed import RemainingSteps
 from langgraph.types import StreamWriter
 from pydantic import ValidationError
 
+from golem import tracing
 from golem.agent.nodes import execute_tools
 from golem.agent.prompts import (
     FINALIZE_DRAFT_GUIDANCE,
@@ -64,6 +65,7 @@ from golem.llm.models import TokenUsage, ToolSchema
 from golem.status import StatusEmitter, StreamingStatusEmitter
 from golem.tools.provenance import activate, deactivate
 from golem.tools.registry import ToolRegistry
+from golem.tracing import SpanAttributes
 
 logger = logging.getLogger(__name__)
 
@@ -408,13 +410,15 @@ async def call_worker_model(
         messages.append(HumanMessage(content=f"{_NUDGE_PREFIX}{nudge}"))
 
     await emitter.emit("thinking", "Researching the subtask...")
-    ai_message, token_usage = await admission.chat(
-        "worker",
-        messages,
-        tools=tool_schemas,
-        deadline=deadline,
-        max_tokens=max_tokens,
-    )
+    tracing.set_attributes({"golem.worker.nudged": nudge is not None})
+    with tracing.labels(phase="worker_turn"):
+        ai_message, token_usage = await admission.chat(
+            "worker",
+            messages,
+            tools=tool_schemas,
+            deadline=deadline,
+            max_tokens=max_tokens,
+        )
 
     if stream_thinking:
         reasoning = ai_message.additional_kwargs.get("reasoning_content")
@@ -487,31 +491,34 @@ def build_research_worker(
         configurable: dict[str, Any] = config.get("configurable") or {}
         deadline: float = configurable["deadline"]
         emitter = _worker_emitter(writer, config, state.get("correlation_id", "unknown"))
-        try:
-            return await call_worker_model(
-                state,
-                admission=admission,
-                tool_schemas=tool_schemas,
-                emitter=emitter,
-                deadline=deadline,
-                stream_thinking=stream_thinking,
-                nudge=_nudge_for(state["budget_usage"], worker_limits),
-                max_tokens=worker_turn_max_tokens,
-            )
-        except (BackendsExhaustedError, DeadlineExceededError, LLMClientError) as exc:
-            # Contain a loop-call failure: end the loop with what we have (the
-            # accumulated transcript and sources) so run_worker can finalize or
-            # salvage. Never propagate, so gathered sources are not lost. The
-            # loop_error flag lets the router attribute the stop correctly.
-            logger.warning(
-                "worker loop call failed; ending loop for finalize",
-                extra={
-                    "correlation_id": state.get("correlation_id", "unknown"),
-                    "error_type": type(exc).__name__,
-                },
-                exc_info=exc,
-            )
-            return {"messages": [], "status_updates": [], "loop_error": True}
+        with tracing.span("worker.agent", kind=tracing.CHAIN):
+            try:
+                return await call_worker_model(
+                    state,
+                    admission=admission,
+                    tool_schemas=tool_schemas,
+                    emitter=emitter,
+                    deadline=deadline,
+                    stream_thinking=stream_thinking,
+                    nudge=_nudge_for(state["budget_usage"], worker_limits),
+                    max_tokens=worker_turn_max_tokens,
+                )
+            except (BackendsExhaustedError, DeadlineExceededError, LLMClientError) as exc:
+                # Contain a loop-call failure: end the loop with what we have (the
+                # accumulated transcript and sources) so run_worker can finalize or
+                # salvage. Never propagate, so gathered sources are not lost. The
+                # loop_error flag lets the router attribute the stop correctly.
+                logger.warning(
+                    "worker loop call failed; ending loop for finalize",
+                    extra={
+                        "correlation_id": state.get("correlation_id", "unknown"),
+                        "error_type": type(exc).__name__,
+                    },
+                    exc_info=exc,
+                )
+                # Contained here, so the span helper never sees it leave.
+                tracing.record_exception(exc)
+                return {"messages": [], "status_updates": [], "loop_error": True}
 
     async def worker_tools_node(
         state: WorkerState,
@@ -519,7 +526,10 @@ def build_research_worker(
         writer: StreamWriter,
     ) -> dict[str, Any]:  # noqa: ANN401
         emitter = _worker_emitter(writer, config, state.get("correlation_id", "unknown"))
-        return await execute_tools(state, registry=registry, emitter=emitter, limits=worker_limits)
+        with tracing.span("worker.tools", kind=tracing.CHAIN):
+            return await execute_tools(
+                state, registry=registry, emitter=emitter, limits=worker_limits
+            )
 
     def _remaining_low(state: WorkerState) -> bool:
         remaining = state.get("remaining_steps")
@@ -595,6 +605,10 @@ def build_research_worker(
     return workflow.compile()
 
 
+# The scope name run_worker registers its span under, for tracing.annotate.
+WORKER_SCOPE: Final = "worker"
+
+
 def _log_worker_stop(state: WorkerState, reason: str) -> None:
     """Emit the single loop-end telemetry event: why the worker stopped, plus usage.
 
@@ -616,6 +630,16 @@ def _log_worker_stop(state: WorkerState, reason: str) -> None:
             terminal_finish_reason = message.response_metadata.get("finish_reason")
             terminal_completion_tokens = message.response_metadata.get("completion_tokens")
             break
+    # The stop reason exists only here; the router that knows it runs beneath
+    # the worker span, so it reaches that span through the upward channel.
+    tracing.annotate(
+        WORKER_SCOPE,
+        {
+            "golem.worker.stop_reason": reason,
+            "golem.worker.terminal_finish_reason": terminal_finish_reason,
+            "golem.worker.terminal_completion_tokens": terminal_completion_tokens,
+        },
+    )
     logger.info(
         "worker stopping",
         extra={
@@ -933,20 +957,22 @@ async def _finalize(
         SystemMessage(content=_finalize_system_prompt(schema, draft_state)),
         *_trim_transcript(clean, _FINALIZE_TRANSCRIPT_CHAR_BUDGET),
     ]
+    phase = "finalize" if thinking else "finalize_salvage"
     for attempt in range(_FINALIZE_ATTEMPTS):
         try:
-            return await admission.chat(
-                "worker",
-                messages,
-                deadline=deadline,
-                temperature=settings.temperature,
-                max_tokens=settings.max_tokens,
-                structured_output=schema,
-                top_p=settings.top_p,
-                top_k=settings.top_k,
-                presence_penalty=settings.presence_penalty,
-                thinking=thinking,
-            )
+            with tracing.labels(phase=phase):
+                return await admission.chat(
+                    "worker",
+                    messages,
+                    deadline=deadline,
+                    temperature=settings.temperature,
+                    max_tokens=settings.max_tokens,
+                    structured_output=schema,
+                    top_p=settings.top_p,
+                    top_k=settings.top_k,
+                    presence_penalty=settings.presence_penalty,
+                    thinking=thinking,
+                )
         except (BackendsExhaustedError, DeadlineExceededError, LLMClientError) as exc:
             if attempt + 1 >= _FINALIZE_ATTEMPTS:
                 logger.warning(
@@ -1028,7 +1054,27 @@ def _classify_attempt(
             "draft_state": draft_state.value,
         },
     )
+    tracing.add_event(
+        "finalize_attempt",
+        {
+            "attempt": attempt,
+            "outcome": outcome.value,
+            "parse_path": parse_path,
+            "content_chars": len(result.content.strip()),
+        },
+    )
     return _FinalizeAttempt(result=result, outcome=outcome, parse_path=parse_path)
+
+
+def _trace_resolution(resolution: str) -> None:
+    """Record how the finalize flow resolved on the ``worker.finalize`` span.
+
+    Args:
+        resolution: ``ok``, ``forced_no_salvage``, ``salvaged``,
+            ``stub_longer_kept``, ``stub_first_kept``, ``first_kept``,
+            ``salvage_transport_failure`` or ``transport_failure``.
+    """
+    tracing.set_attributes({"golem.finalize.resolution": resolution})
 
 
 async def _finalize_with_salvage(
@@ -1074,13 +1120,16 @@ async def _finalize_with_salvage(
         thinking=True,
     )
     if first_response is None:
+        _trace_resolution("transport_failure")
         return None
     first = _classify_attempt(
         first_response, attempt=1, settings=settings, draft_state=draft_state
     )
     if first.outcome is FinalizeOutcome.OK:
+        _trace_resolution("ok")
         return _FinalizeFlow(result=first.result, forced=False, salvage=None)
     if not settings.salvage_retry:
+        _trace_resolution("forced_no_salvage")
         return _FinalizeFlow(result=first.result, forced=True, salvage=None)
 
     second_response = await _finalize(
@@ -1093,12 +1142,14 @@ async def _finalize_with_salvage(
     )
     if second_response is None:
         # The salvage call itself transport-failed; keep attempt 1's result.
+        _trace_resolution("salvage_transport_failure")
         return _FinalizeFlow(result=first.result, forced=True, salvage=None)
     second = _classify_attempt(
         second_response, attempt=2, settings=settings, draft_state=draft_state
     )
     salvage = (first.outcome, second.outcome)
     if second.outcome is FinalizeOutcome.OK:
+        _trace_resolution("salvaged")
         return _FinalizeFlow(result=second.result, forced=False, salvage=salvage)
     if second.outcome is FinalizeOutcome.STUB:
         longer = (
@@ -1106,8 +1157,10 @@ async def _finalize_with_salvage(
             if len(second.result.content.strip()) >= len(first.result.content.strip())
             else first.result
         )
+        _trace_resolution("stub_longer_kept" if longer is second.result else "stub_first_kept")
         return _FinalizeFlow(result=longer, forced=True, salvage=salvage)
     # REASONING_ONLY: nothing new; attempt 1's content (possibly empty) stands.
+    _trace_resolution("first_kept")
     return _FinalizeFlow(result=first.result, forced=True, salvage=salvage)
 
 
@@ -1219,22 +1272,49 @@ async def run_worker(
     Returns:
         The assembled :class:`Finding`.
     """
-    token = activate(user_urls)
-    try:
-        return await _run_worker_inner(
-            subtask,
-            subtask_id,
-            worker=worker,
-            admission=admission,
-            deadline=deadline,
-            correlation_id=correlation_id,
-            project_context=project_context,
-            status_writer=status_writer,
-            worker_max_llm_calls=worker_max_llm_calls,
-            finalize_settings=finalize_settings or FinalizeSettings(),
-        )
-    finally:
-        deactivate(token)
+    # The labels ride the worker span and every span the worker opens below
+    # it (as golem.subtask.id and golem.subtask.label): its loop turns, tool
+    # calls and finalize calls receive no subtask argument. An
+    # exception escaping here is recorded on the worker span before run_round
+    # turns it into an errored finding.
+    with (
+        tracing.labels(subtask_id=subtask_id, subtask_label=subtask.label),
+        tracing.span("research.worker", kind=tracing.AGENT, scope=WORKER_SCOPE) as sp,
+    ):
+        if sp is not None:
+            tracing.set_attributes(
+                {
+                    SpanAttributes.AGENT_NAME: f"Researcher:{subtask.label}",
+                    SpanAttributes.INPUT_VALUE: subtask.model_dump_json(),
+                    SpanAttributes.INPUT_MIME_TYPE: tracing.JSON_MIME_TYPE,
+                }
+            )
+        token = activate(user_urls)
+        try:
+            finding = await _run_worker_inner(
+                subtask,
+                subtask_id,
+                worker=worker,
+                admission=admission,
+                deadline=deadline,
+                correlation_id=correlation_id,
+                project_context=project_context,
+                status_writer=status_writer,
+                worker_max_llm_calls=worker_max_llm_calls,
+                finalize_settings=finalize_settings or FinalizeSettings(),
+            )
+        finally:
+            deactivate(token)
+        if sp is not None:
+            tracing.set_attributes(
+                {
+                    SpanAttributes.OUTPUT_VALUE: finding.content,
+                    "golem.finding.status": finding.status.value,
+                    "golem.finding.sources": len(finding.sources),
+                    "golem.finding.uncovered": list(finding.uncovered),
+                }
+            )
+        return finding
 
 
 async def _run_worker_inner(
@@ -1322,6 +1402,17 @@ async def _run_worker_inner(
     usage: BudgetUsage = final_state["budget_usage"]
     # Derived once, before the guard, so the skipped event can record it too.
     draft_state = _draft_state(transcript)
+    # The current span here is research.worker (finalize has not opened yet).
+    tracing.set_attributes(
+        {
+            "golem.worker.loop_error": loop_error,
+            "golem.worker.draft_state": draft_state.value,
+            "golem.worker.budget.llm_calls": usage["llm_calls"],
+            "golem.worker.budget.tool_calls": usage["tool_calls"],
+            "golem.worker.budget.total_tokens": usage["total_tokens"],
+            "golem.worker.finalize.skipped": not sources,
+        }
+    )
 
     if not sources:
         # No page was read, so nothing a finding said could be cited: do not
@@ -1363,12 +1454,25 @@ async def _run_worker_inner(
     natural_end = draft_state is DraftState.COMPLETE
 
     await emitter.emit("synthesizing", "Writing up findings")
-    flow = await _finalize_with_salvage(
-        transcript,
-        admission=admission,
-        deadline=deadline,
-        settings=finalize_settings,
-        draft_state=draft_state,
+    with tracing.span("worker.finalize", kind=tracing.CHAIN):
+        flow = await _finalize_with_salvage(
+            transcript,
+            admission=admission,
+            deadline=deadline,
+            settings=finalize_settings,
+            draft_state=draft_state,
+        )
+    tracing.set_attributes(
+        {
+            "golem.worker.finalize.forced": flow.forced if flow is not None else False,
+            # "<attempt 1 outcome>-><attempt 2 outcome>" when the salvage
+            # attempt ran and was classified; absent otherwise.
+            "golem.worker.finalize.salvage": (
+                f"{flow.salvage[0].value}->{flow.salvage[1].value}"
+                if flow is not None and flow.salvage is not None
+                else None
+            ),
+        }
     )
     if flow is not None:
         result = flow.result

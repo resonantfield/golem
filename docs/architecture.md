@@ -349,7 +349,7 @@ Here is my analysis:
 
 Each line names its agent: `golem` for Quick, `Supervisor`, and `Researcher:<label>` for each worker, where the label is the short title the supervisor gave the subtask. Thinking lines (`*[thinking]*`) are the exception: they carry no agent label, so the reasoning of parallel workers interleaves unattributed. With `stream_thinking` on, Quick shows the model's reasoning after each turn and Research shows each worker's reasoning after each loop turn; the supervisor's reasoning is never shown, and its long calls show heartbeat lines instead. Reasoning comes from the server's split reasoning field or, with `reasoning_format: deepseek`, from `<think>` blocks, and each LLM call's reasoning arrives as one status line after the call returns, not token by token.
 
-After the graph finishes, a `---` separator (when any status was shown) divides the status block from the final answer, which arrives as one chunk; token-level answer streaming is planned (M2.5). A status line identical to the previous visible one, such as a repeated heartbeat, is sent as an SSE keepalive comment rather than another visible line. Status text is angle-bracket escaped, and reasoning tags in the answer are neutralized, so neither can open a reasoning block in Open WebUI that swallows the rest of the stream.
+After the graph finishes, a `---` separator (when any status was shown) divides the status block from the final answer, which arrives as one chunk; token-level answer streaming is planned. A status line identical to the previous visible one, such as a repeated heartbeat, is sent as an SSE keepalive comment rather than another visible line. Status text is angle-bracket escaped, and reasoning tags in the answer are neutralized, so neither can open a reasoning block in Open WebUI that swallows the rest of the stream.
 
 ### Token Usage Reporting
 
@@ -362,7 +362,51 @@ The figures are the sum over every successful backend call the request made: eve
 - **Reported usage exceeds the budget tallies.** The budgets are per-agent control signals that keep only `total_tokens` and never roll up (see Why budget tracking?), so they are not a per-request figure. Usage is collected separately and does not change budget enforcement.
 - **It is a lower bound.** A call that times out, stalls or fails over before the backend returns contributes nothing, because no usage is observable for it, and a backend that omits usage counts as zero.
 
-Collection happens at one point: `LLMClient._parse_response`, which both paths of `LLMClient.chat` go through (the plain POST and the stall-bounded stream used for supervisor calls), records each call's usage into a request-scoped tally (`golem.llm.usage`) before parsing the reply, so a reply that fails to parse still counts. Every production LLM call goes through `chat`. The raw-line `LLMClient.chat_stream`, which has no callers today, does not record usage, so a future caller (for example M2.5 answer streaming) must record it itself. The tally lives in a `ContextVar` installed once per request by the API layer (inside the SSE generator for streaming, around `ainvoke` for blocking). LangGraph and `asyncio` copy the context into every node, gathered worker and heartbeat task, and the copy holds the same tally object, so the whole run records into one place. Every graph run also logs one `request usage` line (with the correlation id and the thread id of its `graph invoke` line), including runs a client disconnect cut short, so per-request usage is visible server-side whatever the client asked for.
+Collection happens at one point: `LLMClient._parse_response`, which both paths of `LLMClient.chat` go through (the plain POST and the stall-bounded stream used for supervisor calls), records each call's usage into a request-scoped tally (`golem.llm.usage`) before parsing the reply, so a reply that fails to parse still counts. Every production LLM call goes through `chat`. The raw-line `LLMClient.chat_stream`, which has no callers today, does not record usage, so a future caller (for example answer streaming) must record it itself. The tally lives in a `ContextVar` installed once per request by the API layer (inside the SSE generator for streaming, around `ainvoke` for blocking). LangGraph and `asyncio` copy the context into every node, gathered worker and heartbeat task, and the copy holds the same tally object, so the whole run records into one place. Every graph run also logs one `request usage` line (with the correlation id and the thread id of its `graph invoke` line), including runs a client disconnect cut short, so per-request usage is visible server-side whatever the client asked for.
+
+### Tracing
+
+Golem can export an OpenTelemetry trace of a chat request over OTLP/HTTP to a trace store (Phoenix in the reference deployment), using the OpenInference attribute conventions so the store renders LLM calls, tool calls and agents natively. Tracing is optional: with no endpoint configured nothing is traced, and an untraced request builds no span and no attribute payload. Settings, the per-request rules, the status page switch and the privacy note are in [configuration.md](configuration.md#tracing).
+
+One trace covers one request:
+
+```
+golem.<topology>                 AGENT  root, opened by TracingMiddleware
+  quick.agent                    CHAIN  one per agent node execution
+    llm.chat                     LLM
+  quick.tools                    CHAIN  one per tools node execution
+    tool.<name>                  TOOL   one per requested call
+  research.decompose             CHAIN
+    admission.chat               CHAIN  one per AdmissionRouter.chat call
+      llm.chat                   LLM    one per attempt
+  research.run_round             CHAIN  one per round
+    research.worker              AGENT  one per subtask
+      worker.agent               CHAIN  one per loop turn
+        admission.chat
+          llm.chat
+      worker.tools               CHAIN
+        tool.<name>              TOOL
+      worker.finalize            CHAIN  absent when finalize is skipped
+        admission.chat                  phase finalize, then finalize_salvage
+          llm.chat
+  research.assess                CHAIN  no child when a hard guard stops the run
+    admission.chat
+      llm.chat
+  research.synthesize            CHAIN
+    admission.chat                      phases synthesis, citation_repair
+      llm.chat
+  research.finalize_direct       CHAIN
+```
+
+Quick has no admission span because it calls its backend's client directly.
+
+**Where spans open.** `TracingMiddleware` decides once per request whether it is traced and owns the root span, so the span covers the whole response, a streamed body included. Each graph node's span opens inside its builder closure. The `llm.chat` span opens inside `LLMClient`, the only place the as-sent payload exists, so it records the request actually sent (model, sampling parameters, messages, tools) and the reply (output message, reasoning, finish reason, token counts; time to first event, token and content on the streaming path, and the partial text of a stalled stream). `AdmissionRouter.chat` records placement: candidates, attempts, slot wait, and events for each slot acquired, failover, timeout classification, mark-down and exhaustion. `execute_tools` opens one `tool.<name>` span per call, shared by both topologies.
+
+**How context reaches the seams.** The tracing module (`golem/tracing/`) keeps one context variable holding the active trace, the current span and a set of labels. LangGraph and `asyncio` copy the context into every node, gathered worker, heartbeat task and tool thread, so a span opened in `run_worker` is the parent of everything that worker awaits, with no signature changes. Labels are set by the callers that know them and appear under fixed keys (`golem.round.number`, `golem.subtask.id`, `golem.subtask.label`, `golem.phase`) on every span opened beneath, which is how an LLM span three layers down says which subtask and which phase (worker turn, finalize, salvage, decide, repair, synthesis) it served.
+
+**Two projects.** The runtime switch on the status page traces ordinary traffic into one project; a request carrying `x-golem-trace: 1` is traced into a separate eval project whatever the switch says, and a blocking forced request also returns a run summary block. Open WebUI background tasks (title, tags, follow-ups) are never traced.
+
+**Cost and failure isolation.** Finished spans are queued in memory (bounded) and exported in small batches on a background thread, so a slow or unreachable trace store never slows or fails a request; failed batches are counted on the status page. Any attribute longer than `max_attribute_chars` is cut and flagged on its span. Shutdown flushes what is queued within a fixed bound.
 
 ---
 
@@ -377,8 +421,11 @@ Docker image and compose deployment. The `research`-tagged external tools `web_s
 ### M2: Research Topology (delivered as v0.2.0)
 Bounded supervisor/worker research graph: decompose, parallel worker dispatch, assess over bounded rounds, graceful synthesize-on-stop. The slot-and-health-aware `AdmissionRouter` (per-call placement, deadline-bounded slot waits, failover, timeout and stall classification, degraded supervisor floor) for concurrency across and within backends. Server-type-aware health probes (occupancy, token progress, stall detection) and a status page that checks each backend's config against what its server reports. The worker finalize phase with its thinking-off salvage retry, and supervisor resilience (stall-bounded streaming, contained step failures, a modelless synthesis fallback). URL provenance enforcement and fetched-page rejection, source capture from `fetch_webpage`, inline `[n]` citations grounded in a fixed numbered set with a deterministic integrity guard (cited sources only), gap surfacing, and human-gated continuation across a limit boundary. golem.md hot reload (Research). Per-request token usage reporting. CI running `make check` on every pull request.
 
+### M2.5: Tracing (delivered as v0.2.1)
+OpenTelemetry tracing to Phoenix over OTLP/HTTP, with OpenInference attribute conventions: one trace per chat request, with a span for every graph node, research worker, admission decision, LLM call and tool call. A runtime switch on the status page for ordinary traffic and a per-request header that forces a trace into a separate eval project, with a run summary on forced blocking responses. Background batch export that never slows or fails a request, a per-attribute size cap, and export health on the status page.
+
 ### 0.2.x (planned)
-OpenTelemetry tracing. Measuring `MemorySaver` checkpoint growth.
+Measuring `MemorySaver` checkpoint growth.
 
 ### M3: Collaborative Topology (planned)
 Persona library and registry. Collaborative organizer. Turn-based multi-agent deliberation. Dynamic persona selection.
@@ -387,7 +434,7 @@ Persona library and registry. Collaborative organizer. Turn-based multi-agent de
 Long-term memory store (SQLite or Redis). Conversation persistence (a durable checkpointer in place of the in-process `MemorySaver`). Compaction and pinning, a raw-findings store with a separate citation pass over richer findings. Error recovery and retry logic. Documentation.
 
 ### Future
-- Final-answer token-level streaming for the research report (M2.5)
+- Final-answer token-level streaming for the research report (planned)
 - Self-escalation (ReAct agent recognizes when to invoke a more complex topology)
 - Planning tools (explicit plan creation and tracking in agent state)
 - MCP connectors and additional tools (file I/O, Home Assistant)

@@ -139,6 +139,51 @@ class ChatCompletionResponse(BaseModel):
     usage: CompletionUsage | None = None
 
 
+class GolemRunSummary(BaseModel):
+    """How one run ended, returned to an eval harness beside the answer.
+
+    Args:
+        trace_id: The request's trace id, as in the ``x-golem-trace-id`` header.
+        topology: The resolved topology key.
+        duration_ms: Wall-clock time the endpoint spent on the request.
+        direct: Research: whether decompose answered directly. ``None`` for Quick.
+        rounds: Research: rounds completed. ``None`` for Quick.
+        stop_reason: Research: the limit that stopped the run, if one did.
+        stopped_on_limit: Research: a hard limit stopped the run. Quick: the
+            loop ended on its LLM-call or token budget.
+        findings: Research: finding counts by status. ``None`` for Quick.
+        usage: The request's summed token usage.
+        llm_calls: Backend calls that returned a response.
+        calls_without_usage: Of those, the calls whose backend reported no usage.
+    """
+
+    trace_id: str
+    topology: str
+    duration_ms: int
+    direct: bool | None
+    rounds: int | None
+    stop_reason: str | None
+    stopped_on_limit: bool
+    findings: dict[str, int] | None
+    usage: CompletionUsage | None
+    llm_calls: int
+    calls_without_usage: int
+
+
+class TracedChatCompletionResponse(ChatCompletionResponse):
+    """A blocking response that also carries the run summary.
+
+    Returned only for a request forced with ``x-golem-trace`` that was traced
+    and is non-streaming; every other response is a plain
+    :class:`ChatCompletionResponse`, so ordinary clients never see the field.
+
+    Args:
+        golem: The run summary.
+    """
+
+    golem: GolemRunSummary
+
+
 class ModelObject(BaseModel):
     """OpenAI-compatible model listing entry.
 
