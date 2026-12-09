@@ -13,6 +13,7 @@ Golem reads its settings from one YAML file, `golem.yaml`, and any of them can b
 - [Research limits](#research-limits)
 - [Logging](#logging)
 - [Health monitor](#health-monitor)
+- [Tracing](#tracing)
 - [Tools](#tools)
 - [golem.md project context](#golemmd-project-context)
 - [Settings with no effect](#settings-with-no-effect)
@@ -48,7 +49,7 @@ Values resolve in this order, highest first:
 The two sources are merged deeply, not section by section.
 
 - **Names.** The variable is `GOLEM_` plus the top-level field name, matched case-insensitively. The top-level scalar settings are `GOLEM_LOG_LEVEL`, `GOLEM_LOG_FORMAT`, `GOLEM_LOG_THIRD_PARTY_LEVEL`, `GOLEM_HEALTH_INTERVAL`, `GOLEM_HEALTH_TIMEOUT`, `GOLEM_PROJECT_CONTEXT_FILE` and `GOLEM_PERSONAS_DIR`.
-- **Nested sections need JSON.** There is no nested delimiter, so a variable such as `GOLEM_SERVER__PORT` is silently ignored. To override part of `backends`, `topologies` or `server`, or the `tools_manifest` list, set `GOLEM_BACKENDS`, `GOLEM_TOPOLOGIES`, `GOLEM_SERVER` or `GOLEM_TOOLS_MANIFEST` to a JSON value. A JSON object merges into the YAML value key by key, so it needs only the keys you change. A JSON list replaces the YAML list. A value that is not valid JSON stops startup with a pydantic-settings `SettingsError`.
+- **Nested sections need JSON.** There is no nested delimiter, so a variable such as `GOLEM_SERVER__PORT` is silently ignored. To override part of `backends`, `topologies`, `server` or `observability`, or the `tools_manifest` list, set `GOLEM_BACKENDS`, `GOLEM_TOPOLOGIES`, `GOLEM_SERVER`, `GOLEM_OBSERVABILITY` or `GOLEM_TOOLS_MANIFEST` to a JSON value. A JSON object merges into the YAML value key by key, so it needs only the keys you change. A JSON list replaces the YAML list. A value that is not valid JSON stops startup with a pydantic-settings `SettingsError`.
 - **Unknown variables.** `GOLEM_` variables that match no setting are ignored.
 - **`.env` files.** Golem itself never reads a `.env` file. In the container, compose's `env_file: .env` places the file's lines in the container environment, so `GOLEM_` lines in `.env` do apply there. For a local `python -m golem` run, export them in the shell.
 - **`GOLEM_PROJECT_CONTEXT_FILE` cannot be set to `null`.** The variable is always read as a path. An empty value becomes `.`, a directory: a Quick topology then fails at startup with `IsADirectoryError`, and a research topology fails the same way on every request. The value `null` becomes a file named `null`, which normally does not exist, so no context is used. To turn the feature off, use `project_context_file: null` in `golem.yaml`.
@@ -103,6 +104,7 @@ Nothing else is range- or format-checked: `slots: 0`, `max_rounds: -1` and a mal
 | `health_timeout` | float, seconds | `5.0` | Timeout per health probe. See [Health monitor](#health-monitor). |
 | `server.host` | string | `0.0.0.0` | Bind address for `python -m golem` only. See [Entry points](#entry-points-and-the-server-block). |
 | `server.port` | int | `8100` | Port for `python -m golem` only. |
+| `observability.tracing` | section | tracing off | OpenTelemetry trace export. See [Tracing](#tracing). |
 | `personas_dir` | path | `personas` | Placeholder with no function. See [Settings with no effect](#settings-with-no-effect). |
 
 ## backends
@@ -206,9 +208,9 @@ Each worker ends with a finalize call: one call without tools that turns the wor
 
 | Setting | Type | Default | Effect |
 |---|---|---|---|
-| `log_level` | string | `INFO` | The root logging level, so it applies to Golem and to every library logger without a level of its own. Case-insensitive; an unrecognized name falls back to `INFO`. `httpx`, `httpcore` and `uvicorn.access` follow `log_third_party_level` instead, and the `trafilatura`, `htmldate`, `justext` and `courlan` loggers (page extraction for `fetch_webpage`) are pinned to `ERROR`. |
+| `log_level` | string | `INFO` | The root logging level, so it applies to Golem and to every library logger without a level of its own. Case-insensitive; an unrecognized name falls back to `INFO`. `httpx`, `httpcore`, `uvicorn.access`, `opentelemetry`, `requests` and `urllib3` follow `log_third_party_level` instead, and the `trafilatura`, `htmldate`, `justext` and `courlan` loggers (page extraction for `fetch_webpage`) are pinned to `ERROR`. |
 | `log_format` | `auto`, `json` or `console` | `auto` | `json` writes one JSON object per line; a logged exception's traceback is rendered as text under the `exception` key. `console` writes colourised human-readable lines. `auto` picks `console` when `log_level` is `DEBUG` and `json` otherwise. |
-| `log_third_party_level` | string | `WARNING` | Level for `httpx`, `httpcore` and `uvicorn.access`. Case-insensitive; an unrecognized name falls back to `WARNING`. At `INFO`, httpx logs one line per outgoing request (backend calls, health probes and tool calls) and uvicorn logs incoming requests. `DEBUG` adds httpcore's connection-level lines. |
+| `log_third_party_level` | string | `WARNING` | Level for `httpx`, `httpcore` and `uvicorn.access`, and for `opentelemetry`, `requests` and `urllib3` (the trace exporter and its HTTP stack; a failed export batch is logged at `WARNING` or above). Case-insensitive; an unrecognized name falls back to `WARNING`. At `INFO`, httpx logs one line per outgoing request (backend calls, health probes and tool calls) and uvicorn logs incoming requests. `DEBUG` adds httpcore's connection-level lines. |
 
 Golem's root log handler, which httpx's lines reach, replaces the query string of any URL httpx logs with `?<redacted>`. The Browserless token (sent as a `token` query parameter on each `fetch_webpage` call and each Browserless health probe) and the text of `web_search` queries therefore do not appear in httpx's request lines at `INFO` or `DEBUG`, and httpcore's `DEBUG` lines carry no query strings. Golem's own log lines are separate from this setting: `web_search` logs the query text at `WARNING` when a search comes back empty with engines unresponsive, and `fetch_webpage` logs page URLs, for example of pages it refuses or rejects.
 
@@ -220,6 +222,63 @@ Under the uvicorn command line (the container `CMD` and `make serve`), uvicorn's
 |---|---|---|---|
 | `health_interval` | float, seconds | `30.0` | Time between probe rounds over every backend and external tool. The first round runs at startup, before Golem serves requests. The status page refreshes at half this interval (in whole seconds, at least 2). A backend marked down after a failed research call returns to placement after the next probe round that does not find it dead, so this also bounds how long such a backend sits out. |
 | `health_timeout` | float, seconds | `5.0` | Timeout for each probe in a round, and for the fresh probe the research admission layer runs after a call times out or stalls. A tool's own re-probe when it is called while marked unavailable uses a fixed 5 seconds. |
+
+## Tracing
+
+Golem can export OpenTelemetry traces of chat requests over OTLP/HTTP to a trace store such as [Phoenix](https://github.com/Arize-ai/phoenix). A trace holds one root span per request and, beneath it, a span for every graph node, research worker, admission decision, LLM call and tool call (the tree is in [architecture.md](architecture.md#tracing)). Tracing is off unless an endpoint is configured, and an untraced request builds no span and no attribute payload.
+
+```yaml
+observability:
+  tracing:
+    enabled: false
+    endpoint: "http://phoenix:6006/v1/traces"
+    api_key_env: "PHOENIX_API_KEY"
+    project: "golem"
+    eval_project: "golem-evals"
+    max_attribute_chars: 262144
+```
+
+| Setting | Type | Default | Effect |
+|---|---|---|---|
+| `observability.tracing.enabled` | bool | `false` | The startup position of the runtime switch (see below). `true` with no `endpoint` stops startup with a `ConfigurationError` naming both keys. |
+| `observability.tracing.endpoint` | string or `null` | `null` | The full OTLP/HTTP traces URL, for example `http://phoenix:6006/v1/traces`. It must start with `http://` or `https://`. With no endpoint, tracing is not configured: nothing is traced, no exporter or thread is created, and the status page hides the switch. |
+| `observability.tracing.api_key_env` | string | `PHOENIX_API_KEY` | The NAME of the environment variable that holds the bearer token, never the token itself. When the variable is set and non-blank, every export and endpoint check sends `Authorization: Bearer <token>`; otherwise no auth header is sent. The variable is read once, at startup. |
+| `observability.tracing.project` | string | `golem` | The trace store project that ad hoc traces (the runtime switch) go to. |
+| `observability.tracing.eval_project` | string | `golem-evals` | The project that forced traces (the `x-golem-trace` header) go to. |
+| `observability.tracing.max_attribute_chars` | int, at least 1024 | `262144` | The size cap on any one span attribute. A longer value is cut to this many characters and ends with a marker stating how much was kept; the span then carries `golem.truncation.count`, the number of values cut on it. |
+| `observability.tracing.export.max_queue_size` | int, at least 16 | `512` | Finished spans held in memory per project while they wait to be exported. When the trace store is unreachable and the queue is full, new spans are dropped, which bounds memory. |
+| `observability.tracing.export.max_batch_size` | int, at least 1 | `16` | Spans per export request. Kept small because one span can carry hundreds of kilobytes. It must not exceed `max_queue_size`: a larger value is rejected when the config is loaded, with an error naming both settings, whether or not an endpoint is set. |
+| `observability.tracing.export.schedule_delay_ms` | int, at least 100 | `2000` | How often the background exporter sends what is queued. |
+| `observability.tracing.export.timeout_seconds` | float, above 0 | `10.0` | Timeout for one export request, retries included. |
+
+Unknown keys anywhere under `observability` are rejected at load. The section can be overridden like any nested section: `GOLEM_OBSERVABILITY='{"tracing": {"enabled": true}}'` merges into the YAML block and keeps its other keys.
+
+**Which requests are traced.** The decision is made once, when a request arrives, and the first matching rule wins:
+
+1. Only `POST /v1/chat/completions` is ever traced. `/health`, the status page and `/v1/models` never are.
+2. With no endpoint configured, nothing is traced.
+3. A request carrying a non-blank `x-openwebui-task` header (Open WebUI's title, tag and follow-up generation) is never traced, even when forced.
+4. A request carrying `x-golem-trace: 1` or `x-golem-trace: true` is traced into `eval_project`, whatever the switch says. This is the per-request opt-in for an eval harness.
+5. With the runtime switch on, the request is traced into `project`.
+6. Otherwise it is not traced.
+
+A traced response carries the trace id in an `x-golem-trace-id` header, and every log line of the request carries it as `trace_id`. When Open WebUI sends `x-openwebui-chat-id`, it becomes the trace's session id, so the turns of one chat group together. The decision and its reason are logged at `DEBUG` as `trace decision`.
+
+**The runtime switch.** The status page (`GET /`) has a Tracing section with the switch, the endpoint, the two projects, whether the API key variable is set (never its value), the result of the last endpoint check, and export counters per project. The switch posts to `POST /tracing/on` or `POST /tracing/off`, which answer with a redirect back to the page (or `409` when no endpoint is configured). It takes effect for the next request, is kept in process memory only, and returns to `enabled` on restart. Like the rest of Golem, the two routes have no authentication.
+
+**The endpoint check.** At startup, and each time the switch is turned on, Golem posts an empty OTLP body to the endpoint and records the outcome: `ok` (a 2xx answer), `auth` (401 or 403), `error` (any other status), `timeout` or `unreachable`. The check never blocks startup or a request. An export that fails is counted on the status page and logged by the exporter; it never fails or slows the request that produced the spans, because export runs on a background thread.
+
+**The run summary.** A forced request (`x-golem-trace`) that is non-streaming gets one extra top-level field, `golem`, in its response: the trace id, the topology, the duration, how the run ended (`direct`, `rounds`, `stop_reason`, `stopped_on_limit`, `findings` by status; the research-only values are `null` for Quick) and the summed usage and call counts. No other response carries the field, so Open WebUI never receives it.
+
+```bash
+curl -s http://localhost:8100/v1/chat/completions \
+  -H 'content-type: application/json' -H 'x-golem-trace: 1' \
+  -d '{"model": "Golem Quick", "messages": [{"role": "user", "content": "What is 6 times 7?"}]}'
+```
+
+**Privacy.** A trace holds the full content of the request it describes: every message sent to a backend, including the client's system prompt and Open WebUI Memory text, every model reply and its reasoning, tool arguments and the pages tools returned. Image data is replaced by a placeholder. Treat the trace store as holding everything the chats hold, and note that Golem's own logs deliberately avoid most of this content while traces do not.
+
+**Deploy order.** A Golem image from before this feature rejects a `golem.yaml` that has an `observability` block, since unknown top-level keys stop startup. Deploy the new image first with the existing `golem.yaml` and confirm it starts, then add the block and restart. To roll back, remove the block before starting the old image. In the container, put the token in `.env` as `PHOENIX_API_KEY` (compose passes `.env` into the container) and make sure the Golem service shares a Docker network with the trace store.
 
 ## Tools
 
@@ -284,6 +343,7 @@ These values are fixed in code; no setting changes them.
 | `SEARXNG_URL` | unset in code; `http://searxng:8080` in `compose.yaml` | SearXNG base URL for `web_search` and its health probe. Unset means the tool reports "not configured". |
 | `BROWSERLESS_URL` | unset in code; `http://browserless:3000` in `compose.yaml` | Browserless base URL for `fetch_webpage` and its health probe. Unset means the tool reports "not configured". |
 | `BROWSERLESS_TOKEN` | unset (no token sent) | Browserless token, sent as the `token` query parameter on each fetch and health probe. In the container it comes from `.env` through compose's `env_file`. |
+| `PHOENIX_API_KEY` (or the variable named by `observability.tracing.api_key_env`) | unset (no auth header sent) | Bearer token for the trace endpoint. Read once at startup. See [Tracing](#tracing). |
 
 The three tool variables are read once, when the tools are created at startup, so a change needs a restart. In the container, `compose.yaml` supplies the two URL defaults, which assume SearXNG and Browserless run as `searxng` and `browserless` on the same Docker network; override them in `.env`. For a local run, export all three yourself, since Golem reads no `.env` file.
 

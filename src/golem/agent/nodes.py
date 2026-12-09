@@ -13,6 +13,7 @@ from typing import Any
 from langchain_core.messages import AIMessage, BaseMessage, SystemMessage, ToolMessage
 from langchain_core.messages.tool import ToolCall
 
+from golem import tracing
 from golem.agent.prompts import merge_client_instructions
 from golem.agent.research.models import Source
 from golem.agent.state import AgentState, BudgetUsage
@@ -22,6 +23,7 @@ from golem.llm.models import ToolSchema
 from golem.status import StatusEmitter
 from golem.tools.fetch_webpage import PROVENANCE_REJECTION
 from golem.tools.registry import ToolRegistry
+from golem.tracing import SpanAttributes
 
 logger = logging.getLogger(__name__)
 
@@ -36,6 +38,16 @@ def _args_summary(args: dict[str, Any]) -> str:  # noqa: ANN401
         return json.dumps(args, ensure_ascii=False)[:120]
     except (TypeError, ValueError):
         return str(args)[:120]
+
+
+def _sources_json(sources: list[Source]) -> str | None:
+    """Render a tool result's citable sources for its span, or ``None`` when empty."""
+    if not sources:
+        return None
+    return json.dumps(
+        [source.model_dump(mode="json", include={"url", "title", "origin"}) for source in sources],
+        ensure_ascii=False,
+    )
 
 
 def _system_text(message: SystemMessage) -> str:
@@ -165,6 +177,7 @@ async def call_model(
 
     budget_msg = await _enforce_call_budget(usage, limits, emitter)
     if budget_msg is not None:
+        tracing.set_attributes({"golem.budget_exhausted": True})
         return {
             "messages": [budget_msg],
             "budget_usage": usage,
@@ -243,6 +256,17 @@ async def execute_tools(
     if usage["tool_calls"] >= limits.max_tool_calls:
         logger.warning("Tool call budget exhausted", extra={"usage": usage})
         await emitter.emit("budget_warning", "Tool call budget exhausted.")
+        if tracing.is_active():
+            # One span per refused call, so a trace shows what the model asked
+            # for and why nothing ran. A refusal is not an error of the tool.
+            for tc in tool_calls:
+                with tracing.tool_span(tc["name"], call_id=tc["id"], raw_args=tc["args"]):
+                    tracing.set_attributes(
+                        {
+                            SpanAttributes.OUTPUT_VALUE: "Tool call budget exhausted.",
+                            "golem.tool.refused": "tool_budget_exhausted",
+                        }
+                    )
         error_messages = [
             ToolMessage(
                 content="Tool call budget exhausted.",
@@ -263,15 +287,28 @@ async def execute_tools(
         call_id: str = tc["id"] or ""
 
         await emitter.emit("tool_call", f"{name}({_args_summary(args)})")
-        result = await registry.invoke(name, args, emitter)
+        # The span covers the whole invoke, including an external tool's permit
+        # wait and re-probe: the time the agent waited, not service time. An
+        # unknown tool raises through it and is recorded with error status.
+        with tracing.tool_span(name, call_id=tc["id"], raw_args=args) as sp:
+            result = await registry.invoke(name, args, emitter)
+            content = result.data if result.success else f"Error: {result.error}"
+            # A provenance rejection is refused before any network call, so it
+            # costs nothing to bill for. Charging it would push a worker toward
+            # silence for attempting something the harness stopped before the wire.
+            billable = result.error != PROVENANCE_REJECTION
+            if sp is not None:
+                tracing.record_tool_result(
+                    sp,
+                    output=content,
+                    success=result.success,
+                    error=result.error,
+                    sources_json=_sources_json(result.sources),
+                )
+                tracing.set_attributes({"golem.tool.billed": billable})
         status = "success" if result.success else f"error: {result.error}"
         await emitter.emit("tool_result", f"{name} -> {status}")
 
-        content = result.data if result.success else f"Error: {result.error}"
-        # A provenance rejection is refused before any network call, so it costs
-        # nothing to bill for. Charging it would push a worker toward silence for
-        # attempting something the harness stopped before the wire.
-        billable = result.error != PROVENANCE_REJECTION
         return (
             ToolMessage(content=content, tool_call_id=call_id, name=name),
             list(result.sources),

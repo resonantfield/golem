@@ -16,13 +16,17 @@ from langchain_core.messages import (
     SystemMessage,
     ToolMessage,
 )
+from opentelemetry.semconv.attributes.http_attributes import HTTP_RESPONSE_STATUS_CODE
 
+from golem import tracing
 from golem.config import BackendConfig
 from golem.exceptions import LLMClientError, LLMStallError, LLMTimeoutError
 from golem.health.checkable import probe_http_health
 from golem.health.models import HealthReason, HealthState, HealthStatus
 from golem.llm.models import TokenUsage, ToolSchema
 from golem.llm.usage import record_usage
+from golem.tracing import AttributeValue, SpanAttributes
+from golem.tracing import attributes as attr
 
 # Default per-probe timeout for the backend health check, in seconds.
 _HEALTH_TIMEOUT: float = 5.0
@@ -40,6 +44,11 @@ _THINK_RE = re.compile(r"<think>(.*?)</think>", re.DOTALL)
 # OpenAI-compatible JSON payloads are open dicts. Using a type alias keeps
 # ANN401 suppressions out of every individual function signature.
 _JsonDict = dict[str, Any]
+
+
+def _ms(seconds: float) -> float:
+    """Convert a loop-clock interval to milliseconds, rounded for a span attribute."""
+    return round(seconds * 1000, 1)
 
 
 class LLMClient:
@@ -280,6 +289,36 @@ class LLMClient:
         parts = [part.strip() for part in (server, inline) if part and part.strip()]
         return "\n".join(parts) if parts else None
 
+    def _request_span_attributes(
+        self, payload: _JsonDict, *, streaming: bool
+    ) -> dict[str, AttributeValue | None]:
+        """Build the ``llm.chat`` span's request attributes from the as-sent payload.
+
+        Copies every message, so call it only for a traced request.
+
+        Args:
+            payload: The request body actually sent to the backend.
+            streaming: Whether the call uses the streaming path.
+
+        Returns:
+            The request attributes.
+        """
+        out: dict[str, AttributeValue | None] = {
+            SpanAttributes.LLM_MODEL_NAME: payload["model"],
+            SpanAttributes.LLM_INVOCATION_PARAMETERS: attr.invocation_parameters(payload),
+            "golem.backend.name": self._name,
+            "golem.backend.server_type": self._config.server_type,
+            "golem.llm.streaming": streaming,
+            "golem.llm.thinking": "off" if "chat_template_kwargs" in payload else "default",
+            "golem.llm.structured_output": "structured_outputs" in payload,
+        }
+        out.update(
+            attr.openai_messages_attributes(SpanAttributes.LLM_INPUT_MESSAGES, payload["messages"])
+        )
+        if payload.get("tools"):
+            out.update(attr.tools_attributes(payload["tools"]))
+        return out
+
     def _parse_response(
         self,
         data: _JsonDict,
@@ -319,6 +358,18 @@ class LLMClient:
             total_tokens=raw_usage.get("total_tokens", 0),
         )
         record_usage(token_usage)
+        # Set here, where usage is parsed, so the counts survive a parse failure
+        # below. Both chat paths call this method inside their llm.chat span.
+        traced = tracing.is_active()
+        if traced:
+            tracing.set_attributes(
+                {
+                    SpanAttributes.LLM_TOKEN_COUNT_PROMPT: token_usage.prompt_tokens,
+                    SpanAttributes.LLM_TOKEN_COUNT_COMPLETION: token_usage.completion_tokens,
+                    SpanAttributes.LLM_TOKEN_COUNT_TOTAL: token_usage.total_tokens,
+                    "golem.llm.usage_reported": bool(raw_usage),
+                }
+            )
 
         choice: _JsonDict = data["choices"][0]
         message: _JsonDict = choice["message"]
@@ -351,13 +402,47 @@ class LLMClient:
         if reasoning is not None:
             additional_kwargs["reasoning_content"] = reasoning
 
+        if traced:
+            # Before the tool-call arguments are parsed, so a call that fails
+            # there still shows what the model said.
+            span_attributes: dict[str, AttributeValue | None] = {
+                SpanAttributes.LLM_FINISH_REASON: finish_reason
+            }
+            if reasoning is not None:
+                span_attributes.update(attr.reasoning_attributes(reasoning, wire_reasoning_key))
+            span_attributes.update(
+                attr.openai_messages_attributes(
+                    SpanAttributes.LLM_OUTPUT_MESSAGES,
+                    [
+                        {
+                            "role": "assistant",
+                            "content": content,
+                            "tool_calls": message.get("tool_calls"),
+                        }
+                    ],
+                )
+            )
+            tracing.set_attributes(span_attributes)
+
         tool_calls: list[_JsonDict] = []
         for tc in message.get("tool_calls") or []:
+            try:
+                args = json.loads(tc["function"]["arguments"])
+            except json.JSONDecodeError:
+                if traced:
+                    tracing.set_attributes(
+                        {
+                            "golem.llm.raw_message": json.dumps(
+                                message, ensure_ascii=False, default=str
+                            )
+                        }
+                    )
+                raise
             tool_calls.append(
                 {
                     "id": tc["id"],
                     "name": tc["function"]["name"],
-                    "args": json.loads(tc["function"]["arguments"]),
+                    "args": args,
                     "type": "tool_call",
                 }
             )
@@ -474,20 +559,25 @@ class LLMClient:
         )
         logger.debug("chat request", extra={"backend": self._name})
 
-        try:
-            response = await self._http.post(url, json=payload)
-            response.raise_for_status()
-        except httpx.TimeoutException as exc:
-            raise LLMTimeoutError(
-                f"Request to '{self._name}' timed out",
-                backend_name=self._name,
-            ) from exc
-        except httpx.HTTPStatusError as exc:
-            # A non-streamed POST has already read the body, so exc.response.text
-            # is available for the error message and log.
-            raise self._status_error(exc.response, "chat request failed") from exc
+        # One span per HTTP attempt, opened here because the as-sent payload
+        # exists only in the client.
+        with tracing.span("llm.chat", kind=tracing.LLM) as sp:
+            if sp is not None:
+                tracing.set_attributes(self._request_span_attributes(payload, streaming=False))
+            try:
+                response = await self._http.post(url, json=payload)
+                response.raise_for_status()
+            except httpx.TimeoutException as exc:
+                raise LLMTimeoutError(
+                    f"Request to '{self._name}' timed out",
+                    backend_name=self._name,
+                ) from exc
+            except httpx.HTTPStatusError as exc:
+                # A non-streamed POST has already read the body, so
+                # exc.response.text is available for the error message and log.
+                raise self._status_error(exc.response, "chat request failed") from exc
 
-        return self._parse_response(response.json())
+            return self._parse_response(response.json())
 
     async def _chat_streaming(
         self,
@@ -567,8 +657,49 @@ class LLMClient:
         timeout = httpx.Timeout(self._config.llm_request_timeout_seconds, read=None)
         logger.debug("streaming chat request", extra={"backend": self._name})
 
+        # One span around the whole streamed exchange, as on the plain path.
+        with tracing.span("llm.chat", kind=tracing.LLM) as sp:
+            if sp is not None:
+                tracing.set_attributes(self._request_span_attributes(payload, streaming=True))
+            return await self._stream_exchange(
+                url, payload, timeout, stall_timeout_seconds, traced=sp is not None
+            )
+
+    async def _stream_exchange(
+        self,
+        url: str,
+        payload: _JsonDict,
+        timeout: httpx.Timeout,
+        stall_timeout_seconds: float,
+        *,
+        traced: bool,
+    ) -> tuple[AIMessage, TokenUsage]:
+        """Run one streamed exchange and aggregate it; the body of :meth:`_chat_streaming`.
+
+        Runs inside the caller's ``llm.chat`` span when the request is traced.
+
+        Args:
+            url: The chat completions URL.
+            payload: The request body, already carrying the stream flags.
+            timeout: The transport timeout, read disabled.
+            stall_timeout_seconds: Maximum silence tolerated between SSE events.
+            traced: Whether the request is traced; gates the span timings and
+                the partial text kept on a stall.
+
+        Returns:
+            Tuple of ``(AIMessage, TokenUsage)``.
+
+        Raises:
+            LLMStallError: If no SSE event arrives within the stall timeout.
+            LLMTimeoutError: On a connect/transport timeout.
+            LLMClientError: If the server returns an HTTP error.
+            httpx.RequestError: If the connection to the backend fails.
+        """
         content_parts: list[str] = []
         reasoning_parts: list[str] = []
+        # Which time-to-first marks are already on the span (traced calls only).
+        seen_event = seen_token = seen_content = False
+        started = asyncio.get_running_loop().time()
         # The key the first non-empty reasoning delta used, threaded to
         # _parse_response so the log names what was on the wire rather than the
         # synthetic key the message below is rebuilt with.
@@ -606,6 +737,17 @@ class LLMClient:
                                 "chars_aggregated": chars,
                             },
                         )
+                        if traced:
+                            # The text aggregated so far is otherwise discarded.
+                            tracing.set_attributes(
+                                {
+                                    "golem.llm.stall.seconds_since_last_event": round(gap, 3),
+                                    "golem.llm.stall.events_received": events,
+                                    "golem.llm.stall.chars_aggregated": chars,
+                                    "golem.llm.partial_output": "".join(content_parts),
+                                    "golem.llm.partial_reasoning": "".join(reasoning_parts),
+                                }
+                            )
                         raise LLMStallError(
                             f"Stream from '{self._name}' silent for {gap:.1f}s "
                             f"(threshold {stall_timeout_seconds:.0f}s)",
@@ -621,6 +763,11 @@ class LLMClient:
                     if payload_json == "[DONE]":
                         break
                     events += 1
+                    if traced and not seen_event:
+                        seen_event = True
+                        tracing.set_attributes(
+                            {"golem.llm.time_to_first_event_ms": _ms(last_event - started)}
+                        )
                     try:
                         chunk: _JsonDict = json.loads(payload_json)
                     except json.JSONDecodeError:
@@ -640,6 +787,16 @@ class LLMClient:
                                     "reasoning" if delta.get("reasoning") else "reasoning_content"
                                 )
                             reasoning_parts.append(delta_reasoning)
+                        if traced and not seen_token and (delta.get("content") or delta_reasoning):
+                            seen_token = True
+                            tracing.set_attributes(
+                                {"golem.llm.time_to_first_token_ms": _ms(last_event - started)}
+                            )
+                        if traced and not seen_content and delta.get("content"):
+                            seen_content = True
+                            tracing.set_attributes(
+                                {"golem.llm.time_to_first_content_ms": _ms(last_event - started)}
+                            )
                         for tc in delta.get("tool_calls") or []:
                             self._accumulate_tool_call(tool_calls_acc, tc)
                         if choice.get("finish_reason"):
@@ -776,6 +933,8 @@ class LLMClient:
             The :class:`LLMClientError` to raise.
         """
         status_code = response.status_code
+        # Both chat paths call this inside their llm.chat span.
+        tracing.set_attributes({HTTP_RESPONSE_STATUS_CODE: status_code})
         body = response.text[:_ERROR_BODY_CHARS]
         logger.error(
             log_message,

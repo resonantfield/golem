@@ -262,6 +262,7 @@ Top-level keys can be overridden with `GOLEM_`-prefixed environment variables (f
 - **Logging.** Golem logs through structlog, with three independent knobs, each with a `GOLEM_` override: `log_level` (the root level), `log_format` (`json`, `console`, or `auto`: console at `DEBUG`, JSON otherwise) and `log_third_party_level` (the `httpx`, `httpcore` and `uvicorn.access` loggers, default `WARNING`). In JSON output a logged exception's traceback is rendered as text under the `exception` key. The log handler replaces the query string of any logged `httpx.URL` with `?<redacted>`, so httpx's `HTTP Request:` lines do not carry the Browserless token or search queries. The page-extraction libraries are pinned to `ERROR` so their warnings do not copy fetched page text into the logs.
 - **Correlation IDs.** Each request gets a correlation ID (UUID7), reused from an inbound `x-request-id` or `x-correlation-id` header when present and returned as `x-request-id`. It is bound to every log line of the request and threaded into agent state and status events. The checkpointer thread is a separate server-generated id, so a reused client header never aliases a run.
 - **Per-run log lines.** Every graph run logs a `graph invoke` line (thread id, topology, state keys) and a `request usage` line (summed prompt and completion tokens and call counts), including runs a client disconnect cut short.
+- **Tracing (optional).** With an OTLP/HTTP endpoint configured under `observability.tracing`, Golem exports an OpenTelemetry trace per chat request to a trace store such as Phoenix: one root span, and beneath it a span for every graph node, research worker, admission decision, LLM call (the request as sent, the reply, reasoning and token counts) and tool call. A switch on the status page turns tracing on for ordinary traffic, and a request carrying `x-golem-trace: 1` is always traced, into a separate eval project. Export runs in the background and never fails a request. Traces hold full request content, client system prompts included. Setup, the per-request rules and the privacy note are in [docs/configuration.md](docs/configuration.md#tracing).
 - **Health.** The monitor probes backends and tools at startup and then every `health_interval` seconds (`health_timeout` per probe). Only a down backend marks the system `degraded`; a down tool is shown but does not. A request-path transport failure marks a backend down until the next probe sees it answer.
 
 ## Adding tools
@@ -408,7 +409,7 @@ Golem is developed with AI assistance. Claude Code implements each change from a
 
 ## Roadmap
 
-The milestone history and what comes next are in the Roadmap section of [docs/architecture.md](docs/architecture.md). Planned for 0.2.x: OpenTelemetry tracing, and measuring `MemorySaver` checkpoint growth.
+The milestone history and what comes next are in the Roadmap section of [docs/architecture.md](docs/architecture.md). Shipped in v0.2.1 (M2.5): OpenTelemetry tracing to Phoenix. Planned: measuring `MemorySaver` checkpoint growth (0.2.x) and final-answer token streaming.
 
 ## License
 
