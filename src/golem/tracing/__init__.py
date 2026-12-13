@@ -26,6 +26,7 @@ from golem.tracing.attributes import AttributeValue
 from golem.tracing.context import (
     AGENT,
     CHAIN,
+    CLIENT_DISCONNECTED,
     LLM,
     REQUEST_SCOPE,
     TOOL,
@@ -35,6 +36,7 @@ from golem.tracing.context import (
     current_trace_id,
     is_active,
     labels,
+    mark_error,
     record_exception,
     record_tool_result,
     rename,
@@ -58,6 +60,7 @@ JSON_MIME_TYPE: str = OpenInferenceMimeTypeValues.JSON.value
 __all__ = [
     "AGENT",
     "CHAIN",
+    "CLIENT_DISCONNECTED",
     "JSON_MIME_TYPE",
     "LLM",
     "REQUEST_SCOPE",
@@ -78,6 +81,7 @@ __all__ = [
     "current_trace_id",
     "is_active",
     "labels",
+    "mark_error",
     "record_exception",
     "record_tool_result",
     "rename",

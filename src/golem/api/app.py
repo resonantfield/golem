@@ -19,6 +19,11 @@ from golem.agent.prompts import resolve_golem_md
 from golem.agent.research.graph import parse_continuation, research_recursion_limit
 from golem.agent.state import BudgetUsage
 from golem.api.dependencies import get_graph, setup_dependencies, teardown_dependencies
+from golem.api.error_reply import (
+    CORRELATION_ID_STATE_KEY,
+    record_in_scope_state,
+    unexpected_error_handler,
+)
 from golem.api.models import (
     ChatCompletionChoice,
     ChatCompletionRequest,
@@ -91,7 +96,9 @@ class CorrelationIdMiddleware:
     ``x-correlation-id`` header when present, otherwise generates a fresh
     UUID7. The ID is bound via ``structlog.contextvars`` so every log record
     routed through structlog during the request carries it, and is cleared
-    afterwards so it never leaks across requests on the same worker. An
+    afterwards so it never leaks across requests on the same worker. It is
+    also recorded in the ASGI scope state, where the unexpected-error handler
+    reads it to put ``x-request-id`` on a 500 reply. An
     unhandled exception escapes after the clear, so uvicorn's error line for it
     carries no ID.
 
@@ -114,6 +121,9 @@ class CorrelationIdMiddleware:
             return
 
         cid = self._resolve_id(scope)
+        # For the unexpected-error reply, which is sent from outside this
+        # middleware and so never passes _send_with_header below.
+        record_in_scope_state(scope, CORRELATION_ID_STATE_KEY, cid)
 
         async def _send_with_header(message: ASGIMessage) -> None:
             if message["type"] == "http.response.start":
@@ -271,6 +281,11 @@ def create_app(config: GolemConfig | None = None) -> FastAPI:
     # bound when the root span is opened.
     app.add_middleware(TracingMiddleware)
     app.add_middleware(CorrelationIdMiddleware)
+    # FastAPI hands a handler registered for Exception to Starlette's outermost
+    # ServerErrorMiddleware, which sends its reply and then re-raises, so the
+    # server still logs the exception. HTTPException and validation errors keep
+    # their own handlers.
+    app.add_exception_handler(Exception, unexpected_error_handler)
 
     # -------------------------------------------------------------------------
     # Health
@@ -767,7 +782,7 @@ async def _stream_graph(
         # A client disconnect ends this generator early: by cancellation of the
         # response task, or by closing the generator. Mark the trace and let it
         # propagate. Work still in flight ends later and joins the same trace.
-        tracing.annotate(tracing.REQUEST_SCOPE, {"golem.client_disconnected": True})
+        tracing.annotate(tracing.REQUEST_SCOPE, {tracing.CLIENT_DISCONNECTED: True})
         raise
     except Exception as exc:  # noqa: BLE001 -- errors must not crash the SSE stream
         logger.exception(

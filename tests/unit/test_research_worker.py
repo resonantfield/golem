@@ -773,14 +773,14 @@ def test_trim_transcript_keeps_seed_and_newest() -> None:
     newest = AIMessage(content="NEWEST-RESULT")
     transcript: list[BaseMessage] = [*seed, *middle, newest]
 
-    trimmed = _trim_transcript(transcript, char_budget=60)
+    trimmed = _trim_transcript(transcript, char_budget=60).messages
 
     texts = [m.content for m in trimmed]
     assert "SYSTEM-SEED" in texts and "SUBTASK-SEED" in texts  # seed preserved
     assert "NEWEST-RESULT" in texts  # newest preserved
     assert len(trimmed) < len(transcript)  # middle dropped
     # An under-budget transcript is returned unchanged.
-    assert _trim_transcript(seed, char_budget=10_000) == seed
+    assert _trim_transcript(seed, char_budget=10_000).messages == seed
 
 
 def test_nudge_fires_at_headroom_thresholds() -> None:

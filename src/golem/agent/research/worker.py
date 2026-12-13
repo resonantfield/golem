@@ -813,7 +813,28 @@ def _total_chars(messages: list[BaseMessage]) -> int:
     return sum(len(_message_text(m)) for m in messages)
 
 
-def _trim_transcript(messages: list[BaseMessage], char_budget: int) -> list[BaseMessage]:
+@dataclass(frozen=True)
+class _TrimmedTranscript:
+    """A transcript after the finalize trim, with what the trim removed.
+
+    Args:
+        messages: The messages kept, in order.
+        messages_total: How many messages went in.
+        messages_dropped: How many the trim removed.
+        chars_total: Content characters that went in.
+        chars_dropped: Content characters the trim removed.
+        chars_limit: The character budget the trim ran under.
+    """
+
+    messages: list[BaseMessage]
+    messages_total: int
+    messages_dropped: int
+    chars_total: int
+    chars_dropped: int
+    chars_limit: int
+
+
+def _trim_transcript(messages: list[BaseMessage], char_budget: int) -> _TrimmedTranscript:
     """Trim a transcript to ``char_budget``, keeping the seed and the newest turns.
 
     Under budget the transcript is returned unchanged. Over budget it keeps the
@@ -826,10 +847,18 @@ def _trim_transcript(messages: list[BaseMessage], char_budget: int) -> list[Base
         char_budget: The character ceiling for the finalize context.
 
     Returns:
-        The trimmed transcript.
+        The trimmed transcript and the counts of what was removed.
     """
-    if _total_chars(messages) <= char_budget:
-        return list(messages)
+    total = _total_chars(messages)
+    if total <= char_budget:
+        return _TrimmedTranscript(
+            messages=list(messages),
+            messages_total=len(messages),
+            messages_dropped=0,
+            chars_total=total,
+            chars_dropped=0,
+            chars_limit=char_budget,
+        )
     seed = messages[:2]
     used = _total_chars(seed)
     tail: list[BaseMessage] = []
@@ -840,7 +869,15 @@ def _trim_transcript(messages: list[BaseMessage], char_budget: int) -> list[Base
         tail.append(message)
         used += size
     tail.reverse()
-    return [*seed, *tail]
+    kept = [*seed, *tail]
+    return _TrimmedTranscript(
+        messages=kept,
+        messages_total=len(messages),
+        messages_dropped=len(messages) - len(kept),
+        chars_total=total,
+        chars_dropped=total - used,
+        chars_limit=char_budget,
+    )
 
 
 def _terminal_turn_state(message: AIMessage) -> DraftState:
@@ -953,10 +990,29 @@ async def _finalize(
         for message in transcript
         if not _is_nudge(message) and not isinstance(message, SystemMessage)
     ]
+    trimmed = _trim_transcript(clean, _FINALIZE_TRANSCRIPT_CHAR_BUDGET)
     messages: list[BaseMessage] = [
         SystemMessage(content=_finalize_system_prompt(schema, draft_state)),
-        *_trim_transcript(clean, _FINALIZE_TRANSCRIPT_CHAR_BUDGET),
+        *trimmed.messages,
     ]
+    if tracing.is_active():
+        # Recorded on the worker.finalize span (the current span here). Counts
+        # are over the cleaned transcript, so the finalize system prompt above
+        # is not included. The salvage attempt sends the same messages and so
+        # writes the same values again.
+        last = trimmed.messages[-1] if trimmed.messages else None
+        tracing.set_attributes(
+            {
+                "golem.finalize.transcript.messages_total": trimmed.messages_total,
+                "golem.finalize.transcript.messages_dropped": trimmed.messages_dropped,
+                "golem.finalize.transcript.chars_total": trimmed.chars_total,
+                "golem.finalize.transcript.chars_dropped": trimmed.chars_dropped,
+                "golem.finalize.transcript.chars_limit": trimmed.chars_limit,
+                "golem.finalize.transcript.ends_on_tool_call": (
+                    isinstance(last, AIMessage) and bool(last.tool_calls)
+                ),
+            }
+        )
     phase = "finalize" if thinking else "finalize_salvage"
     for attempt in range(_FINALIZE_ATTEMPTS):
         try:

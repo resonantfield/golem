@@ -14,6 +14,7 @@ import structlog
 from opentelemetry.semconv.attributes.http_attributes import HTTP_RESPONSE_STATUS_CODE
 
 from golem import tracing
+from golem.api.error_reply import TRACE_ID_STATE_KEY, record_in_scope_state
 from golem.status import current_correlation_id
 from golem.tracing import SpanAttributes, TraceMode, TracingRuntime
 
@@ -37,6 +38,8 @@ TRACE_ID_RESPONSE_HEADER = "x-golem-trace-id"
 CHAT_COMPLETIONS_PATH = "/v1/chat/completions"
 ROOT_SPAN_NAME = "golem.request"
 _FORCE_VALUES = frozenset({"1", "true"})
+# A response status at or above this marks the root span as an error.
+HTTP_ERROR_STATUS_FLOOR = 400
 
 Reason = Literal["not_chat", "unavailable", "background_task", "forced", "switch_on", "switch_off"]
 
@@ -125,7 +128,9 @@ class TracingMiddleware:
     request gets a root span named ``golem.request`` (the endpoint renames it
     once the topology resolves), the trace id bound into the structlog
     context for its log lines, and the trace id in an ``x-golem-trace-id``
-    response header. An untraced request passes through untouched.
+    response header. The root span ends with ERROR status when an exception
+    passes through here or the response status is 400 or above, and with OK
+    otherwise; a client disconnect leaves it unset. An untraced request passes through untouched.
 
     Args:
         app: The downstream ASGI application.
@@ -184,6 +189,9 @@ class TracingMiddleware:
             )
             # Never None inside request_trace; the fallback only satisfies the type.
             trace_id = tracing.current_trace_id() or ""
+            # For the unexpected-error reply, which is sent from outside this
+            # middleware and so never passes _send_with_trace_id below.
+            record_in_scope_state(scope, TRACE_ID_STATE_KEY, trace_id)
 
             async def _send_with_trace_id(message: ASGIMessage) -> None:
                 if message["type"] == "http.response.start":
@@ -195,9 +203,13 @@ class TracingMiddleware:
                     # annotate, not set_attributes: this runs in whatever
                     # context the response is sent from, where the current
                     # span may be a child of the root.
-                    tracing.annotate(
-                        tracing.REQUEST_SCOPE, {HTTP_RESPONSE_STATUS_CODE: message.get("status")}
-                    )
+                    status = message.get("status")
+                    tracing.annotate(tracing.REQUEST_SCOPE, {HTTP_RESPONSE_STATUS_CODE: status})
+                    if isinstance(status, int) and status >= HTTP_ERROR_STATUS_FLOOR:
+                        # An error response is a failed request even though no
+                        # exception passes through here (FastAPI turned it
+                        # into a reply further in).
+                        tracing.mark_error(f"HTTP {status}", scope=tracing.REQUEST_SCOPE)
                 await send(message)
 
             structlog.contextvars.bind_contextvars(trace_id=trace_id)

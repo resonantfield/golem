@@ -473,6 +473,11 @@ class TestResearchTree:
         for span in (first, second):
             admission = tree.child(span, "admission.chat")
             assert attrs(admission)["golem.phase"] == "decide"
+            # The guard numbers are recorded when no guard fires too.
+            remaining = attrs(span)["golem.assess.seconds_remaining"]
+            assert isinstance(remaining, float)
+            assert 120.0 < remaining <= 600.0
+            assert attrs(span)["golem.assess.dispatch_floor_seconds"] == 120.0
 
     async def test_synthesize(self, tree: _Tree) -> None:
         synthesize = tree.child(tree.root, "research.synthesize")
@@ -561,6 +566,8 @@ class TestResearchVariants:
         assess = tree.child(tree.root, "research.assess")
         got = attrs(assess)
         assert got["golem.assess.guard"] == "round_cap"
+        assert isinstance(got["golem.assess.seconds_remaining"], float)
+        assert got["golem.assess.dispatch_floor_seconds"] == 120.0
         assert got["golem.stopped_on_limit"] is True
         assert got["golem.stop_reason"]
         assert "golem.decision" not in got

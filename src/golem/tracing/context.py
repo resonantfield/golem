@@ -48,6 +48,10 @@ TOOL: str = OpenInferenceSpanKindValues.TOOL.value
 
 REQUEST_SCOPE = "request"
 CANCELLED = "golem.cancelled"
+# Set on the root span when the client went away mid-stream. A span carrying it
+# is not given OK status: the response block returns normally on a disconnect,
+# but the run was abandoned, not completed.
+CLIENT_DISCONNECTED = "golem.client_disconnected"
 
 # The attribute key each label is emitted under. A label key always ends in a
 # component that says what the value is, so no label is also a namespace
@@ -117,6 +121,24 @@ def _apply(target: Span, attributes: Attributes, limit: int) -> None:
         target.set_attribute(
             TRUNCATION_COUNT, (previous if isinstance(previous, int) else 0) + truncated
         )
+
+
+def _ended_normally_unmarked(sp: Span) -> bool:
+    """Return whether a span leaving its block normally should be given OK.
+
+    Args:
+        sp: The span about to end.
+
+    Returns:
+        ``True`` when the status is still unset and the span is not marked as
+        abandoned by a client disconnect. ``False`` for a span type that does
+        not expose its status (a non-recording span).
+    """
+    if not isinstance(sp, ReadableSpan):
+        return False
+    if sp.status.status_code is not StatusCode.UNSET:
+        return False
+    return not (sp.attributes or {}).get(CLIENT_DISCONNECTED, False)
 
 
 def _capped(attributes: Attributes | None, limit: int) -> dict[str, AttributeValue]:
@@ -216,6 +238,10 @@ class _SpanScope:
         elif isinstance(exc, Exception):
             sp.record_exception(exc)
             sp.set_status(StatusCode.ERROR, f"{type(exc).__name__}: {exc}")
+        elif exc is None and _ended_normally_unmarked(sp):
+            # Only a normal exit earns OK. The SDK ignores later status changes
+            # once OK is set, so this is decided last, at the end of the block.
+            sp.set_status(StatusCode.OK)
         sp.end()
         _FRAME.reset(self._token)
 
@@ -226,9 +252,11 @@ def request_trace(
     """Activate tracing for one request and open its root span.
 
     The root span is the current span for the block and is registered under
-    the scope ``"request"``. On exit the span ends and the previous (untraced)
-    state is restored; work still running in tasks created inside the block
-    keeps its own copy of the context, so its spans join the same trace.
+    the scope ``"request"``. On exit the span ends (with the same status rule
+    as :func:`span`, except that a root marked ``golem.client_disconnected``
+    is left unset) and the previous (untraced) state is restored; work still
+    running in tasks created inside the block keeps its own copy of the
+    context, so its spans join the same trace.
 
     Args:
         tracer: The tracer of the project this trace belongs to.
@@ -278,7 +306,9 @@ def span(
 
     The span carries the OpenInference span kind and every active label. An
     exception leaving the block is recorded with error status and re-raised;
-    a cancellation sets ``golem.cancelled`` without error status.
+    a cancellation sets ``golem.cancelled`` and leaves the status unset. A
+    block that exits normally ends the span with OK status, unless its status
+    was already set inside the block.
 
     Args:
         name: The span name.
@@ -379,6 +409,26 @@ def record_exception(exc: Exception, *, scope: str | None = None) -> None:
         return
     target.record_exception(exc)
     target.set_status(StatusCode.ERROR, f"{type(exc).__name__}: {exc}")
+
+
+def mark_error(description: str, *, scope: str | None = None) -> None:
+    """Set error status on a span without recording an exception.
+
+    For a failure that is not an exception at this point, such as an HTTP
+    error response. No-op when untraced or when the scope is unknown.
+
+    Args:
+        description: The status description.
+        scope: Mark the span registered under this scope; ``None`` for the
+            current span.
+    """
+    frame = _FRAME.get()
+    if frame is None:
+        return
+    target = frame.current if scope is None else frame.scopes.get(scope)
+    if target is None:
+        return
+    target.set_status(StatusCode.ERROR, description)
 
 
 def annotate(scope: str, attributes: Attributes) -> None:

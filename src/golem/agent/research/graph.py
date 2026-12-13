@@ -732,11 +732,20 @@ async def assess(
         A partial state update setting ``plan`` (and ``stopped_on_limit`` /
         ``budget_usage`` as applicable).
     """
+    # Read once on entry, ahead of the round-cap guard, so the span carries the
+    # numbers behind the time guards whichever guard fires (or none). Nothing
+    # awaits between here and the time guards unless the round cap returns.
+    remaining = state["deadline"] - asyncio.get_running_loop().time()
+    tracing.set_attributes(
+        {
+            "golem.assess.seconds_remaining": remaining,
+            "golem.assess.dispatch_floor_seconds": _DISPATCH_FLOOR_SECONDS,
+        }
+    )
     if state["round"] >= limits.max_rounds:
         await emitter.emit("synthesizing", f"Round cap ({limits.max_rounds}) reached.")
         _trace_assess_stop(_STOP_ROUND_CAP, guard="round_cap")
         return {"plan": None, "stopped_on_limit": True, "stop_reason": _STOP_ROUND_CAP}
-    remaining = state["deadline"] - asyncio.get_running_loop().time()
     if remaining <= 0:
         await emitter.emit("synthesizing", "Wall-clock deadline reached; synthesizing.")
         _trace_assess_stop(_STOP_DEADLINE, guard="deadline")

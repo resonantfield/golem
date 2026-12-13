@@ -279,6 +279,93 @@ class TestSwitchOn:
         assert "trace_id" not in structlog.contextvars.get_contextvars()
 
 
+class TestRootStatus:
+    """The root span's status follows the response."""
+
+    async def test_200_response_ends_ok(self, traced: TracedApp) -> None:
+        traced.mem.runtime.set_enabled(True)
+        response = await traced.chat()
+        assert response.status_code == 200
+        assert _roots(traced.mem, TraceMode.AD_HOC)[0].status.status_code is StatusCode.OK
+
+    async def test_status_400_or_above_ends_error(self, traced: TracedApp) -> None:
+        traced.mem.runtime.set_enabled(True)
+        response = await traced.chat(model="nope")
+        assert response.status_code == 404
+        status = _roots(traced.mem, TraceMode.AD_HOC)[0].status
+        assert status.status_code is StatusCode.ERROR
+        assert status.description == "HTTP 404"
+
+    async def test_streamed_request_that_completes_ends_ok(self, traced: TracedApp) -> None:
+        traced.mem.runtime.set_enabled(True)
+        response = await traced.chat(stream=True)
+        assert response.status_code == 200
+        assert response.text.rstrip().endswith("[DONE]")
+        spans = traced.mem.spans()
+        assert len(spans) > 1
+        assert {s.status.status_code for s in spans} == {StatusCode.OK}
+
+    async def test_client_disconnect_leaves_the_root_unset(self) -> None:
+        """Pinned as it was before OK was added: a disconnect is not a success."""
+        mem = MemoryTracing(enabled=True)
+        config = make_config()
+        started = asyncio.Event()
+
+        async def never_returns(*args: Any, **kwargs: Any) -> Any:  # noqa: ANN401
+            started.set()
+            await asyncio.sleep(30)
+
+        mock_client = make_scripted_client([])
+        mock_client.chat = AsyncMock(side_effect=never_returns)
+        mock_client.name = "mock"
+        app = create_app(config=config)
+        with patch("golem.api.dependencies.LLMClient", return_value=mock_client):
+            await setup_dependencies(
+                app,
+                config=config,
+                probe_factory=lambda _server_type: _ScriptedProbe(),
+                tracing=mem.runtime,
+            )
+        body = json.dumps(
+            {"model": "mock", "stream": True, "messages": [{"role": "user", "content": "hi"}]}
+        ).encode()
+        delivered = False
+
+        async def receive() -> dict[str, Any]:
+            nonlocal delivered
+            if not delivered:
+                delivered = True
+                return {"type": "http.request", "body": body, "more_body": False}
+            await started.wait()
+            return {"type": "http.disconnect"}
+
+        async def send(message: dict[str, Any]) -> None:
+            return None
+
+        scope: dict[str, Any] = {
+            "type": "http",
+            "asgi": {"version": "3.0", "spec_version": "2.3"},
+            "http_version": "1.1",
+            "method": "POST",
+            "path": CHAT,
+            "raw_path": CHAT.encode(),
+            "query_string": b"",
+            "root_path": "",
+            "headers": [(b"content-type", b"application/json")],
+            "client": ("test", 1),
+            "server": ("test", 80),
+            "scheme": "http",
+            "app": app,
+        }
+        try:
+            await app(scope, receive, send)
+            root = _roots(mem, TraceMode.AD_HOC)[0]
+            assert attrs(root)["golem.client_disconnected"] is True
+            assert root.status.status_code is StatusCode.UNSET
+        finally:
+            await teardown_dependencies(app)
+
+
 class TestForced:
     """A forced request goes to the eval project whatever the switch says."""
 
