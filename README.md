@@ -119,7 +119,7 @@ In Open WebUI, add an OpenAI-compatible connection whose base URL ends in `/v1`,
 - `http://<golem-host>:8100/v1`, or
 - `http://golem:8100/v1` from a container on the same Docker network (compose names the container `golem`).
 
-Golem checks no API key. Each topology appears as one model whose id is its `display_name` (`Golem Quick` and `Golem Research` in the example config). A request may name a topology by its `display_name` or by its config key; an unknown name returns 404.
+Golem checks no API key. Each topology appears as one model whose id is its `display_name` (`Golem Quick` and `Golem Research` in the example config). A request may name a topology by its `display_name` or by its config key; an unknown name returns 404 (see [Error replies](#error-replies)).
 
 **Token usage.** Golem reports usage in the OpenAI `usage` shape: always on a blocking response, and on a streamed one only when the request sets `stream_options.include_usage`, which Open WebUI sends when a model's Usage capability is on. The figures sum every backend call the request made, so they are many times the size of the conversation (see Token Usage Reporting in [docs/architecture.md](docs/architecture.md)).
 
@@ -147,6 +147,42 @@ In Quick, each LLM call adds a `Calling LLM...` line. `[thinking]` lines carry n
 | `GET /health` | Always 200. `ok`, or `degraded` when a backend is down; per-component health for backends and tools |
 | `GET /` | HTML status page: live health plus the loaded config, with each backend's settings checked against what its server reports |
 | `GET /docs` | FastAPI's generated API docs (schema at `/openapi.json`) |
+
+## Error replies
+
+Every error reply Golem writes has the OpenAI error shape, with `x-request-id` (and `x-golem-trace-id` when the request is traced) in the headers:
+
+```json
+{"error": {"message": "The request is longer than the model's context window.", "type": "invalid_request_error", "param": "messages", "code": "context_length_exceeded"}}
+```
+
+**A request Golem cannot run** (`type` `invalid_request_error`):
+
+| Status | `code` | When |
+|---|---|---|
+| 404 | `model_not_found` | `model` names no topology |
+| 400 | `invalid_request` | no usable messages, message content that is neither a string nor a list of parts, a topology whose builder is unsupported, or a body that fails validation (the reply names up to three fields and never echoes the input) |
+
+**A run that fails.** When a model server refuses, fails, times out or cannot be reached, the failure is classified into one of six kinds:
+
+| `code` | When | Status (not streamed) | `type` |
+|---|---|---|---|
+| `context_length_exceeded` | the model server answered 400 and said the prompt exceeds its context window | 400 | `invalid_request_error` |
+| `backend_timeout` | the call timed out or its stream stalled | 504 | `server_error` |
+| `backend_rejected` | the model server answered another 4xx | 502 | `server_error` |
+| `backend_error` | the model server answered 5xx | 502 | `server_error` |
+| `backend_unavailable` | the model server could not be reached, or no backend answered within the retries or the deadline | 503 | `server_error` |
+| `internal_error` | anything else | 500 | `server_error` |
+
+- **Not streamed:** the reply is the JSON error with the status above.
+- **Streamed:** the status (200) is already sent, so the failure arrives in the stream in place of the answer: a fixed sentence for the kind, then `Reference: <request id>`, then the usage chunk (if requested) and `[DONE]`. Give that reference to whoever runs the server; it is the `correlation_id` of the request's log lines.
+- **No model server text is shown to a caller.** The messages are fixed texts written by Golem, with at most the upstream status code. The model server's own error body stays in the log (`run failed`, `chat request failed`) and in the trace.
+- **Context length** is recognized from vLLM's error text. A llama-server context overflow is reported as `backend_rejected` until its error text has been captured.
+- **Research contains most model server failures itself**: a failed planning call returns a short fallback message, and a failed synthesis returns a report compiled from the findings, both as an ordinary 200 answer. The kinds above reach a Research caller only for what Research does not contain.
+
+**A tool name the model invents** is not a failed run. The call becomes a failed tool result that names the tools on offer, the model continues, and the call is not charged to the tool budget.
+
+Starlette's own replies for an unknown path (404) and a wrong method (405) keep their `{"detail": ...}` body, and the tracing switch routes are unchanged.
 
 ## Docker deployment
 
@@ -260,8 +296,9 @@ Top-level keys can be overridden with `GOLEM_`-prefixed environment variables (f
 ## Observability
 
 - **Logging.** Golem logs through structlog, with three independent knobs, each with a `GOLEM_` override: `log_level` (the root level), `log_format` (`json`, `console`, or `auto`: console at `DEBUG`, JSON otherwise) and `log_third_party_level` (the `httpx`, `httpcore` and `uvicorn.access` loggers, default `WARNING`). In JSON output a logged exception's traceback is rendered as text under the `exception` key. The log handler replaces the query string of any logged `httpx.URL` with `?<redacted>`, so httpx's `HTTP Request:` lines do not carry the Browserless token or search queries. The page-extraction libraries are pinned to `ERROR` so their warnings do not copy fetched page text into the logs.
-- **Correlation IDs.** Each request gets a correlation ID (UUID7), reused from an inbound `x-request-id` or `x-correlation-id` header when present and returned as `x-request-id`. It is bound to every log line of the request and threaded into agent state and status events. The checkpointer thread is a separate server-generated id, so a reused client header never aliases a run.
+- **Correlation IDs.** Each request gets a correlation ID (UUID7), reused from an inbound `x-request-id` or `x-correlation-id` header when present and returned as `x-request-id`. It is bound to every log line of the request and threaded into agent state and status events. The checkpointer thread is a separate server-generated id, so a reused client header never aliases a run. Error replies carry `x-request-id` too, the 500 for an unexpected failure included, and a failed stream prints the id as its `Reference:` line.
 - **Per-run log lines.** Every graph run logs a `graph invoke` line (thread id, topology, state keys) and a `request usage` line (summed prompt and completion tokens and call counts), including runs a client disconnect cut short.
+- **Tracing (optional).** With an OTLP/HTTP endpoint configured under `observability.tracing`, Golem exports an OpenTelemetry trace per chat request to a trace store such as Phoenix: one root span, and beneath it a span for every graph node, research worker, admission decision, LLM call (the request as sent, the reply, reasoning and token counts) and tool call. A switch on the status page turns tracing on for ordinary traffic, and a request carrying `x-golem-trace: 1` is always traced, into a separate eval project. Export runs in the background and never fails a request. Spans carry a status: OK when their work finished, ERROR when an exception left them, the reply status was 400 or above, the run failed (the root span then also carries `golem.failure.kind`) or a tool reported failure; a failed tool marks only its own span, and a client disconnect leaves the root unset. A traced reply, error replies included, carries the trace id in `x-golem-trace-id`. Research spans also record the wall clock left when each assessment starts (`golem.assess.*`) and what the worker finalize trim removed (`golem.finalize.transcript.*`). Traces hold full request content, client system prompts included. Setup, the per-request rules and the privacy note are in [docs/configuration.md](docs/configuration.md#tracing).
 - **Health.** The monitor probes backends and tools at startup and then every `health_interval` seconds (`health_timeout` per probe). Only a down backend marks the system `degraded`; a down tool is shown but does not. A request-path transport failure marks a backend down until the next probe sees it answer.
 
 ## Adding tools
@@ -395,7 +432,8 @@ Notes:
 - **Request `temperature` and `max_tokens` are ignored.** They are accepted for compatibility; Golem applies its own sampling settings.
 - **Research reads only the latest user turn**, plus the carried-forward report on a continuation. Earlier turns and client system prompts (such as Open WebUI's) do not reach it. Quick receives the whole history and merges client system prompts beneath its own.
 - **The final answer is not token-streamed.** Status lines stream live; the answer arrives as one chunk when the run finishes.
-- **A mid-stream failure sends no error text.** The client keeps the status lines already sent (and the usage chunk, if requested); the error appears only in the server log.
+- **A failed stream ends with a fixed message, not an HTTP error.** A streamed request has already answered 200 when the run starts, so a failure arrives as a short text and a reference id in place of the answer (see [Error replies](#error-replies)). The stream carries no machine-readable error, and the text becomes part of the chat history the client resends.
+- **A llama-server context overflow is not recognized as one.** Only vLLM's context-length error text is matched today; other servers' overflows are reported as `backend_rejected`.
 - **Checkpoints accumulate.** Both graphs use LangGraph's in-memory `MemorySaver` with a fresh thread per request, and nothing deletes old threads, so memory use grows for the life of the process. This is inferred from the code, not measured.
 - **No authentication.** Run Golem on a trusted network or behind a proxy that adds auth.
 - **`fetch_webpage` refuses URLs the model invented.** A fetchable URL must come from a user message, a `web_search` result or a link on a page already fetched in the same run (in Research, by the same worker). Asking for a page by a URL the model has to guess gets a refusal telling it to search instead.
@@ -408,7 +446,7 @@ Golem is developed with AI assistance. Claude Code implements each change from a
 
 ## Roadmap
 
-The milestone history and what comes next are in the Roadmap section of [docs/architecture.md](docs/architecture.md). Planned for 0.2.x: OpenTelemetry tracing, and measuring `MemorySaver` checkpoint growth.
+The milestone history and what comes next are in the Roadmap section of [docs/architecture.md](docs/architecture.md). Shipped in v0.2.1 (M2.5): OpenTelemetry tracing to Phoenix, and clear replies for failed requests. Planned: measuring `MemorySaver` checkpoint growth (0.2.x) and final-answer token streaming.
 
 ## License
 

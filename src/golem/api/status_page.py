@@ -11,16 +11,21 @@ simpler liveness view. When a config is passed, the page adds where it was loade
 from, each backend's settings beside what its server reports (flagging any
 mismatch), the topologies, and the remaining top-level settings. The comparison
 happens here rather than in the monitor so the monitor stays config-blind.
+
+A Tracing section shows the runtime tracing switch, the trace endpoint check and
+export health per project, with a plain HTML form button to flip the switch.
 """
 
 import html
 from collections.abc import Mapping
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Final
 
 from golem.config import BackendConfig, ConfigSource, GolemConfig, TopologyConfig
 from golem.health.models import HealthState, HealthStatus
 from golem.health.probes import BackendHealth, BackendInfo, BackendState, BackendStatusRow
+from golem.tracing import EndpointCheck, ExportStatus, TraceMode, TracingRuntime
 
 # Seconds in a minute and tokens in a "k", named to satisfy ruff's magic-value rule.
 _MINUTE = 60
@@ -83,7 +88,70 @@ border-left:2px solid #d0d7de;font-family:ui-monospace,monospace;font-size:.8rem
 td.nowrap{white-space:nowrap}
 .dot{font-size:.8rem;vertical-align:middle}
 .warn{color:#9a6700;font-weight:600}
+form{margin:0}
+button{font:inherit;padding:.2rem .8rem;cursor:pointer}
 """
+
+
+@dataclass(frozen=True)
+class TracingStatus:
+    """What the status page shows about tracing, captured at render time.
+
+    Never carries the API key, only whether one was found.
+
+    Args:
+        available: Whether a trace endpoint is configured.
+        enabled: The runtime switch.
+        changed_at: When the switch was flipped at runtime, or ``None`` while
+            it holds the golem.yaml value.
+        endpoint: The configured OTLP traces URL, or ``None``.
+        project: The ad hoc project name.
+        eval_project: The eval project name.
+        api_key_env: Name of the environment variable the key is read from.
+        api_key_present: Whether that variable held a key at startup.
+        endpoint_check: Result of the latest endpoint check.
+        exports: Export health by project name.
+    """
+
+    available: bool
+    enabled: bool
+    changed_at: datetime | None
+    endpoint: str | None
+    project: str
+    eval_project: str
+    api_key_env: str
+    api_key_present: bool
+    endpoint_check: EndpointCheck
+    exports: Mapping[str, ExportStatus]
+
+    @classmethod
+    def from_runtime(cls, runtime: TracingRuntime) -> "TracingStatus":
+        """Capture the current state of a tracing runtime.
+
+        Args:
+            runtime: The process's tracing runtime.
+
+        Returns:
+            The snapshot to render.
+        """
+        exports: dict[str, ExportStatus] = {}
+        if runtime.available:
+            exports = {
+                runtime.project: runtime.export_status(TraceMode.AD_HOC),
+                runtime.eval_project: runtime.export_status(TraceMode.EVAL),
+            }
+        return cls(
+            available=runtime.available,
+            enabled=runtime.enabled,
+            changed_at=runtime.changed_at,
+            endpoint=runtime.endpoint,
+            project=runtime.project,
+            eval_project=runtime.eval_project,
+            api_key_env=runtime.api_key_env,
+            api_key_present=runtime.api_key_present,
+            endpoint_check=runtime.endpoint_check(),
+            exports=exports,
+        )
 
 
 def refresh_seconds(health_interval: float) -> int:
@@ -583,6 +651,88 @@ def _config_sections(config: GolemConfig, backends: dict[str, BackendStatusRow])
     )
 
 
+def _export_cell(status: ExportStatus, now: datetime) -> str:
+    """Render one project's export health as a single line of text.
+
+    Args:
+        status: The project's export status.
+        now: The reference time for relative values.
+
+    Returns:
+        Plain (unescaped) text.
+    """
+    if status.last_result == "never":
+        return "never exported"
+    return (
+        f"last {status.last_result} {_relative_time(status.last_export_at, now)}, "
+        f"last success {_relative_time(status.last_success_at, now)}, "
+        f"{status.spans_exported} spans exported, "
+        f"{status.batches_failed} failed batches, "
+        f"{status.attr_chars_exported} attribute characters exported"
+    )
+
+
+def _tracing_section(status: TracingStatus, now: datetime) -> str:
+    """Render the Tracing section: state, endpoint, export health and the switch.
+
+    Args:
+        status: The tracing snapshot.
+        now: The reference time for relative values.
+
+    Returns:
+        An ``<h2>`` and a ``<table>``. The switch form is left out when no
+        endpoint is configured.
+    """
+    if status.changed_at is None:
+        origin = "golem.yaml default"
+    else:
+        origin = f"changed at runtime at {_timestamp(status.changed_at)}, reverts on restart"
+    state = f"{'ON' if status.enabled else 'OFF'}, {origin}"
+    endpoint = (
+        status.endpoint
+        if status.endpoint is not None
+        else "not configured: set observability.tracing.endpoint"
+    )
+    key = f"{'present' if status.api_key_present else 'absent'} (env {status.api_key_env})"
+    check = status.endpoint_check
+    if check.outcome == "unchecked":
+        check_text = "unchecked"
+    else:
+        code = f" (HTTP {check.status_code})" if check.status_code is not None else ""
+        check_text = f"{check.outcome}{code}, {_relative_time(check.checked_at, now)}"
+    rows: list[tuple[str, str]] = [
+        ("State", html.escape(state)),
+        ("Endpoint", html.escape(endpoint)),
+        (
+            "Projects",
+            html.escape(f"ad hoc: {status.project}, eval: {status.eval_project}"),
+        ),
+        ("API key", html.escape(key)),
+        ("Endpoint check", html.escape(check_text)),
+    ]
+    rows.extend(
+        (f"Export, {html.escape(project)}", html.escape(_export_cell(export, now)))
+        for project, export in status.exports.items()
+    )
+    if status.available:
+        action, label = (
+            ("/tracing/off", "Turn tracing off")
+            if status.enabled
+            else ("/tracing/on", "Turn tracing on")
+        )
+        rows.append(
+            (
+                "Switch",
+                f'<form method="post" action="{action}">'
+                f'<button type="submit">{label}</button></form>',
+            )
+        )
+    body = "".join(
+        f'<tr><td class="nowrap">{name}</td><td>{value}</td></tr>' for name, value in rows
+    )
+    return f"<h2>Tracing</h2><table>{body}</table>"
+
+
 def render_status_page(
     *,
     degraded: bool,
@@ -592,6 +742,7 @@ def render_status_page(
     supervisor_backends: frozenset[str] = frozenset(),
     config: GolemConfig | None = None,
     config_source: ConfigSource | None = None,
+    tracing: TracingStatus | None = None,
 ) -> str:
     """Return a complete HTML document for the status page.
 
@@ -608,6 +759,8 @@ def render_status_page(
             sections; when ``None``, those sections are omitted.
         config_source: Where ``config`` was loaded from, shown under the header
             when given.
+        tracing: The tracing snapshot. When given, a Tracing section follows the
+            external tools table.
 
     Returns:
         A self-contained HTML document string with an inline stylesheet, a meta
@@ -625,6 +778,7 @@ def render_status_page(
         window = f"last {config.health_interval:g}s"
     provenance = _provenance_line(config_source) if config_source is not None else ""
     config_html = _config_sections(config, backends) if config is not None else ""
+    tracing_html = _tracing_section(tracing, now) if tracing is not None else ""
     return (
         "<!DOCTYPE html>"
         '<html lang="en">'
@@ -641,6 +795,7 @@ def render_status_page(
         f"{_backend_table(backends, now, supervisor_backends, window)}"
         "<h2>External tools</h2>"
         f"{_component_table(tools, now)}"
+        f"{tracing_html}"
         f"{config_html}"
         "</body>"
         "</html>"

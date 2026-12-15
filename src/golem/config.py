@@ -301,6 +301,91 @@ class ServerConfig(BaseModel):
     port: int = 8100
 
 
+class TracingExportConfig(BaseModel):
+    """Batching parameters for the background trace exporter.
+
+    One span can carry hundreds of kilobytes of content, so the queue is
+    bounded to cap memory while the trace store is unreachable and batches are
+    small to keep each export request modest.
+
+    Args:
+        max_queue_size: Finished spans held for export; when full, the oldest
+            waiting span is dropped.
+        max_batch_size: Spans sent per export request. Must not exceed
+            ``max_queue_size``; ``load_config`` rejects a larger value.
+        schedule_delay_ms: Milliseconds between export rounds.
+        timeout_seconds: Time one export request may take, retries included.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    max_queue_size: int = Field(default=512, ge=16)
+    max_batch_size: int = Field(default=16, ge=1)
+    schedule_delay_ms: int = Field(default=2000, ge=100)
+    timeout_seconds: float = Field(default=10.0, gt=0)
+
+
+class TracingConfig(BaseModel):
+    """OpenTelemetry trace export to an OTLP/HTTP endpoint (Phoenix).
+
+    Args:
+        enabled: The startup value of the runtime tracing switch. Requires
+            ``endpoint``.
+        endpoint: Full OTLP/HTTP traces URL, e.g.
+            ``http://phoenix:6006/v1/traces``. ``None`` makes tracing
+            unavailable: nothing is ever traced and the switch is hidden.
+        api_key_env: NAME of the environment variable holding the bearer token.
+            The token itself never goes in golem.yaml, because the status page
+            renders every config value without auth.
+        project: Project that switch-on traces are sent to.
+        eval_project: Project that header-forced traces are sent to.
+        max_attribute_chars: Per-attribute size cap; a longer value is cut with
+            a visible marker.
+        export: Batching parameters for the background exporter.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool = False
+    endpoint: str | None = None
+    api_key_env: str = "PHOENIX_API_KEY"
+    project: str = "golem"
+    eval_project: str = "golem-evals"
+    max_attribute_chars: int = Field(default=262_144, ge=1024)
+    export: TracingExportConfig = Field(default_factory=TracingExportConfig)
+
+    @field_validator("endpoint")
+    @classmethod
+    def _require_http_scheme(cls, value: str | None) -> str | None:
+        """Reject an endpoint that is not an http or https URL.
+
+        Args:
+            value: The configured endpoint, or ``None``.
+
+        Returns:
+            The value unchanged.
+
+        Raises:
+            ValueError: If the value does not start with ``http://`` or
+                ``https://``.
+        """
+        if value is not None and not value.startswith(("http://", "https://")):
+            raise ValueError("endpoint must start with http:// or https://")
+        return value
+
+
+class ObservabilityConfig(BaseModel):
+    """Observability settings.
+
+    Args:
+        tracing: Trace export settings.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    tracing: TracingConfig = Field(default_factory=TracingConfig)
+
+
 class GolemConfig(BaseSettings):
     """Root configuration. Loaded from golem.yaml at startup.
 
@@ -330,6 +415,8 @@ class GolemConfig(BaseSettings):
             (``GOLEM_HEALTH_INTERVAL``).
         health_timeout: Per-probe timeout for the health monitor in seconds
             (``GOLEM_HEALTH_TIMEOUT``).
+        observability: Trace export settings (``GOLEM_OBSERVABILITY`` as a JSON
+            object).
     """
 
     backends: dict[str, BackendConfig]
@@ -341,6 +428,7 @@ class GolemConfig(BaseSettings):
     log_format: Literal["auto", "json", "console"] = "auto"
     log_third_party_level: str = "WARNING"
     server: ServerConfig = ServerConfig()
+    observability: ObservabilityConfig = ObservabilityConfig()
     health_interval: float = 30.0
     health_timeout: float = 5.0
 
@@ -487,7 +575,8 @@ def load_config(yaml_path: Path = Path("golem.yaml")) -> GolemConfig:
 
     Raises:
         ConfigurationError: If any topology references a backend that is not
-            defined in the ``backends`` section.
+            defined in the ``backends`` section, tracing is enabled with no
+            endpoint, or the trace export batch size exceeds the queue size.
         pydantic.ValidationError: If required fields are missing or values
             are invalid.
     """
@@ -539,5 +628,22 @@ def load_config(yaml_path: Path = Path("golem.yaml")) -> GolemConfig:
                         f"backend '{backend_name}'. Known backends: "
                         f"{list(config.backends.keys())}"
                     )
+
+    tracing = config.observability.tracing
+    if tracing.enabled and tracing.endpoint is None:
+        raise ConfigurationError(
+            "observability.tracing.enabled is true but observability.tracing.endpoint "
+            "is not set. Set the endpoint to the OTLP/HTTP traces URL, or disable tracing."
+        )
+    # Checked here, endpoint or not, so a bad pair fails at load with both keys
+    # named. Otherwise the OpenTelemetry SDK raises a bare ValueError at
+    # startup, and only once an endpoint is configured.
+    export = tracing.export
+    if export.max_batch_size > export.max_queue_size:
+        raise ConfigurationError(
+            f"observability.tracing.export.max_batch_size ({export.max_batch_size}) is "
+            f"larger than observability.tracing.export.max_queue_size "
+            f"({export.max_queue_size}). Lower the batch size or raise the queue size."
+        )
 
     return config

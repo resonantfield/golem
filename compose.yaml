@@ -12,12 +12,17 @@ services:
     ports:
       - "8100:8100"
     env_file:
-      - .env                 # BROWSERLESS_TOKEN (and optional URL overrides)
+      - .env                 # BROWSERLESS_TOKEN, PHOENIX_API_KEY (and optional URL overrides)
     environment:
       # Tool services reached by service name on the shared network.
       SEARXNG_URL: ${SEARXNG_URL:-http://searxng:8080}
       BROWSERLESS_URL: ${BROWSERLESS_URL:-http://browserless:3000}
       # BROWSERLESS_TOKEN comes from .env via env_file.
+      # PHOENIX_API_KEY, the bearer token for the trace endpoint
+      # (observability.tracing in golem.yaml), also comes from .env via
+      # env_file; empty or absent means no auth header is sent. For traces to
+      # arrive, this service must share a network with the trace store
+      # (Phoenix): put Phoenix on the network below, or add its network here.
       # LLM backend URLs are NOT here; they live in the mounted golem.yaml.
     volumes:
       - ./golem.yaml:/app/golem.yaml:ro

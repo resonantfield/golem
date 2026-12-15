@@ -154,7 +154,10 @@ def configure_logging(
     # root level, so DEBUG for Golem does not drag in the httpcore firehose unless
     # explicitly asked for.
     tp_level = getattr(logging, third_party_level.upper(), logging.WARNING)
-    for noisy in ("httpx", "httpcore", "uvicorn.access"):
+    # opentelemetry and the HTTP stack its OTLP exporter uses (requests over
+    # urllib3) are pinned here too: the exporter logs every failed batch, which
+    # is useful at WARNING and above, and urllib3 logs each connection at DEBUG.
+    for noisy in ("httpx", "httpcore", "uvicorn.access", "opentelemetry", "requests", "urllib3"):
         logging.getLogger(noisy).setLevel(tp_level)
 
     # Silence trafilatura's extraction chatter (fetch_webpage). Its DEBUG/WARNING

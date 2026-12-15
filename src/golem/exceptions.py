@@ -32,6 +32,9 @@ class LLMClientError(GolemError):
         message: Human-readable description of the error.
         backend_name: Name of the backend that produced the error.
         status_code: HTTP status code, if applicable.
+        response_body: The backend's error body, truncated by the client, when
+            the backend answered with an error status. It is backend text: for
+            logs, traces and classification only, never for a caller.
     """
 
     def __init__(
@@ -39,10 +42,13 @@ class LLMClientError(GolemError):
         message: str,
         backend_name: str,
         status_code: int | None = None,
+        *,
+        response_body: str | None = None,
     ) -> None:
         super().__init__(message)
         self.backend_name = backend_name
         self.status_code = status_code
+        self.response_body = response_body
 
 
 class LLMTimeoutError(LLMClientError):
@@ -85,6 +91,32 @@ class LLMStallError(LLMClientError):
         self.seconds_since_last_event = seconds_since_last_event
         self.events_received = events_received
         self.chars_aggregated = chars_aggregated
+
+
+class InvalidRequestError(GolemError):
+    """A chat request Golem cannot run, for a reason the caller can fix.
+
+    Answered with HTTP 400 in the OpenAI error shape.
+
+    Args:
+        message: The message the caller is shown. Written by Golem; it must
+            not carry request content.
+        param: The request field the error is about, when there is one.
+    """
+
+    def __init__(self, message: str, *, param: str | None = None) -> None:
+        super().__init__(message)
+        self.param = param
+
+
+class ModelNotFoundError(GolemError):
+    """The request's ``model`` names no topology.
+
+    Answered with HTTP 404 in the OpenAI error shape.
+
+    Args:
+        message: The message the caller is shown.
+    """
 
 
 class NoCapableBackendError(GolemError):

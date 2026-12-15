@@ -158,6 +158,28 @@ log_third_party_level: "WARNING"
 # is 30. The status page refreshes at half this. Stall detection is time-based
 # (60s busy without progress), so it does not change with the interval.
 health_interval: 10
+# OpenTelemetry trace export over OTLP/HTTP (for example to Phoenix). Remove
+# this block, or leave endpoint out, to run with tracing not configured.
+# docs/configuration.md#tracing covers every key, including the export queue.
+# Traces hold full request content (client system prompt and Open WebUI Memory
+# text included). An image from before this feature rejects this block, so
+# deploy the new image first, then add it.
+observability:
+  tracing:
+    # Startup position of the runtime switch on the status page. A switch
+    # change lasts until restart. true requires endpoint.
+    enabled: false
+    # The full OTLP/HTTP traces URL; must be reachable from the container.
+    endpoint: "http://phoenix:6006/v1/traces"
+    # NAME of the environment variable holding the bearer token. Never put the
+    # token here: the status page shows this file's values.
+    api_key_env: "PHOENIX_API_KEY"
+    # Project for traces taken with the runtime switch on.
+    project: "golem"
+    # Project for requests forced with the `x-golem-trace: 1` header.
+    eval_project: "golem-evals"
+    # Per-attribute size cap in characters; longer values are cut and flagged.
+    max_attribute_chars: 262144
 # Read only by `python -m golem`. The container CMD and `make serve` always
 # bind 0.0.0.0:8100 and ignore this block.
 server:

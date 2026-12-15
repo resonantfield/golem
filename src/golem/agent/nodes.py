@@ -8,26 +8,38 @@ LangGraph sees the standard ``(state) -> dict`` signature.
 import asyncio
 import json
 import logging
+from collections.abc import Sequence
 from typing import Any
 
 from langchain_core.messages import AIMessage, BaseMessage, SystemMessage, ToolMessage
 from langchain_core.messages.tool import ToolCall
 
+from golem import tracing
 from golem.agent.prompts import merge_client_instructions
 from golem.agent.research.models import Source
 from golem.agent.state import AgentState, BudgetUsage
 from golem.config import TopologyLimits
+from golem.exceptions import ToolNotFoundError
 from golem.llm.client import LLMClient
 from golem.llm.models import ToolSchema
 from golem.status import StatusEmitter
+from golem.tools.base import ToolResult
 from golem.tools.fetch_webpage import PROVENANCE_REJECTION
 from golem.tools.registry import ToolRegistry
+from golem.tracing import SpanAttributes
 
 logger = logging.getLogger(__name__)
 
 # Sentinel stored in AIMessage.additional_kwargs when call_model hits a budget
 # limit so that should_continue can distinguish a budget stop from a normal end.
 _BUDGET_EXHAUSTED_KEY = "budget_exhausted"
+
+# A tool name the model invented can be arbitrarily long; this much of it is
+# quoted back to the model and shown in the status lines.
+_UNKNOWN_TOOL_NAME_CHARS = 80
+# The span of a call to a tool that does not exist. Fixed, so a model-invented
+# name never becomes a span name; the requested name stays in ``tool.name``.
+_UNKNOWN_TOOL_SPAN = "tool.unknown"
 
 
 def _args_summary(args: dict[str, Any]) -> str:  # noqa: ANN401
@@ -36,6 +48,34 @@ def _args_summary(args: dict[str, Any]) -> str:  # noqa: ANN401
         return json.dumps(args, ensure_ascii=False)[:120]
     except (TypeError, ValueError):
         return str(args)[:120]
+
+
+def _unknown_tool_error(name: str, offered: Sequence[str]) -> str:
+    """Return the error text for a call to a tool that does not exist.
+
+    Args:
+        name: The tool name the model produced.
+        offered: The names of the tools the model was offered in this run.
+
+    Returns:
+        The error, naming the (cut) requested tool and the offered ones. The
+        tool message the model receives is this text behind ``Error: ``.
+    """
+    names = ", ".join(offered) or "none"
+    return (
+        f"there is no tool named '{name[:_UNKNOWN_TOOL_NAME_CHARS]}'. "
+        f"Available tools: {names}. Call one of those, or answer without a tool call."
+    )
+
+
+def _sources_json(sources: list[Source]) -> str | None:
+    """Render a tool result's citable sources for its span, or ``None`` when empty."""
+    if not sources:
+        return None
+    return json.dumps(
+        [source.model_dump(mode="json", include={"url", "title", "origin"}) for source in sources],
+        ensure_ascii=False,
+    )
 
 
 def _system_text(message: SystemMessage) -> str:
@@ -165,6 +205,7 @@ async def call_model(
 
     budget_msg = await _enforce_call_budget(usage, limits, emitter)
     if budget_msg is not None:
+        tracing.set_attributes({"golem.budget_exhausted": True})
         return {
             "messages": [budget_msg],
             "budget_usage": usage,
@@ -205,6 +246,7 @@ async def execute_tools(
     registry: ToolRegistry,
     emitter: StatusEmitter,
     limits: TopologyLimits,
+    offered_tools: Sequence[str] | None = None,
 ) -> dict[str, Any]:  # noqa: ANN401
     """Execute all tool calls from the last AIMessage concurrently.
 
@@ -218,15 +260,23 @@ async def execute_tools(
        d. Build a ``ToolMessage`` with the result.
     4. Update ``budget_usage`` (every call is charged except a first-time
        provenance rejection, ``PROVENANCE_REJECTION``, which is refused before
-       any network call; a repeat rejection, an unconfigured-service message,
-       and argument validation failures are charged even though they make no
-       call) and return state updates.
+       any network call, and a call to a tool that does not exist; a repeat
+       rejection, an unconfigured-service message, and argument validation
+       failures are charged even though they make no call) and return state
+       updates.
+
+    A tool name that is not registered does not end the run: the call becomes
+    a failed tool result telling the model which tools it was offered, and the
+    loop continues.
 
     Args:
         state: Current agent state.
         registry: Tool registry to invoke tools from.
         emitter: Status emitter for intermediate updates.
         limits: Resource budget limits for this topology.
+        offered_tools: The names of the tools the model was offered in this
+            run, listed in the unknown-tool error. ``None`` means every
+            registered tool.
 
     Returns:
         Partial state dict with ``messages``, ``budget_usage``, and
@@ -243,6 +293,17 @@ async def execute_tools(
     if usage["tool_calls"] >= limits.max_tool_calls:
         logger.warning("Tool call budget exhausted", extra={"usage": usage})
         await emitter.emit("budget_warning", "Tool call budget exhausted.")
+        if tracing.is_active():
+            # One span per refused call, so a trace shows what the model asked
+            # for and why nothing ran. A refusal is not an error of the tool.
+            for tc in tool_calls:
+                with tracing.tool_span(tc["name"], call_id=tc["id"], raw_args=tc["args"]):
+                    tracing.set_attributes(
+                        {
+                            SpanAttributes.OUTPUT_VALUE: "Tool call budget exhausted.",
+                            "golem.tool.refused": "tool_budget_exhausted",
+                        }
+                    )
         error_messages = [
             ToolMessage(
                 content="Tool call budget exhausted.",
@@ -262,16 +323,51 @@ async def execute_tools(
         args: dict[str, Any] = tc["args"]  # noqa: ANN401
         call_id: str = tc["id"] or ""
 
-        await emitter.emit("tool_call", f"{name}({_args_summary(args)})")
-        result = await registry.invoke(name, args, emitter)
+        # Registered names are short; the cut only bites on a name the model
+        # invented, which must not flood the status stream.
+        shown_name = name[:_UNKNOWN_TOOL_NAME_CHARS]
+        await emitter.emit("tool_call", f"{shown_name}({_args_summary(args)})")
+        # The span covers the whole invoke, including an external tool's permit
+        # wait and re-probe: the time the agent waited, not service time.
+        with tracing.tool_span(name, call_id=tc["id"], raw_args=args) as sp:
+            known = True
+            try:
+                result = await registry.invoke(name, args, emitter)
+            except ToolNotFoundError:
+                # The model invented a tool name. That is the model's mistake,
+                # not a broken run: tell it what exists and let the loop go on.
+                known = False
+                offered = (
+                    [tool.metadata.name for tool in registry.list_tools()]
+                    if offered_tools is None
+                    else offered_tools
+                )
+                logger.warning(
+                    "Model called a tool that does not exist",
+                    extra={"tool": shown_name, "offered": list(offered)},
+                )
+                tracing.rename_current(_UNKNOWN_TOOL_SPAN)
+                result = ToolResult(
+                    success=False, data="", error=_unknown_tool_error(name, offered)
+                )
+            content = result.data if result.success else f"Error: {result.error}"
+            # A provenance rejection is refused before any network call, so it
+            # costs nothing to bill for. Charging it would push a worker toward
+            # silence for attempting something the harness stopped before the wire.
+            # A call to a tool that does not exist ran nothing either.
+            billable = known and result.error != PROVENANCE_REJECTION
+            if sp is not None:
+                tracing.record_tool_result(
+                    sp,
+                    output=content,
+                    success=result.success,
+                    error=result.error,
+                    sources_json=_sources_json(result.sources),
+                )
+                tracing.set_attributes({"golem.tool.billed": billable})
         status = "success" if result.success else f"error: {result.error}"
-        await emitter.emit("tool_result", f"{name} -> {status}")
+        await emitter.emit("tool_result", f"{shown_name} -> {status}")
 
-        content = result.data if result.success else f"Error: {result.error}"
-        # A provenance rejection is refused before any network call, so it costs
-        # nothing to bill for. Charging it would push a worker toward silence for
-        # attempting something the harness stopped before the wire.
-        billable = result.error != PROVENANCE_REJECTION
         return (
             ToolMessage(content=content, tool_call_id=call_id, name=name),
             list(result.sources),

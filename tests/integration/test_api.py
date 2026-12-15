@@ -813,6 +813,13 @@ async def test_stream_graph_still_reports_usage_when_the_graph_fails(
 
     payloads = _data_payloads("".join(chunks))
     assert payloads[-1] == "[DONE]"
+    # The failure text comes first, in place of the answer; no status line was
+    # shown, so no separator precedes it.
+    assert len(payloads) == 3
+    failure_text = json.loads(payloads[0])["choices"][0]["delta"]["content"]
+    assert failure_text.startswith("Something went wrong inside Golem.")
+    assert failure_text.endswith("Reference: c")
+    assert "graph failed mid-run" not in failure_text
     usage_chunk = json.loads(payloads[-2])
     assert usage_chunk["choices"] == []
     assert usage_chunk["usage"] == {

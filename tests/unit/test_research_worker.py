@@ -11,7 +11,13 @@ import logging
 from typing import Any
 
 import pytest
-from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, SystemMessage
+from langchain_core.messages import (
+    AIMessage,
+    BaseMessage,
+    HumanMessage,
+    SystemMessage,
+    ToolMessage,
+)
 from pydantic import BaseModel
 
 from golem.agent.prompts import assemble_system_prompt
@@ -143,6 +149,19 @@ class _FakeFetch(BaseTool[_NoArgs]):
             data="page content",
             sources=[Source(url=SOURCE_URL, title="Article")],
         )
+
+
+class _NotOffered(BaseTool[_NoArgs]):
+    """A registered tool without the research tag, so workers are not offered it."""
+
+    @property
+    def metadata(self) -> ToolMetadata:
+        return ToolMetadata(
+            name="calculator", description="fake calc", args_schema=_NoArgs, tags=frozenset()
+        )
+
+    async def execute(self, args: _NoArgs, emitter: Any) -> ToolResult:  # noqa: ANN401
+        return ToolResult(success=True, data="4")
 
 
 class _FailingWebSearch(BaseTool[_NoArgs]):
@@ -327,6 +346,61 @@ async def test_sources_accumulate_from_fetch_and_not_from_search() -> None:
 
     # Only the fetched page is a source; the search hit is not.
     assert [str(s.url) for s in final["sources"]] == [SOURCE_URL]
+
+
+async def test_unknown_tool_name_does_not_end_the_worker() -> None:
+    # The model invents a tool, is told so, then fetches and concludes. Before
+    # this was contained, the ToolNotFoundError left the worker graph and the
+    # round's gather backstop turned all the worker's work into ERRORED.
+    registry = ToolRegistry()
+    registry.register(_FakeWebSearch())
+    registry.register(_FakeFetch())
+    registry.register(_NotOffered())
+    admission = FakeAdmission(
+        [
+            AIMessage(content="", tool_calls=[{"name": "browse", "args": {}, "id": "t1"}]),
+            AIMessage(content="", tool_calls=[{"name": "fetch_webpage", "args": {}, "id": "t2"}]),
+            AIMessage(content="draft answer"),
+            _ok_finalize(),
+        ]
+    )
+    worker = build_research_worker(registry, admission, _research_config())
+
+    finding = await run_worker(
+        SUBTASK, "s1", worker=worker, admission=admission, deadline=_dl(), correlation_id="c"
+    )
+
+    assert finding.status is FindingStatus.OK
+    assert [str(s.url) for s in finding.sources] == [SOURCE_URL]
+    # The model's next input carries the error, naming only the offered tools.
+    second_call = admission.calls[1][1]
+    tool_message = second_call[-1]
+    assert isinstance(tool_message, ToolMessage)
+    assert tool_message.content == (
+        "Error: there is no tool named 'browse'. Available tools: web_search, "
+        "fetch_webpage. Call one of those, or answer without a tool call."
+    )
+
+
+async def test_unknown_tool_call_is_not_billed_to_the_worker() -> None:
+    registry = ToolRegistry()
+    registry.register(_FakeWebSearch())
+    registry.register(_FakeFetch())
+    admission = FakeAdmission(
+        [
+            AIMessage(content="", tool_calls=[{"name": "browse", "args": {}, "id": "t1"}]),
+            AIMessage(content="", tool_calls=[{"name": "fetch_webpage", "args": {}, "id": "t2"}]),
+            AIMessage(content="done"),
+        ]
+    )
+    worker = build_research_worker(registry, admission, _research_config())
+
+    final = await worker.ainvoke(
+        _worker_state(),
+        config={"configurable": {"deadline": _dl(), "worker_label": "x", "subtask_id": "s1"}},
+    )
+
+    assert final["budget_usage"]["tool_calls"] == 1
 
 
 # ---------------------------------------------------------------------------
@@ -773,14 +847,14 @@ def test_trim_transcript_keeps_seed_and_newest() -> None:
     newest = AIMessage(content="NEWEST-RESULT")
     transcript: list[BaseMessage] = [*seed, *middle, newest]
 
-    trimmed = _trim_transcript(transcript, char_budget=60)
+    trimmed = _trim_transcript(transcript, char_budget=60).messages
 
     texts = [m.content for m in trimmed]
     assert "SYSTEM-SEED" in texts and "SUBTASK-SEED" in texts  # seed preserved
     assert "NEWEST-RESULT" in texts  # newest preserved
     assert len(trimmed) < len(transcript)  # middle dropped
     # An under-budget transcript is returned unchanged.
-    assert _trim_transcript(seed, char_budget=10_000) == seed
+    assert _trim_transcript(seed, char_budget=10_000).messages == seed
 
 
 def test_nudge_fires_at_headroom_thresholds() -> None:

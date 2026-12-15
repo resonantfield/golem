@@ -13,7 +13,7 @@ from typing import Any
 
 import pytest
 import yaml
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI
 
 from golem.api.dependencies import get_graph, setup_dependencies, teardown_dependencies
 from golem.config import (
@@ -25,6 +25,7 @@ from golem.config import (
     TopologyConfig,
     TopologyLimits,
 )
+from golem.exceptions import InvalidRequestError, ModelNotFoundError
 
 
 def _backend() -> BackendConfig:
@@ -89,9 +90,13 @@ async def test_dispatch_builds_react_and_research_and_skips_unsupported() -> Non
         assert graphs["quick"].checkpointer is not None
 
         # An unsupported builder 400s rather than serving a graph.
-        with pytest.raises(HTTPException) as excinfo:
+        with pytest.raises(InvalidRequestError) as excinfo:
             get_graph(app, "collab")
-        assert excinfo.value.status_code == 400
+        assert excinfo.value.param == "model"
+        assert "unsupported builder" in excinfo.value.message
+        # An unknown topology key is a different error (answered 404).
+        with pytest.raises(ModelNotFoundError):
+            get_graph(app, "nope")
     finally:
         await teardown_dependencies(app)
 

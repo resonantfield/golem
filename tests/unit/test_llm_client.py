@@ -377,6 +377,21 @@ async def test_chat_http_error_surfaces_response_body(
 
 
 @respx.mock
+async def test_chat_http_error_carries_the_truncated_body_as_an_attribute(
+    client: LLMClient,
+) -> None:
+    """The body reaches the exception as ``response_body``, cut like the message's copy."""
+    text = "maximum context length " + "x" * 2000
+    respx.post(COMPLETIONS_URL).mock(return_value=httpx.Response(400, text=text))
+
+    with pytest.raises(LLMClientError) as exc_info:
+        await client.chat([HumanMessage(content="hello")])
+
+    assert exc_info.value.response_body == text[:500]
+    assert str(exc_info.value) == f"HTTP 400 from 'test-backend': {text[:500]}"
+
+
+@respx.mock
 async def test_chat_raises_llm_timeout_error(client: LLMClient) -> None:
     respx.post(COMPLETIONS_URL).mock(side_effect=httpx.TimeoutException("timed out"))
     with pytest.raises(LLMTimeoutError) as exc_info:
