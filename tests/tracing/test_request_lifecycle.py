@@ -456,9 +456,14 @@ class TestStreamGraphEdges:
             with mem.request():
                 chunks = [c async for c in _stream_graph(graph, _initial_state(), "thread", "cid")]
             assert chunks[-1].rstrip().endswith("[DONE]")
+            # The stream carries the fixed failure text, never the exception's.
+            assert "Something went wrong inside Golem." in chunks[-2]
+            assert "Reference: cid" in chunks[-2]
+            assert "backend exploded" not in "".join(chunks)
             root = mem.one("golem.request")
             assert root.status.status_code is StatusCode.ERROR
             assert any(e.name == "exception" for e in root.events)
+            assert attrs(root)["golem.failure.kind"] == "internal_error"
             assert "golem.client_disconnected" not in attrs(root)
         finally:
             mem.close()

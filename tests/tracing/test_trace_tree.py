@@ -627,6 +627,37 @@ class TestQuickTree:
             ("tool.calculator", 1),
         ]
 
+    async def test_unknown_tool_name_is_answered_and_the_run_continues(self, app: _App) -> None:
+        with respx.mock:
+            route = respx.post(WRK_URL).mock(
+                side_effect=_scripted(
+                    [
+                        _reply(tool_calls=[_call("look_it_up", {"q": "x"}, "c1")]),
+                        _reply("The answer is 42."),
+                    ]
+                )
+            )
+            response = await app.chat("quick", "what is 6 times 7")
+            second_request = json.loads(route.calls[1].request.content)
+        assert response.status_code == 200
+        assert response.json()["choices"][0]["message"]["content"] == "The answer is 42."
+        # The model's next input holds the error, naming the tools it was offered.
+        tool_turn = second_request["messages"][-1]
+        assert tool_turn["role"] == "tool"
+        assert tool_turn["content"] == (
+            "Error: there is no tool named 'look_it_up'. Available tools: calculator, "
+            "fetch_webpage. Call one of those, or answer without a tool call."
+        )
+        tree = _Tree(app.mem.spans())
+        tool = tree.child(tree.child(tree.root, "quick.tools"), "tool.unknown")
+        assert attrs(tool)[SpanAttributes.TOOL_NAME] == "look_it_up"
+        assert attrs(tool)["golem.tool.success"] is False
+        assert attrs(tool)["golem.tool.billed"] is False
+        assert tool.status.status_code is StatusCode.ERROR
+        assert tree.child(tree.root, "quick.tools").status.status_code is StatusCode.OK
+        assert not [s for s in tree.spans if s.name == "tool.look_it_up"]
+        assert tree.root.status.status_code is StatusCode.OK
+
     async def test_budget_exhausted_is_flagged(self) -> None:
         async with _open_app(_config(quick_llm_calls=1)) as app:
             await self._budget_run(app)

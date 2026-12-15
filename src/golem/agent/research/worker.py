@@ -481,6 +481,7 @@ def build_research_worker(
     worker_limits = _worker_limits(limits)
     worker_turn_max_tokens = limits.worker_turn_max_tokens
     tool_schemas = registry.to_schemas(tags={RESEARCH_TAG}) or None
+    offered_tools = [str(schema.function["name"]) for schema in tool_schemas or []]
     stream_thinking = config.stream_thinking
 
     async def worker_agent_node(
@@ -528,7 +529,11 @@ def build_research_worker(
         emitter = _worker_emitter(writer, config, state.get("correlation_id", "unknown"))
         with tracing.span("worker.tools", kind=tracing.CHAIN):
             return await execute_tools(
-                state, registry=registry, emitter=emitter, limits=worker_limits
+                state,
+                registry=registry,
+                emitter=emitter,
+                limits=worker_limits,
+                offered_tools=offered_tools,
             )
 
     def _remaining_low(state: WorkerState) -> bool:

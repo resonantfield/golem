@@ -10,9 +10,11 @@ from pathlib import Path
 from typing import Any
 
 import structlog
-from fastapi import FastAPI, HTTPException, Request, Response
+from fastapi import FastAPI, Request, Response
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import HTMLResponse, PlainTextResponse, RedirectResponse, StreamingResponse
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, SystemMessage
+from pydantic import ValidationError
 
 from golem import tracing
 from golem.agent.prompts import resolve_golem_md
@@ -22,7 +24,17 @@ from golem.api.dependencies import get_graph, setup_dependencies, teardown_depen
 from golem.api.error_reply import (
     CORRELATION_ID_STATE_KEY,
     record_in_scope_state,
+    request_error_handler,
     unexpected_error_handler,
+    validation_error_handler,
+)
+from golem.api.failures import (
+    RUN_FAILURE_TYPES,
+    classify_failure,
+    failure_chat_text,
+    failure_response,
+    log_run_failed,
+    mark_failure_on_root,
 )
 from golem.api.models import (
     ChatCompletionChoice,
@@ -58,6 +70,7 @@ from golem.config import (
     describe_config_source,
     load_config,
 )
+from golem.exceptions import InvalidRequestError, ModelNotFoundError
 from golem.health.monitor import HealthMonitor
 from golem.llm.usage import UsageTally, activate_usage_tally, deactivate_usage_tally
 from golem.logging_config import configure_logging
@@ -72,6 +85,9 @@ logger = logging.getLogger(__name__)
 # keeps the connection alive; used to collapse repeated heartbeat status lines to
 # a single visible line per phase.
 _SSE_KEEPALIVE = ": keepalive\n\n"
+# Sent between the status lines and the answer (or the failure text), so the
+# answer renders as its own paragraph outside the status blockquote.
+_ANSWER_SEPARATOR = "\n\n---\n\n"
 
 # Minimal ASGI type aliases. Pure ASGI (not BaseHTTPMiddleware) so the bound
 # correlation ID propagates into the endpoint, graph nodes, and SSE generator,
@@ -163,31 +179,64 @@ def _convert_messages(raw: list[dict[str, Any]]) -> list[Any]:  # noqa: ANN401
 
     Returns:
         List of langchain-core ``BaseMessage`` instances.
+
+    Raises:
+        InvalidRequestError: If a message's content is neither a string nor a
+            list of content parts; the error names the message's index.
     """
     result: list[BaseMessage] = []
-    for msg in raw:
-        role = msg.get("role", "")
-        # The OpenAI format allows an explicit ``"content": null``.
-        # ``.get(key, default)`` only covers a missing key, and langchain-core
-        # messages reject None, so normalize null too.
-        content = msg.get("content")
-        if content is None:
-            content = ""
-        if role == "user":
-            result.append(HumanMessage(content=content))
-        elif role == "assistant":
-            # A text-less assistant turn is a client-side tool call (Open WebUI
-            # appends one after the latest user turn to preload memories,
-            # skills, or knowledge). Golem does not replay client tool calls and
-            # already drops their ``tool`` results, and an empty assistant turn
-            # would trail the user's question and shadow the research
-            # continuation marker, which only the latest assistant turn carries.
-            if not content:
-                continue
-            result.append(AIMessage(content=content))
-        elif role == "system":
-            result.append(SystemMessage(content=content))
+    for index, msg in enumerate(raw):
+        try:
+            converted = _convert_message(msg)
+        except ValidationError as exc:
+            # langchain-core message models reject content that is not a string
+            # or a list of parts (a number, a bool, a bare object). The
+            # pydantic error would echo the input, so only the index is named.
+            raise InvalidRequestError(
+                f"messages[{index}].content: must be a string or a list of content parts.",
+                param="messages",
+            ) from exc
+        if converted is not None:
+            result.append(converted)
     return result
+
+
+def _convert_message(msg: dict[str, Any]) -> BaseMessage | None:  # noqa: ANN401
+    """Convert one OpenAI-format message dict, or return ``None`` to drop it.
+
+    Args:
+        msg: One OpenAI-format message dict.
+
+    Returns:
+        The langchain-core message, or ``None`` for a role that is not
+        converted and for an assistant turn with no text.
+
+    Raises:
+        pydantic.ValidationError: If the content has a type the message
+            models do not accept.
+    """
+    role = msg.get("role", "")
+    # The OpenAI format allows an explicit ``"content": null``.
+    # ``.get(key, default)`` only covers a missing key, and langchain-core
+    # messages reject None, so normalize null too.
+    content = msg.get("content")
+    if content is None:
+        content = ""
+    if role == "user":
+        return HumanMessage(content=content)
+    if role == "assistant":
+        # A text-less assistant turn is a client-side tool call (Open WebUI
+        # appends one after the latest user turn to preload memories,
+        # skills, or knowledge). Golem does not replay client tool calls and
+        # already drops their ``tool`` results, and an empty assistant turn
+        # would trail the user's question and shadow the research
+        # continuation marker, which only the latest assistant turn carries.
+        if not content:
+            return None
+        return AIMessage(content=content)
+    if role == "system":
+        return SystemMessage(content=content)
+    return None
 
 
 @asynccontextmanager
@@ -281,11 +330,16 @@ def create_app(config: GolemConfig | None = None) -> FastAPI:
     # bound when the root span is opened.
     app.add_middleware(TracingMiddleware)
     app.add_middleware(CorrelationIdMiddleware)
-    # FastAPI hands a handler registered for Exception to Starlette's outermost
+    # Every error reply Golem writes has the OpenAI error shape. FastAPI hands
+    # a handler registered for Exception to Starlette's outermost
     # ServerErrorMiddleware, which sends its reply and then re-raises, so the
-    # server still logs the exception. HTTPException and validation errors keep
-    # their own handlers.
+    # server still logs the exception. The other three run inside both
+    # middlewares above. HTTPException keeps FastAPI's handler, which leaves
+    # Starlette's own 404 (unknown path) and 405 as they are.
     app.add_exception_handler(Exception, unexpected_error_handler)
+    app.add_exception_handler(ModelNotFoundError, request_error_handler)
+    app.add_exception_handler(InvalidRequestError, request_error_handler)
+    app.add_exception_handler(RequestValidationError, validation_error_handler)
 
     # -------------------------------------------------------------------------
     # Health
@@ -424,7 +478,9 @@ def create_app(config: GolemConfig | None = None) -> FastAPI:
 
         Returns:
             ``StreamingResponse`` for SSE, or a ``ChatCompletionResponse``
-            for blocking requests.
+            for blocking requests. A blocking run that ends in one of
+            ``RUN_FAILURE_TYPES`` returns a JSON error reply in the OpenAI
+            shape instead (see :mod:`golem.api.failures`).
         """
         started = time.perf_counter()
         cfg: GolemConfig = request.app.state.golem_config
@@ -440,7 +496,7 @@ def create_app(config: GolemConfig | None = None) -> FastAPI:
         correlation_id = current_correlation_id()
         messages = _convert_messages(body.messages)
         if not messages:
-            raise HTTPException(status_code=400, detail="No messages provided.")
+            raise InvalidRequestError("No messages provided.", param="messages")
         user_urls = react_user_urls(messages)
 
         # The research topology runs over ResearchState with a per-run golem.md
@@ -537,6 +593,16 @@ def create_app(config: GolemConfig | None = None) -> FastAPI:
         usage_tally, usage_token = activate_usage_tally()
         try:
             result = await graph.ainvoke(initial_state, config=config)
+        except RUN_FAILURE_TYPES as exc:
+            # An expected way for a run to end: a backend refused, failed, timed
+            # out or could not be reached. Nothing has been sent yet, so the
+            # caller gets a JSON error with a fitting status. Anything outside
+            # these types is a bug and takes the unexpected-error path.
+            failure = classify_failure(exc)
+            log_run_failed(exc, failure)
+            tracing.record_exception(exc, scope=tracing.REQUEST_SCOPE)
+            mark_failure_on_root(failure)
+            return failure_response(failure)
         finally:
             _log_request_usage(usage_tally, correlation_id=correlation_id, thread_id=thread_id)
             if tracing.is_active():
@@ -690,14 +756,14 @@ def _resolve_topology(config: GolemConfig, model_name: str) -> str:
         The internal topology key.
 
     Raises:
-        HTTPException: 404 if no matching topology is found.
+        ModelNotFoundError: If no matching topology is found (answered 404).
     """
     if model_name in config.topologies:
         return model_name
     for key, topology in config.topologies.items():
         if topology.display_name == model_name:
             return key
-    raise HTTPException(status_code=404, detail=f"Model '{model_name}' not found.")
+    raise ModelNotFoundError(f"Model '{model_name}' not found.")
 
 
 async def _stream_graph(
@@ -717,7 +783,9 @@ async def _stream_graph(
     completes, a separator is emitted (when any status was shown) so the
     final answer renders as its own paragraph outside the status blockquote,
     followed by the final assistant message, the usage chunk when requested,
-    and the terminal sentinel.
+    and the terminal sentinel. A run that raises ends the same way, with a
+    fixed failure text (see :mod:`golem.api.failures`) in place of the answer;
+    nothing is re-raised.
 
     Args:
         graph: Compiled LangGraph graph.
@@ -776,7 +844,7 @@ async def _stream_graph(
         content: str = final.content if hasattr(final, "content") else ""
         if content:
             if saw_status:
-                yield format_token("\n\n---\n\n")
+                yield format_token(_ANSWER_SEPARATOR)
             yield format_token(content)
     except (asyncio.CancelledError, GeneratorExit):
         # A client disconnect ends this generator early: by cancellation of the
@@ -784,7 +852,10 @@ async def _stream_graph(
         # propagate. Work still in flight ends later and joins the same trace.
         tracing.annotate(tracing.REQUEST_SCOPE, {tracing.CLIENT_DISCONNECTED: True})
         raise
-    except Exception as exc:  # noqa: BLE001 -- errors must not crash the SSE stream
+    except Exception as exc:  # noqa: BLE001 -- a stream must always end cleanly
+        # Sanctioned broad except (see CLAUDE.md): the 200 and the headers are
+        # already sent, so the only way to tell the caller anything is to end
+        # the stream properly, with a message in it.
         logger.exception(
             "Graph execution error during streaming",
             exc_info=exc,
@@ -792,6 +863,13 @@ async def _stream_graph(
         )
         # Swallowed here, so it never reaches the root span's own block.
         tracing.record_exception(exc, scope=tracing.REQUEST_SCOPE)
+        failure = classify_failure(exc)
+        mark_failure_on_root(failure)
+        # A fixed text in place of the answer, sent the way an answer is: after
+        # the separator when status lines were shown, through format_token.
+        if saw_status:
+            yield format_token(_ANSWER_SEPARATOR)
+        yield format_token(failure_chat_text(failure, correlation_id))
     finally:
         # Logged here, not after the finally: a client disconnect cancels this
         # generator, skipping everything below, so the log is the only record of

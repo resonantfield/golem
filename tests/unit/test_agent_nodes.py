@@ -23,7 +23,10 @@ from golem.config import TopologyLimits
 from golem.llm.models import TokenUsage
 from golem.status import CollectingStatusEmitter
 from golem.tools.base import ToolResult
+from golem.tools.calculator import CalculatorTool
+from golem.tools.datetime_tool import DatetimeTool
 from golem.tools.fetch_webpage import PROVENANCE_REJECTION, PROVENANCE_REPEAT_REJECTION
+from golem.tools.registry import ToolRegistry
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -632,3 +635,126 @@ def test_should_continue_budget_flag_takes_priority_over_tool_calls() -> None:
     )
     state = _make_state(messages=[msg])
     assert should_continue(state) == "budget_exceeded"
+
+
+# ---------------------------------------------------------------------------
+# execute_tools -- a tool name that does not exist
+# ---------------------------------------------------------------------------
+
+
+def _unknown_tool_registry() -> ToolRegistry:
+    registry = ToolRegistry()
+    registry.register(CalculatorTool())
+    registry.register(DatetimeTool())
+    return registry
+
+
+async def test_execute_tools_unknown_tool_becomes_a_failed_tool_message() -> None:
+    tc = _make_tool_call("search_the_web", {"q": "x"}, "tc-9")
+    state = _make_state(
+        messages=[HumanMessage(content="x"), AIMessage(content="", tool_calls=[tc])], tool_calls=4
+    )
+    emitter = CollectingStatusEmitter()
+
+    result = await execute_tools(
+        state, registry=_unknown_tool_registry(), emitter=emitter, limits=_make_limits()
+    )
+
+    (message,) = result["messages"]
+    assert isinstance(message, ToolMessage)
+    assert message.tool_call_id == "tc-9"
+    # With no offered list given, every registered tool is named.
+    assert message.content == (
+        "Error: there is no tool named 'search_the_web'. Available tools: calculator, "
+        "get_current_datetime. Call one of those, or answer without a tool call."
+    )
+    # Not billed against the tool budget.
+    assert result["budget_usage"]["tool_calls"] == 4
+    assert result["sources"] == []
+    assert [e.event_type for e in emitter.events] == ["tool_call", "tool_result"]
+
+
+async def test_execute_tools_unknown_tool_lists_only_the_offered_tools() -> None:
+    tc = _make_tool_call("nope", {})
+    state = _make_state(
+        messages=[HumanMessage(content="x"), AIMessage(content="", tool_calls=[tc])]
+    )
+
+    result = await execute_tools(
+        state,
+        registry=_unknown_tool_registry(),
+        emitter=CollectingStatusEmitter(),
+        limits=_make_limits(),
+        offered_tools=["calculator"],
+    )
+
+    assert result["messages"][0].content == (
+        "Error: there is no tool named 'nope'. Available tools: calculator. "
+        "Call one of those, or answer without a tool call."
+    )
+
+
+async def test_execute_tools_unknown_tool_with_nothing_offered() -> None:
+    tc = _make_tool_call("nope", {})
+    state = _make_state(
+        messages=[HumanMessage(content="x"), AIMessage(content="", tool_calls=[tc])]
+    )
+
+    result = await execute_tools(
+        state,
+        registry=_unknown_tool_registry(),
+        emitter=CollectingStatusEmitter(),
+        limits=_make_limits(),
+        offered_tools=[],
+    )
+
+    assert result["messages"][0].content == (
+        "Error: there is no tool named 'nope'. Available tools: none. "
+        "Call one of those, or answer without a tool call."
+    )
+
+
+async def test_execute_tools_unknown_tool_name_is_cut_to_80_characters() -> None:
+    long_name = "n" * 300
+    tc = _make_tool_call(long_name, {})
+    state = _make_state(
+        messages=[HumanMessage(content="x"), AIMessage(content="", tool_calls=[tc])]
+    )
+    emitter = CollectingStatusEmitter()
+
+    result = await execute_tools(
+        state,
+        registry=_unknown_tool_registry(),
+        emitter=emitter,
+        limits=_make_limits(),
+        offered_tools=["calculator"],
+    )
+
+    content = result["messages"][0].content
+    assert f"there is no tool named '{'n' * 80}'." in content
+    assert "n" * 81 not in content
+    for event in emitter.events:
+        assert "n" * 81 not in event.summary
+
+
+async def test_execute_tools_unknown_tool_beside_a_real_one() -> None:
+    calls = [
+        _make_tool_call("nope", {}, "tc-1"),
+        _make_tool_call("calculator", {"expression": "2+2"}, "tc-2"),
+    ]
+    state = _make_state(
+        messages=[HumanMessage(content="x"), AIMessage(content="", tool_calls=calls)]
+    )
+
+    result = await execute_tools(
+        state,
+        registry=_unknown_tool_registry(),
+        emitter=CollectingStatusEmitter(),
+        limits=_make_limits(),
+    )
+
+    assert [m.tool_call_id for m in result["messages"]] == ["tc-1", "tc-2"]
+    assert result["messages"][0].content.startswith("Error: there is no tool named 'nope'.")
+    assert result["messages"][1].content == "4"
+    # Only the real call is billed.
+    assert result["budget_usage"]["tool_calls"] == 1

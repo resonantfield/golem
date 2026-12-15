@@ -83,6 +83,7 @@ def build_react_graph(
 
     system_prompt = assemble_system_prompt(REACT_SYSTEM_PROMPT, project_context)
     tool_schemas = registry.to_schemas() or None
+    offered_tools = [str(schema.function["name"]) for schema in tool_schemas or []]
     # limits widened to a union for the research builder; react uses the flat shape.
     limits = config.limits
     if not isinstance(limits, TopologyLimits):
@@ -121,6 +122,7 @@ def build_react_graph(
                 registry=registry,
                 emitter=emitter,
                 limits=limits,
+                offered_tools=offered_tools,
             )
 
     workflow = StateGraph(AgentState)

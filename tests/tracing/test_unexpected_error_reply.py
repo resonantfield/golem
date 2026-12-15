@@ -6,6 +6,7 @@ wrappers. The handler registered for unexpected errors puts the ids back on
 that reply from what the middlewares recorded in the ASGI scope state.
 """
 
+import json
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from typing import Any
@@ -15,7 +16,6 @@ import pytest
 from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
 from opentelemetry.trace import StatusCode
-from starlette.middleware.errors import ServerErrorMiddleware
 from starlette.requests import Request
 
 from golem.api.app import CorrelationIdMiddleware, create_app
@@ -32,6 +32,14 @@ from tests.tracing.support import MemoryTracing
 from tests.tracing.test_request_lifecycle import CHAT, _ScriptedProbe, make_config
 
 BODY = {"model": "mock", "messages": [{"role": "user", "content": "hi"}]}
+INTERNAL_ERROR_BODY = {
+    "error": {
+        "message": "Something went wrong inside Golem.",
+        "type": "server_error",
+        "param": None,
+        "code": "internal_error",
+    }
+}
 
 
 @asynccontextmanager
@@ -110,17 +118,13 @@ class TestReplyThroughTheApp:
             assert response.status_code == 500
             assert len(response.headers["x-request-id"]) == 36
 
-    async def test_body_and_content_type_are_the_default_reply(self) -> None:
-        default = ServerErrorMiddleware(app=AsyncMock()).error_response(
-            _request(), RuntimeError("x")
-        )
+    async def test_body_is_the_openai_error_shape(self) -> None:
         async with _failing_app() as (client, _, _):
             response = await client.get("/boom")
-        assert response.status_code == default.status_code == 500
-        assert response.content == default.body == b"Internal Server Error"
-        assert response.headers["content-type"] == default.headers["content-type"]
-        assert response.headers["content-type"] == "text/plain; charset=utf-8"
-        assert response.headers["content-length"] == default.headers["content-length"]
+        assert response.status_code == 500
+        assert response.json() == INTERNAL_ERROR_BODY
+        assert "route exploded" not in response.text
+        assert response.headers["content-type"] == "application/json"
         assert set(response.headers) == {"content-type", "content-length", "x-request-id"}
 
     async def test_exception_still_propagates_out_of_the_app(self) -> None:
@@ -140,18 +144,21 @@ class TestReplyThroughTheApp:
         assert response.headers.get_list("x-request-id") == ["cid-ok"]
         assert set(response.headers) == {"content-type", "content-length", "x-request-id"}
 
-    async def test_http_exception_handling_is_unchanged(self) -> None:
+    async def test_unknown_model_reply_gets_its_id_from_the_middleware(self) -> None:
         async with _failing_app() as (client, _, _):
             response = await client.post(CHAT, json={**BODY, "model": "nope"})
         assert response.status_code == 404
         assert response.headers["content-type"] == "application/json"
-        assert response.headers.get_list("x-request-id") != []
+        # Exactly one: this reply passes the middleware's send wrapper, and the
+        # unexpected-error handler is not involved.
+        assert len(response.headers.get_list("x-request-id")) == 1
 
-    async def test_validation_error_handling_is_unchanged(self) -> None:
+    async def test_validation_error_is_400_with_one_request_id(self) -> None:
         async with _failing_app() as (client, _, _):
             response = await client.post(CHAT, json={"model": "mock"})
-        assert response.status_code == 422
+        assert response.status_code == 400
         assert response.headers["content-type"] == "application/json"
+        assert len(response.headers.get_list("x-request-id")) == 1
 
 
 class TestHandlerAlone:
@@ -172,7 +179,7 @@ class TestHandlerAlone:
     async def test_missing_or_unusable_ids_are_omitted(self, scope_extra: dict[str, Any]) -> None:
         response = await unexpected_error_handler(_request(scope_extra), RuntimeError("x"))
         assert response.status_code == 500
-        assert response.body == b"Internal Server Error"
+        assert json.loads(response.body) == INTERNAL_ERROR_BODY
         assert "x-request-id" not in response.headers
         assert "x-golem-trace-id" not in response.headers
 
@@ -181,7 +188,7 @@ class TestHandlerAlone:
         response = await unexpected_error_handler(_request({"state": state}), RuntimeError("x"))
         assert response.headers["x-request-id"] == "cid-1"
         assert response.headers["x-golem-trace-id"] == "ab" * 16
-        assert response.headers["content-type"] == "text/plain; charset=utf-8"
+        assert response.headers["content-type"] == "application/json"
 
 
 class TestMiddlewaresRecordTheirIds:

@@ -11,7 +11,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI
 
 from golem import __version__
 from golem.agent.graph import build_react_graph
@@ -23,7 +23,7 @@ from golem.config import (
     describe_config_source,
     load_config,
 )
-from golem.exceptions import ConfigurationError
+from golem.exceptions import ConfigurationError, InvalidRequestError, ModelNotFoundError
 from golem.health.monitor import HealthMonitor
 from golem.health.probes import BackendProbe, build_probe
 from golem.llm.admission import AdmissionRouter
@@ -226,17 +226,18 @@ def get_graph(app: FastAPI, model_name: str) -> Any:  # noqa: ANN401 -- compiled
             ``model`` field (which may be the key or the display name).
 
     Raises:
-        HTTPException: 404 if the topology is not known; 400 if it exists
-            in config but has no compiled graph (unsupported builder).
+        ModelNotFoundError: If the topology is not known (answered 404).
+        InvalidRequestError: If it exists in config but has no compiled graph,
+            an unsupported builder (answered 400).
     """
     config: GolemConfig = app.state.golem_config
     graphs: dict[str, Any] = app.state.graphs
 
     if model_name not in config.topologies:
-        raise HTTPException(status_code=404, detail=f"Model '{model_name}' not found.")
+        raise ModelNotFoundError(f"Model '{model_name}' not found.")
     if model_name not in graphs:
-        raise HTTPException(
-            status_code=400,
-            detail=f"Topology '{model_name}' has no runnable graph (unsupported builder).",
+        raise InvalidRequestError(
+            f"Topology '{model_name}' has no runnable graph (unsupported builder).",
+            param="model",
         )
     return graphs[model_name]

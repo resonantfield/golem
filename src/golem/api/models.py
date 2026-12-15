@@ -184,6 +184,32 @@ class TracedChatCompletionResponse(ChatCompletionResponse):
     golem: GolemRunSummary
 
 
+class ErrorDetail(BaseModel):
+    """One error in the OpenAI error shape.
+
+    Args:
+        message: A fixed, human-readable description written by Golem.
+        type: The error class: ``invalid_request_error`` or ``server_error``.
+        param: The request field the error is about, when there is one.
+        code: A stable machine-readable code.
+    """
+
+    message: str
+    type: str
+    param: str | None = None
+    code: str | None = None
+
+
+class ErrorResponse(BaseModel):
+    """The body of every error reply Golem writes.
+
+    Args:
+        error: The error.
+    """
+
+    error: ErrorDetail
+
+
 class ModelObject(BaseModel):
     """OpenAI-compatible model listing entry.
 

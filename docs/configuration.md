@@ -146,7 +146,7 @@ Each key under `topologies` names a topology. A request's `model` may be the key
 
 | Field | Type | Default | Effect |
 |---|---|---|---|
-| `display_name` | string | required | The model id `GET /v1/models` lists, so the name Open WebUI shows and sends. Requests match topology keys first, then display names; a name matching neither gets HTTP 404. Renaming it changes the model id clients have stored. |
+| `display_name` | string | required | The model id `GET /v1/models` lists, so the name Open WebUI shows and sends. Requests match topology keys first, then display names; a name matching neither gets HTTP 404 (`model_not_found`). Renaming it changes the model id clients have stored. |
 | `builder` | string | required | `react` builds the Quick graph, `research` the research graph. Other values: see [Validation](#validation). |
 | `stream_thinking` | bool | `true` | Whether reasoning is streamed as status lines. `react` streams the model's reasoning on every turn. `research` streams each worker's reasoning on every loop turn; the supervisor's reasoning is never streamed, whatever this is set to (decompose, assess and synthesis show status lines instead). |
 | `role_backends` | map of role to backend name or list | required | Which backend serves each role (below). |
@@ -262,7 +262,9 @@ Unknown keys anywhere under `observability` are rejected at load. The section ca
 5. With the runtime switch on, the request is traced into `project`.
 6. Otherwise it is not traced.
 
-A traced response carries the trace id in an `x-golem-trace-id` header, and every log line of the request carries it as `trace_id`. When Open WebUI sends `x-openwebui-chat-id`, it becomes the trace's session id, so the turns of one chat group together. The decision and its reason are logged at `DEBUG` as `trace decision`.
+A traced response carries the trace id in an `x-golem-trace-id` header, error replies included (a 4xx, a failed run, and the 500 for an unexpected failure), and every log line of the request carries it as `trace_id`. When Open WebUI sends `x-openwebui-chat-id`, it becomes the trace's session id, so the turns of one chat group together. The decision and its reason are logged at `DEBUG` as `trace decision`.
+
+**Span status and failures.** Each span ends with a status: OK when its work finished, ERROR when an exception left it, unset when it was cancelled. A tool that reports failure marks only its own span ERROR. The root span is ERROR when the reply status is 400 or above or the run failed, and a failed run's root carries `golem.failure.kind` (one of `context_length_exceeded`, `backend_timeout`, `backend_rejected`, `backend_error`, `backend_unavailable`, `internal_error`) and, when the model server answered, `golem.failure.upstream_status`. A streamed run that fails still shows `http.response.status_code` 200, since the status was sent before the run started; filter on the status or on `golem.failure.kind`, not on the HTTP code. The error replies themselves are described in [architecture.md](architecture.md#error-replies).
 
 **The runtime switch.** The status page (`GET /`) has a Tracing section with the switch, the endpoint, the two projects, whether the API key variable is set (never its value), the result of the last endpoint check, and export counters per project. The switch posts to `POST /tracing/on` or `POST /tracing/off`, which answer with a redirect back to the page (or `409` when no endpoint is configured). It takes effect for the next request, is kept in process memory only, and returns to `enabled` on restart. Like the rest of Golem, the two routes have no authentication.
 
@@ -332,6 +334,9 @@ These values are fixed in code; no setting changes them.
 | Tool request timeouts | `web_search` 15 seconds, `fetch_webpage` 30 seconds |
 | Concurrent calls per tool, per process | 3 for `web_search`, 3 for `fetch_webpage` |
 | Wait for a tool concurrency permit | 60 seconds |
+| Texts of the error replies and of a failed stream | constants in `golem/api/failures.py` |
+| Backend error text recognized as a context overflow | `maximum context length` (vLLM), matched case-insensitively |
+| Backend error body kept for logs and classification | the first 500 characters |
 
 ## Environment variables
 

@@ -46,6 +46,11 @@ CHAIN: str = OpenInferenceSpanKindValues.CHAIN.value
 LLM: str = OpenInferenceSpanKindValues.LLM.value
 TOOL: str = OpenInferenceSpanKindValues.TOOL.value
 
+# How much of a failed tool's error text becomes its span's status description.
+_TOOL_ERROR_DESCRIPTION_CHARS = 200
+# The description for a failed tool result that carries no error text.
+_TOOL_FAILED = "tool failed"
+
 REQUEST_SCOPE = "request"
 CANCELLED = "golem.cancelled"
 # Set on the root span when the client went away mid-stream. A span carrying it
@@ -465,6 +470,21 @@ def rename(scope: str, name: str) -> None:
         target.update_name(name)
 
 
+def rename_current(name: str) -> None:
+    """Rename the current span. No-op when untraced.
+
+    For a span whose final name is only known inside its block, such as a tool
+    span whose tool turns out not to exist.
+
+    Args:
+        name: The new span name.
+    """
+    frame = _FRAME.get()
+    if frame is None:
+        return
+    frame.current.update_name(name)
+
+
 def tool_span(name: str, *, call_id: str | None, raw_args: Mapping[str, Any]) -> _SpanScope:
     """Run a TOOL span around one tool call.
 
@@ -503,6 +523,10 @@ def record_tool_result(
 ) -> None:
     """Record a tool call's outcome on its span. No-op when ``sp`` is ``None``.
 
+    A result that reports failure also ends the span with ERROR status,
+    described by the first characters of the tool's error text. A successful
+    result leaves the status alone, so the span ends OK.
+
     Args:
         sp: The span :func:`tool_span` yielded.
         output: The content string the model will receive.
@@ -524,3 +548,8 @@ def record_tool_result(
         },
         frame.max_attribute_chars,
     )
+    if not success:
+        # A tool that reports failure is a failed span, so failed fetches and
+        # searches stand out in a trace. Nothing was raised, so there is no
+        # exception event, and only this span is marked: the run goes on.
+        sp.set_status(StatusCode.ERROR, (error or _TOOL_FAILED)[:_TOOL_ERROR_DESCRIPTION_CHARS])

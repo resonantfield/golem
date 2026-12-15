@@ -923,7 +923,8 @@ class LLMClient:
         The caller must have read the body already (a non-streamed POST has;
         the streaming path calls ``aread`` first). Truncates the body to
         :data:`_ERROR_BODY_CHARS`, logs an error event carrying the status code and
-        body, and returns the exception to raise with both folded into its message.
+        body, and returns the exception to raise with both folded into its message
+        and the truncated body also kept as ``response_body``.
 
         Args:
             response: The errored HTTP response, its body already read.
@@ -944,6 +945,7 @@ class LLMClient:
             f"HTTP {status_code} from '{self._name}': {body}",
             backend_name=self._name,
             status_code=status_code,
+            response_body=body,
         )
 
     async def health_check(self, timeout: float | None = None) -> HealthStatus:

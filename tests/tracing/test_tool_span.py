@@ -15,6 +15,7 @@ from openinference.semconv.trace import (
 from opentelemetry.trace import StatusCode
 from pydantic import BaseModel
 
+from golem import tracing
 from golem.agent.nodes import execute_tools
 from golem.agent.research.models import Source, SourceOrigin
 from golem.agent.state import AgentState
@@ -25,6 +26,11 @@ from golem.tools.base import BaseTool, ToolMetadata, ToolResult
 from golem.tools.fetch_webpage import PROVENANCE_REJECTION
 from golem.tools.registry import ToolRegistry
 from tests.tracing.support import MemoryTracing, attrs, parent_name
+
+UNKNOWN_NOPE = (
+    "there is no tool named 'nope'. Available tools: probe. "
+    "Call one of those, or answer without a tool call."
+)
 
 
 class _ProbeArgs(BaseModel):
@@ -47,6 +53,10 @@ class _ProbeTool(BaseTool[_ProbeArgs]):
             await asyncio.sleep(args.delay)
         if args.mode == "soft_failure":
             return ToolResult(success=False, data="", error="service said no")
+        if args.mode == "long_failure":
+            return ToolResult(success=False, data="", error="e" * 500)
+        if args.mode == "raises":
+            raise RuntimeError("tool blew up")
         if args.mode == "rejected":
             return ToolResult(success=False, data="", error=PROVENANCE_REJECTION)
         if args.mode == "sourced":
@@ -121,7 +131,7 @@ async def test_success(mem: MemoryTracing, registry: ToolRegistry) -> None:
     assert "golem.tool.error" not in got
     assert "golem.tool.sources" not in got
     assert "golem.tool.refused" not in got
-    assert span.status.status_code is not StatusCode.ERROR
+    assert span.status.status_code is StatusCode.OK
 
 
 async def test_sources_are_recorded(mem: MemoryTracing, registry: ToolRegistry) -> None:
@@ -143,8 +153,47 @@ async def test_soft_failure(mem: MemoryTracing, registry: ToolRegistry) -> None:
     # The content string the model receives.
     assert got[SpanAttributes.OUTPUT_VALUE] == "Error: service said no"
     assert got["golem.tool.billed"] is True
-    # A failed tool result is not a failed span: the tool ran and answered.
-    assert span.status.status_code is not StatusCode.ERROR
+    # A tool that reports failure ends its span ERROR, described by the tool's
+    # own error text. Nothing was raised, so there is no exception event.
+    assert span.status.status_code is StatusCode.ERROR
+    assert span.status.description == "service said no"
+    assert [e.name for e in span.events] == []
+    # The failure stays on the tool span: the request went on.
+    assert mem.one("golem.request").status.status_code is StatusCode.OK
+
+
+async def test_failed_tool_under_a_node_span_leaves_the_parents_ok(
+    mem: MemoryTracing, registry: ToolRegistry
+) -> None:
+    with mem.request(), tracing.span("quick.tools", kind=tracing.CHAIN):
+        await _run(registry, _state([{"id": "c1", "args": {"mode": "soft_failure"}}]))
+    assert mem.one("tool.probe").status.status_code is StatusCode.ERROR
+    assert mem.one("quick.tools").status.status_code is StatusCode.OK
+    assert mem.one("golem.request").status.status_code is StatusCode.OK
+
+
+async def test_failure_description_is_cut_to_200_characters(
+    mem: MemoryTracing, registry: ToolRegistry
+) -> None:
+    with mem.request():
+        await _run(registry, _state([{"id": "c1", "args": {"mode": "long_failure"}}]))
+    span = mem.one("tool.probe")
+    assert span.status.description == "e" * 200
+    # The attribute keeps the whole text.
+    assert attrs(span)["golem.tool.error"] == "e" * 500
+
+
+async def test_tool_that_raises_is_a_failed_result_and_an_error_span(
+    mem: MemoryTracing, registry: ToolRegistry
+) -> None:
+    # BaseTool.run turns the exception into a failed result, so the span sees a
+    # result, not an exception.
+    with mem.request():
+        await _run(registry, _state([{"id": "c1", "args": {"mode": "raises"}}]))
+    span = mem.one("tool.probe")
+    assert span.status.status_code is StatusCode.ERROR
+    assert "tool blew up" in (span.status.description or "")
+    assert [e.name for e in span.events] == []
 
 
 async def test_provenance_rejection_is_not_billed(
@@ -157,6 +206,7 @@ async def test_provenance_rejection_is_not_billed(
     assert got["golem.tool.error"] == PROVENANCE_REJECTION
     assert got["golem.tool.billed"] is False
     assert update["budget_usage"]["tool_calls"] == 0
+    assert mem.one("tool.probe").status.status_code is StatusCode.ERROR
 
 
 async def test_budget_exhausted_refusals(mem: MemoryTracing, registry: ToolRegistry) -> None:
@@ -177,15 +227,35 @@ async def test_budget_exhausted_refusals(mem: MemoryTracing, registry: ToolRegis
     assert [m.content for m in update["messages"]] == ["Tool call budget exhausted."] * 2
 
 
-async def test_unknown_tool_is_recorded_and_propagates(
+async def test_unknown_tool_is_a_failed_result_on_a_tool_unknown_span(
     mem: MemoryTracing, registry: ToolRegistry
 ) -> None:
-    state = _state([{"id": "c1", "name": "nope", "args": {}}])
-    with mem.request(), pytest.raises(ToolNotFoundError):
-        await _run(registry, state)
-    span = mem.one("tool.nope")
+    state = _state([{"id": "c1", "name": "nope", "args": {"x": 1}}], tool_calls_used=2)
+    with mem.request():
+        update = await _run(registry, state)
+    assert mem.by_name("tool.nope") == []
+    span = mem.one("tool.unknown")
+    got = attrs(span)
+    # The requested name is an attribute, not part of the span name.
+    assert got[SpanAttributes.TOOL_NAME] == "nope"
+    assert got[SpanAttributes.TOOL_ID] == "c1"
+    assert json.loads(got[SpanAttributes.INPUT_VALUE]) == {"x": 1}
+    assert got["golem.tool.success"] is False
+    assert got["golem.tool.error"] == UNKNOWN_NOPE
+    assert got[SpanAttributes.OUTPUT_VALUE] == f"Error: {UNKNOWN_NOPE}"
+    assert got["golem.tool.billed"] is False
+    # Contained: no exception left the span. It fails like any failed tool.
+    assert [e.name for e in span.events] == []
     assert span.status.status_code is StatusCode.ERROR
-    assert [e.name for e in span.events] == ["exception"]
+    assert span.status.description == UNKNOWN_NOPE
+    assert parent_name(span, mem.spans()) == "golem.request"
+    assert [m.content for m in update["messages"]] == [f"Error: {UNKNOWN_NOPE}"]
+    assert update["budget_usage"]["tool_calls"] == 2
+
+
+async def test_registry_invoke_still_raises_for_an_unknown_name(registry: ToolRegistry) -> None:
+    with pytest.raises(ToolNotFoundError):
+        await registry.invoke("nope", {}, CollectingStatusEmitter())
 
 
 async def test_concurrent_calls_of_one_tool_are_paired(
