@@ -225,6 +225,7 @@ def _state(**overrides: object) -> ResearchState:
         "carry_forward": None,
         "correlation_id": "c",
         "golem_md": "",
+        "date_line": "",
         "status_updates": [],
     }
     base.update(overrides)  # type: ignore[typeddict-item]
@@ -1526,3 +1527,84 @@ async def test_direct_path_leaves_the_report_outcome_unset() -> None:
     admission = FakeAdmission([AIMessage(content='{"kind": "answer", "answer": "Four."}')])
     result = await decompose(_state(), admission=admission, limits=_limits(), emitter=_emitter())
     assert "report_outcome" not in result
+
+
+# ---------------------------------------------------------------------------
+# Planner background
+# ---------------------------------------------------------------------------
+
+_NO_BACKGROUND = "plan has no background for its workers"
+
+
+def _with_background(decision_json: str, background: str) -> AIMessage:
+    return AIMessage(content=json.dumps({**json.loads(decision_json), "background": background}))
+
+
+async def test_background_survives_subtask_capping(caplog: pytest.LogCaptureFixture) -> None:
+    labels = [f"s{n}" for n in range(12)]
+    admission = FakeAdmission([_with_background(_plan_json(*labels), " About Freedonia. ")])
+    limits = _limits()
+    with caplog.at_level(logging.WARNING):
+        result = await decompose(_state(), admission=admission, limits=limits, emitter=_emitter())
+
+    assert len(result["plan"].subtasks) == limits.max_workers < len(labels)
+    assert result["plan"].background == "About Freedonia."
+    assert _NO_BACKGROUND not in [r.getMessage() for r in caplog.records]
+
+
+async def test_plan_without_background_costs_no_repair_call_and_warns(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    admission = FakeAdmission([AIMessage(content=_plan_json("a"))])
+    with caplog.at_level(logging.WARNING):
+        result = await decompose(
+            _state(), admission=admission, limits=_limits(), emitter=_emitter()
+        )
+
+    assert len(admission.calls) == 1
+    assert result["plan"].background == ""
+    assert _NO_BACKGROUND in [r.getMessage() for r in caplog.records]
+
+
+@pytest.mark.parametrize(
+    ("written", "kept"),
+    [
+        (None, "The first background."),
+        ("  ", "The first background."),
+        ("A new background.", "A new background."),
+    ],
+)
+async def test_assess_continue_reuses_the_previous_background_when_omitted(
+    written: str | None, kept: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    reply = _continue_json("b")
+    message = AIMessage(content=reply) if written is None else _with_background(reply, written)
+    previous = ResearchPlan(plan="p", background="The first background.", subtasks=[_subtask()])
+    with caplog.at_level(logging.WARNING):
+        result = await assess(
+            _state(plan=previous, round=1),
+            admission=FakeAdmission([message]),
+            limits=_limits(),
+            emitter=_emitter(),
+        )
+
+    assert result["plan"].background == kept
+    warned = _NO_BACKGROUND in [r.getMessage() for r in caplog.records]
+    assert warned is (kept != written)
+
+
+async def test_background_is_cut_at_a_sentence_end() -> None:
+    sentence = "Freedonia held an election in October 2026. "
+    admission = FakeAdmission([_with_background(_plan_json("a"), sentence * 60)])
+    result = await decompose(_state(), admission=admission, limits=_limits(), emitter=_emitter())
+
+    background = result["plan"].background
+    assert len(background) <= 1200
+    assert len(background) > 1200 - len(sentence)
+    assert background.endswith("October 2026.")
+
+
+async def test_background_with_no_sentence_end_is_still_limited() -> None:
+    admission = FakeAdmission([_with_background(_plan_json("a"), "word " * 500)])
+    result = await decompose(_state(), admission=admission, limits=_limits(), emitter=_emitter())
+    assert 0 < len(result["plan"].background) <= 1200

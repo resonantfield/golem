@@ -636,3 +636,21 @@ class TestSynthesisAndDecisionSettings:
         data["backends"]["w1"]["supports_thinking_budget"] = True  # type: ignore[index]
         with pytest.raises(ConfigurationError, match="w1"):
             load_config(write_yaml(tmp_path, data))
+
+
+class TestTimezone:
+    """The top-level timezone setting."""
+
+    def test_defaults_to_utc(self, tmp_path: Path) -> None:
+        assert load_config(write_yaml(tmp_path, MINIMAL_VALID_YAML)).timezone == "UTC"
+
+    def test_iana_name_accepted(self, tmp_path: Path) -> None:
+        data = {**MINIMAL_VALID_YAML, "timezone": "America/New_York"}
+        assert load_config(write_yaml(tmp_path, data)).timezone == "America/New_York"
+
+    @pytest.mark.parametrize("name", ["Mars/Base", "", "../etc/passwd", "/etc/localtime"])
+    def test_unknown_name_rejected_at_load(self, tmp_path: Path, name: str) -> None:
+        data = {**MINIMAL_VALID_YAML, "timezone": name}
+        with pytest.raises(ConfigurationError, match="timezone") as exc_info:
+            load_config(write_yaml(tmp_path, data))
+        assert repr(name) in str(exc_info.value)

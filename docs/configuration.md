@@ -16,6 +16,7 @@ Golem reads its settings from one YAML file, `golem.yaml`, and any of them can b
 - [Tracing](#tracing)
 - [Tools](#tools)
 - [golem.md project context](#golemmd-project-context)
+- [Today's date](#todays-date)
 - [Settings with no effect](#settings-with-no-effect)
 - [Values that are not configurable](#values-that-are-not-configurable)
 - [Environment variables](#environment-variables)
@@ -80,6 +81,7 @@ Golem checks the configuration in two places, and a failed check in either stops
 - A missing or unrecognized `server_type` raises a `ConfigurationError` naming the backend, for example: `Backend(s) ['worker-llm'] must set 'server_type' to one of: 'llama-server', 'vllm', 'openai-generic'.`
 - Every backend named in any topology's `role_backends` (each entry of a worker list included, and in topologies with an unsupported builder too) must exist in `backends`. Otherwise: `Topology 'research' role 'worker' references unknown backend 'ghost'. Known backends: ['supervisor-llm', 'worker-llm']`.
 - `log_format` must be `auto`, `json` or `console`.
+- `timezone` must be a known IANA name, spelled with its exact capitals. Otherwise: `timezone 'Mars/Base' is not a known IANA timezone name. Use a name such as 'UTC' or 'America/New_York'.`
 - `limits` takes one of two shapes (see [Quick limits](#quick-react-limits) and [Research limits](#research-limits)). Golem tries the research shape first and the flat Quick shape second. A research block that is missing a required field or carries an unknown key therefore fails here, because neither shape fits; an omitted block becomes the flat Quick defaults. For a Quick block, the error message also lists why the research shape did not fit.
 
 Nothing else is range- or format-checked: `slots: 0`, `max_rounds: -1` and a malformed `url` all load. `log_level` and `log_third_party_level` accept any string and fall back to `INFO` and `WARNING` for names they do not recognize. `display_name` values are not checked for uniqueness.
@@ -99,6 +101,7 @@ Nothing else is range- or format-checked: `slots: 0`, `max_rounds: -1` and a mal
 | `topologies` | map of name to topology | required | The models Golem serves. See [topologies](#topologies). |
 | `tools_manifest` | list of strings | `[]` | Tool classes to register. See [Tools](#tools). |
 | `project_context_file` | path or `null` | `golem.md` | Project context added to system prompts. See [golem.md](#golemmd-project-context). |
+| `timezone` | IANA name | `UTC` | The timezone whose date Golem states in its system prompts. Set it to where the users are: with `UTC`, an evening request in New York is told tomorrow's date. See [Today's date](#todays-date). |
 | `log_level` | string | `INFO` | Root log level. See [Logging](#logging). |
 | `log_format` | `auto`, `json` or `console` | `auto` | Log renderer. See [Logging](#logging). |
 | `log_third_party_level` | string | `WARNING` | Level for the HTTP client and access loggers. See [Logging](#logging). |
@@ -334,6 +337,12 @@ curl -s http://localhost:8100/v1/chat/completions \
 - Changing the configured path itself needs a restart in both cases.
 - In the container the default path is `/app/golem.md`. `compose.yaml` does not mount one, so no context is used unless you add a mount there; the reference deployment runs without one.
 
+## Today's date
+
+Every system prompt Golem sends states the date, for example `Today's date is Thursday, 24 December 2026.`, in the timezone set by `timezone`. It has no clock time. The line comes after the golem.md text and before the role instructions, in Quick and in every Research call (decompose, assess, synthesis, the worker loop and worker finalize).
+
+Golem computes it once per request, so a research run that passes midnight keeps one date, and a server that runs for weeks never states an old one. The `get_current_datetime` tool is separate: Quick can still call it for a clock time or another timezone.
+
 ## Settings with no effect
 
 These settings load, and the status page lists them with their values (defaults included), but nothing else reads them. The four placeholders are kept out of `golem.yaml.example`; `supervisor.max_tool_calls` has to be present because the schema requires it.
@@ -506,6 +515,7 @@ tools_manifest:
   - "golem.tools.fetch_webpage.FetchWebpageTool"
 
 project_context_file: "golem.md"
+timezone: "UTC"
 log_level: "INFO"
 log_format: "auto"
 log_third_party_level: "WARNING"

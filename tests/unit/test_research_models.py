@@ -216,3 +216,12 @@ def test_plan_with_list_source_hints_validates_without_a_repair() -> None:
     decision = _RESEARCH_DECISION.validate_json(raw)
     assert isinstance(decision, ResearchPlan)
     assert decision.subtasks[0].source_hints == "a; b"
+
+
+def test_plan_and_continue_background_is_optional() -> None:
+    plan = _RESEARCH_DECISION.validate_python({"kind": "plan", "plan": "p", "subtasks": []})
+    more = _ASSESS_DECISION.validate_python(
+        {"kind": "continue", "plan": "p", "background": "ctx", "subtasks": []}
+    )
+    assert plan.background == ""
+    assert more.background == "ctx"

@@ -147,6 +147,7 @@ def _initial_state(query: str = "What is the state of X?") -> ResearchState:
         "carry_forward": None,
         "correlation_id": "e2e",
         "golem_md": "",
+        "date_line": "",
         "status_updates": [],
     }
 

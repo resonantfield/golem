@@ -157,6 +157,10 @@ tools_manifest:
 # /app and compose.yaml mounts only golem.yaml, so add a mount to use one.
 project_context_file: "golem.md"
 
+# The timezone (IANA name, for example "America/New_York") whose date Golem
+# states in its system prompts. An unknown name stops startup.
+timezone: "UTC"
+
 # Root log level (GOLEM_LOG_LEVEL): Golem's loggers and every library logger
 # without a level of its own. httpx, httpcore and uvicorn.access follow
 # log_third_party_level instead.

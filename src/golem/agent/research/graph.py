@@ -146,6 +146,10 @@ _SYNTHESIS_DEGRADED_PREAMBLE = (
     "without model synthesis or inline citations."
 )
 
+# Longest background note a plan may carry. It rides into every worker's first
+# message, so a runaway one would cost its length once per worker.
+_BACKGROUND_MAX_CHARS: int = 1200
+
 # The recognizable marker that ends a continuation offer. It is appended in
 # plain text (not by the model) to every limit-stopped report, and detected on
 # the prior assistant turn to seed a continuation (see _seed_research_state). It
@@ -393,6 +397,31 @@ def _origin_counts(sources: Iterable[Source]) -> dict[str, int]:
     return {"sources_total": total, **counts}
 
 
+def _plan_background(background: str, *, previous: str = "") -> str:
+    """Return the background note to store in a plan, limited in length.
+
+    Logs a warning when the planner wrote none, because its workers then start
+    from the previous plan's note or, without one, from their subtask alone.
+
+    Args:
+        background: The background the planner wrote, possibly blank.
+        previous: The previous plan's background, reused when this one is blank.
+
+    Returns:
+        The stripped background, at most :data:`_BACKGROUND_MAX_CHARS` long and
+        cut at a sentence end where there is one; ``""`` when there is none.
+    """
+    text = background.strip()
+    if not text:
+        logger.warning(
+            "plan has no background for its workers", extra={"reused_previous": bool(previous)}
+        )
+        return previous
+    if len(text) <= _BACKGROUND_MAX_CHARS:
+        return text
+    return trim_truncated_report(text[:_BACKGROUND_MAX_CHARS]).rstrip()
+
+
 def _cap_subtasks(subtasks: list[SubtaskSpec], max_workers: int) -> list[SubtaskSpec]:
     """Trim a subtask list to the ``max_workers`` breadth cap, logging any trim.
 
@@ -558,6 +587,7 @@ async def decompose(
         state["golem_md"],
         max_workers=limits.max_workers,
         carry_forward=state["carry_forward"],
+        date_line=state["date_line"],
     )
     try:
         decision, calls, tokens = await _run_with_heartbeat(
@@ -606,7 +636,11 @@ async def decompose(
         return {"plan": None, "direct": True, "report": decision.answer, "budget_usage": usage}
 
     subtasks = _cap_subtasks(decision.subtasks, limits.max_workers)
-    plan = ResearchPlan(plan=decision.plan, subtasks=subtasks)
+    plan = ResearchPlan(
+        plan=decision.plan,
+        background=_plan_background(decision.background),
+        subtasks=subtasks,
+    )
     await emitter.emit("delegating", f"Planned {len(subtasks)} subtask(s).")
     if tracing.is_active():
         tracing.set_attributes(
@@ -675,6 +709,8 @@ async def run_round(
             deadline=state["deadline"],
             correlation_id=state["correlation_id"],
             project_context=state["golem_md"] or None,
+            date_line=state["date_line"],
+            background=plan.background,
             status_writer=writer,
             worker_max_llm_calls=limits.worker.max_llm_calls,
             user_urls=user_urls,
@@ -826,7 +862,11 @@ async def assess(
     await emitter.emit("thinking", "Assessing the findings gathered so far.")
     query = _latest_query(state["messages"])
     messages = assess_messages(
-        query, state["findings"], state["golem_md"], max_workers=limits.max_workers
+        query,
+        state["findings"],
+        state["golem_md"],
+        max_workers=limits.max_workers,
+        date_line=state["date_line"],
     )
     try:
         decision, calls, tokens = await _run_with_heartbeat(
@@ -856,7 +896,15 @@ async def assess(
         subtasks = _cap_subtasks(decision.subtasks, limits.max_workers)
         await emitter.emit("delegating", f"Continuing research with {len(subtasks)} subtask(s).")
         tracing.set_attributes({"golem.decision": "continue", "golem.stopped_on_limit": False})
-        return {"plan": ResearchPlan(plan=decision.plan, subtasks=subtasks), "budget_usage": usage}
+        previous = state["plan"]
+        plan = ResearchPlan(
+            plan=decision.plan,
+            background=_plan_background(
+                decision.background, previous=previous.background if previous else ""
+            ),
+            subtasks=subtasks,
+        )
+        return {"plan": plan, "budget_usage": usage}
 
     # FinishResearch, or an unparseable decision (after the one repair): bias to
     # done. An unparseable decision is treated as a clean finish, not a hard-limit
@@ -1171,7 +1219,12 @@ async def synthesize(
     )
 
     messages = synthesize_messages(
-        query, findings, numbered, state["golem_md"], target_words=settings.target_words
+        query,
+        findings,
+        numbered,
+        state["golem_md"],
+        target_words=settings.target_words,
+        date_line=state["date_line"],
     )
     result = await _synthesize_with_retry(admission, emitter, messages, settings)
     report_outcome: ReportOutcome

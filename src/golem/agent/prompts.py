@@ -2,8 +2,10 @@
 
 import logging
 from collections.abc import Mapping
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Final
+from zoneinfo import ZoneInfo
 
 from golem.agent.research.models import DraftState
 
@@ -75,6 +77,32 @@ FINALIZE_DRAFT_GUIDANCE: Final[Mapping[DraftState, str]] = {
 }
 """Finalize draft guidance by :class:`DraftState`, filled into ``{draft_guidance}``."""
 
+# English names spelled out here: strftime and the calendar module follow the
+# process locale, and the prompts must not change with the container's.
+_WEEKDAYS: Final = (
+    "Monday",
+    "Tuesday",
+    "Wednesday",
+    "Thursday",
+    "Friday",
+    "Saturday",
+    "Sunday",
+)
+_MONTHS: Final = (
+    "January",
+    "February",
+    "March",
+    "April",
+    "May",
+    "June",
+    "July",
+    "August",
+    "September",
+    "October",
+    "November",
+    "December",
+)
+
 # Per-process golem.md cache keyed by path: (mtime_ns, text). Distinct paths do
 # not collide, so this stays correct across topologies that share a process.
 _golem_md_cache: dict[Path, tuple[int, str]] = {}
@@ -107,15 +135,40 @@ def resolve_golem_md(path: Path | None) -> str:
     return text
 
 
+def current_date_line(timezone: str, *, now: datetime | None = None) -> str:
+    """Return the line that tells a model today's date.
+
+    Date only, no clock time, so every request on one day gets the same text
+    and the backends' prefix caches still match. The API layer calls this once
+    per request and carries the line in graph state, so a run that crosses
+    midnight keeps one date throughout.
+
+    Args:
+        timezone: The IANA name of the timezone whose date to state. It is
+            checked when the configuration loads.
+        now: The instant to state the date of (timezone-aware), or ``None`` for
+            the current time.
+
+    Returns:
+        For example ``"Today's date is Thursday, 24 December 2026."``.
+    """
+    today = (now or datetime.now(UTC)).astimezone(ZoneInfo(timezone))
+    weekday = _WEEKDAYS[today.weekday()]
+    month = _MONTHS[today.month - 1]
+    return f"Today's date is {weekday}, {today.day} {month} {today.year}."
+
+
 def assemble_system_prompt(
     topology_prompt: str,
     project_context: str | None = None,
+    date_line: str = "",
 ) -> str:
     """Build the full system prompt from components.
 
     Order:
     1. Project context (from golem.md), if present
-    2. Topology-specific system prompt
+    2. Today's date, if given
+    3. Topology-specific system prompt
 
     Sections are joined with a ``\\n\\n---\\n\\n`` separator so the LLM
     can clearly distinguish project instructions from role instructions.
@@ -123,13 +176,16 @@ def assemble_system_prompt(
     Args:
         topology_prompt: The role/topology-specific instructions.
         project_context: Optional project-level context (contents of golem.md).
+        date_line: The request's date line (see :func:`current_date_line`), or
+            ``""`` for none.
 
     Returns:
         A single string suitable for a ``SystemMessage``.
     """
-    if project_context is None:
-        return topology_prompt
-    return f"{project_context}{_SEPARATOR}{topology_prompt}"
+    sections = [] if project_context is None else [project_context]
+    if date_line:
+        sections.append(date_line)
+    return _SEPARATOR.join([*sections, topology_prompt])
 
 
 def merge_client_instructions(system_prompt: str, client_instructions: list[str]) -> str:

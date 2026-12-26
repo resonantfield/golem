@@ -6,7 +6,11 @@ Pure functions over Finding lists; no model and no network.
 from langchain_core.messages import BaseMessage
 
 from golem.agent.research.models import Finding, FindingStatus, Source
-from golem.agent.research.prompts import assess_messages, synthesize_messages
+from golem.agent.research.prompts import (
+    assess_messages,
+    decompose_messages,
+    synthesize_messages,
+)
 
 QUERY = "the research query"
 
@@ -121,3 +125,49 @@ def test_synthesize_prompt_states_what_the_reader_cannot_know() -> None:
     # The Gaps to surface input is unchanged.
     human = _text(synthesize_messages(QUERY, [], [], "", target_words=1400)[-1])
     assert "Gaps to surface" in human
+
+
+def test_decompose_prompt_tells_the_planner_what_a_worker_sees() -> None:
+    system = _text(decompose_messages(QUERY, "", max_workers=5)[0])
+
+    assert (
+        "read pages, and knows nothing of the others. A worker sees only your background "
+        "field and its own subtask. It never sees the user's query, your plan or another "
+        "subtask. All subtasks run at the same time, so a subtask must never refer to "
+        "another subtask, another worker or a result that does not exist yet. Scale effort"
+    ) in system
+
+
+def test_decompose_prompt_asks_for_background() -> None:
+    system = _text(decompose_messages(QUERY, "", max_workers=5)[0])
+
+    assert (
+        "(omit if none).\n\n"
+        "Also write background: two to four sentences that every worker receives with its "
+        "subtask. Name the country, people, organizations and time period the query is "
+        "about. State anything the query takes for granted as the user's claim, not as "
+        "fact. Copy names exactly as the user wrote them: do not add first names, titles or "
+        "other details from memory.\n\n"
+        "Respond with ONE JSON object"
+    ) in system
+
+
+def test_decompose_plan_shape_has_background_after_plan() -> None:
+    system = _text(decompose_messages(QUERY, "", max_workers=5)[0])
+
+    assert (
+        '{"kind": "plan", "plan": "<one or two sentences on your approach>", '
+        '"background": "<two to four sentences for every worker>", "subtasks": ['
+    ) in system
+
+
+def test_assess_prompt_asks_for_background() -> None:
+    system = _text(assess_messages(QUERY, [], "", max_workers=5)[0])
+
+    assert (
+        "Write background for the new workers as well: they see only it and their own subtask."
+    ) in system
+    assert (
+        '{"kind": "continue", "plan": "<what this round targets>", '
+        '"background": "<two to four sentences for every worker>", "subtasks": ['
+    ) in system

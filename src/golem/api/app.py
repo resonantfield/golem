@@ -17,7 +17,7 @@ from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, System
 from pydantic import ValidationError
 
 from golem import tracing
-from golem.agent.prompts import resolve_golem_md
+from golem.agent.prompts import current_date_line, resolve_golem_md
 from golem.agent.research.graph import parse_continuation, research_recursion_limit
 from golem.agent.state import BudgetUsage
 from golem.api.dependencies import get_graph, setup_dependencies, teardown_dependencies
@@ -498,6 +498,9 @@ def create_app(config: GolemConfig | None = None) -> FastAPI:
         if not messages:
             raise InvalidRequestError("No messages provided.", param="messages")
         user_urls = react_user_urls(messages)
+        # Once per request, carried in state: every call of a run states the
+        # same date, even when the run crosses midnight.
+        date_line = current_date_line(cfg.timezone)
 
         # The research topology runs over ResearchState with a per-run golem.md
         # snapshot, a wall-clock deadline, and a recursion limit sized to its
@@ -507,7 +510,7 @@ def create_app(config: GolemConfig | None = None) -> FastAPI:
         if topology.builder == "research" and isinstance(topology.limits, ResearchLimits):
             golem_md = resolve_golem_md(cfg.project_context_file)
             initial_state = _seed_research_state(
-                messages, topology.limits, correlation_id, golem_md
+                messages, topology.limits, correlation_id, golem_md, date_line
             )
             recursion_limit = research_recursion_limit(topology.limits)
         else:
@@ -516,6 +519,7 @@ def create_app(config: GolemConfig | None = None) -> FastAPI:
                 "messages": messages,
                 "status_updates": [],
                 "correlation_id": correlation_id,
+                "date_line": date_line,
                 "budget_usage": initial_budget,
             }
         # The checkpointer thread_id is a fresh server-generated id per
@@ -666,6 +670,7 @@ def _seed_research_state(
     limits: ResearchLimits,
     correlation_id: str,
     golem_md: str,
+    date_line: str = "",
 ) -> dict[str, Any]:
     """Seed the initial ``ResearchState`` for a research run.
 
@@ -686,6 +691,7 @@ def _seed_research_state(
         limits: The research topology's nested limits.
         correlation_id: The request's correlation id.
         golem_md: The resolved golem.md snapshot for this run.
+        date_line: The request's date line, or ``""`` for none.
 
     Returns:
         A fully populated ``ResearchState`` as a plain dict.
@@ -712,6 +718,7 @@ def _seed_research_state(
         "carry_forward": carry_forward,
         "correlation_id": correlation_id,
         "golem_md": golem_md,
+        "date_line": date_line,
         "status_updates": [],
     }
 

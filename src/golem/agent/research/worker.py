@@ -269,17 +269,25 @@ def classify_finalize(
     return FinalizeOutcome.OK
 
 
-def _frame_subtask(subtask: SubtaskSpec) -> str:
+def _frame_subtask(subtask: SubtaskSpec, background: str = "") -> str:
     """Render a subtask spec as the worker's opening human turn.
 
     Args:
         subtask: The subtask to investigate.
+        background: The plan's background note, put first when not blank. It is
+            the only context a worker gets beyond its subtask.
 
     Returns:
-        A plain-text framing of the subtask's objective, scope, output format,
-        and optional source hints.
+        A plain-text framing of the background, then the subtask's objective,
+        scope, output format, and optional source hints.
     """
-    parts = [
+    parts: list[str] = []
+    if background.strip():
+        parts.append(
+            "Background from the research lead (it may repeat claims from the user "
+            f"that nobody has checked): {background}"
+        )
+    parts += [
         f"Objective: {subtask.objective}",
         f"Scope: {subtask.scope}",
         f"Output format: {subtask.output_format}",
@@ -958,6 +966,7 @@ async def _finalize(
     settings: FinalizeSettings,
     draft_state: DraftState,
     thinking: bool = True,
+    date_line: str = "",
 ) -> tuple[AIMessage, TokenUsage] | None:
     """Run one finalize call: a dedicated toolless consolidation, one transport retry.
 
@@ -982,6 +991,8 @@ async def _finalize(
             guidance (the salvage retry reuses the same variant).
         thinking: ``False`` on the salvage attempt, so the admission layer sends
             the placed backend's ``thinking_off_kwargs``.
+        date_line: The run's date line, put ahead of the finalize prompt, or
+            ``""`` for none.
 
     Returns:
         The finalize response and its token usage, or ``None`` on total failure.
@@ -997,7 +1008,11 @@ async def _finalize(
     ]
     trimmed = _trim_transcript(clean, _FINALIZE_TRANSCRIPT_CHAR_BUDGET)
     messages: list[BaseMessage] = [
-        SystemMessage(content=_finalize_system_prompt(schema, draft_state)),
+        SystemMessage(
+            content=assemble_system_prompt(
+                _finalize_system_prompt(schema, draft_state), date_line=date_line
+            )
+        ),
         *trimmed.messages,
     ]
     if tracing.is_active():
@@ -1145,6 +1160,7 @@ async def _finalize_with_salvage(
     deadline: float,
     settings: FinalizeSettings,
     draft_state: DraftState,
+    date_line: str = "",
 ) -> _FinalizeFlow | None:
     """Run the finalize flow: attempt 1, classify, at most one thinking-off salvage.
 
@@ -1167,6 +1183,7 @@ async def _finalize_with_salvage(
         deadline: The run's wall-clock deadline.
         settings: The finalize call parameters and salvage switch.
         draft_state: The loop's draft state; both attempts use its prompt variant.
+        date_line: The run's date line, or ``""`` for none.
 
     Returns:
         The flow's resolution, or ``None`` on total transport failure of
@@ -1179,6 +1196,7 @@ async def _finalize_with_salvage(
         settings=settings,
         draft_state=draft_state,
         thinking=True,
+        date_line=date_line,
     )
     if first_response is None:
         _trace_resolution("transport_failure")
@@ -1200,6 +1218,7 @@ async def _finalize_with_salvage(
         settings=settings,
         draft_state=draft_state,
         thinking=False,
+        date_line=date_line,
     )
     if second_response is None:
         # The salvage call itself transport-failed; keep attempt 1's result.
@@ -1287,6 +1306,8 @@ async def run_worker(
     deadline: float,
     correlation_id: str,
     project_context: str | None = None,
+    date_line: str = "",
+    background: str = "",
     status_writer: StreamWriter | None = None,
     worker_max_llm_calls: int = _DEFAULT_WORKER_MAX_LLM_CALLS,
     user_urls: Sequence[str] = (),
@@ -1294,17 +1315,17 @@ async def run_worker(
 ) -> Finding:
     """Drive one worker end to end and assemble its Finding.
 
-    Seeds an isolated worker state (the static worker instructions plus the
-    per-run golem.md, then the framed subtask; a fresh zeroed budget; empty
-    sources), runs the bounded research loop (phase one), then finalizes (phase
-    two): a dedicated toolless consolidation call, tolerant-parsed into a
-    :class:`WorkerResult`, from which the :class:`Finding` is assembled. Phase two
-    runs only when the loop read at least one page: a worker with no sources has
-    nothing a finding could cite, so it returns a contentless finding (ERRORED
-    when the loop itself failed, EMPTY otherwise) without a finalize call, and the
-    supervisor decides whether to retry or accept the gap. Gathered sources
-    survive on every termination path, and a single worker's failure never
-    propagates; it is ERRORED only when nothing at all was recovered.
+    Seeds an isolated worker state (the static worker instructions plus the per-run
+    golem.md and date, then the plan's background and the framed subtask; a fresh zeroed
+    budget; empty sources), runs the bounded research loop (phase one), then finalizes
+    (phase two): a dedicated toolless consolidation call, tolerant-parsed into a
+    :class:`WorkerResult`, from which the :class:`Finding` is assembled. Phase two runs
+    only when the loop read at least one page: a worker with no sources has nothing a
+    finding could cite, so it returns a contentless finding (ERRORED when the loop
+    itself failed, EMPTY otherwise) without a finalize call, and the supervisor decides
+    whether to retry or accept the gap. Gathered sources survive on every termination
+    path, and a single worker's failure never propagates; it is ERRORED only when
+    nothing at all was recovered.
 
     Args:
         subtask: The subtask to investigate.
@@ -1315,6 +1336,9 @@ async def run_worker(
         deadline: The run's wall-clock deadline (loop-clock base).
         correlation_id: The run's correlation id, threaded into worker state.
         project_context: The resolved golem.md content for this run, if any.
+        date_line: The run's date line, sent in the loop and finalize system
+            prompts, or ``""`` for none.
+        background: The plan's background note, or ``""`` for none.
         status_writer: The research graph's status writer, threaded into the
             worker config so worker status reaches the run's stream when nested.
             ``None`` when the worker runs standalone (the injected writer is used).
@@ -1360,6 +1384,8 @@ async def run_worker(
                 deadline=deadline,
                 correlation_id=correlation_id,
                 project_context=project_context,
+                date_line=date_line,
+                background=background,
                 status_writer=status_writer,
                 worker_max_llm_calls=worker_max_llm_calls,
                 finalize_settings=finalize_settings or FinalizeSettings(),
@@ -1387,6 +1413,8 @@ async def _run_worker_inner(
     deadline: float,
     correlation_id: str,
     project_context: str | None,
+    date_line: str,
+    background: str,
     status_writer: StreamWriter | None,
     worker_max_llm_calls: int,
     finalize_settings: FinalizeSettings,
@@ -1404,6 +1432,9 @@ async def _run_worker_inner(
         deadline: The run's wall-clock deadline.
         correlation_id: The run's correlation id.
         project_context: The resolved golem.md content for this run, if any.
+        date_line: The run's date line, sent in the loop and finalize system
+            prompts, or ``""`` for none.
+        background: The plan's background note, or ``""`` for none.
         status_writer: The research graph's status writer, or ``None``.
         worker_max_llm_calls: The worker's own LLM-call budget.
         finalize_settings: The finalize call's parameters and salvage switch.
@@ -1411,15 +1442,16 @@ async def _run_worker_inner(
     Returns:
         The assembled :class:`Finding`.
     """
-    system_prompt = assemble_system_prompt(WORKER_SYSTEM_PROMPT, project_context)
+    system_prompt = assemble_system_prompt(WORKER_SYSTEM_PROMPT, project_context, date_line)
     messages: list[BaseMessage] = [
         SystemMessage(content=system_prompt),
-        HumanMessage(content=_frame_subtask(subtask)),
+        HumanMessage(content=_frame_subtask(subtask, background)),
     ]
     initial_state: AgentState = {
         "messages": messages,
         "status_updates": [],
         "correlation_id": correlation_id,
+        "date_line": date_line,
         "budget_usage": {"llm_calls": 0, "tool_calls": 0, "total_tokens": 0},
         "sources": [],
     }
@@ -1522,6 +1554,7 @@ async def _run_worker_inner(
             deadline=deadline,
             settings=finalize_settings,
             draft_state=draft_state,
+            date_line=date_line,
         )
     tracing.set_attributes(
         {

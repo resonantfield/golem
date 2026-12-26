@@ -241,11 +241,15 @@ class ResearchPlan(BaseModel):
     Args:
         kind: Discriminator literal, always ``"plan"``.
         plan: The supervisor's narrative plan for the round.
+        background: A short context note every worker receives ahead of its
+            subtask, since a worker never sees the user's query. Optional, so a
+            plan without one costs no repair call.
         subtasks: The subtasks to dispatch this round.
     """
 
     kind: Literal["plan"] = "plan"
     plan: str
+    background: str = ""
     subtasks: list[SubtaskSpec]
 
 
@@ -262,11 +266,14 @@ class ContinueResearch(BaseModel):
     Args:
         kind: Discriminator literal, always ``"continue"``.
         plan: The supervisor's narrative plan for the next round.
+        background: The context note for the new workers. When it is missing,
+            the assess node reuses the previous plan's.
         subtasks: The subtasks to dispatch next round.
     """
 
     kind: Literal["continue"] = "continue"
     plan: str
+    background: str = ""
     subtasks: list[SubtaskSpec]
 
 

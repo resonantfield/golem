@@ -5,7 +5,8 @@ directly or plan a research round (decompose), whether to run another round or
 finish (assess), and how to write the final report (synthesize). Each prompt is
 drafted here as content to iterate against the model; the JSON shapes mirror the
 Pydantic contracts in :mod:`golem.agent.research.models`. golem.md, when present,
-is prepended as project context via :func:`assemble_system_prompt`.
+is prepended as project context via :func:`assemble_system_prompt`, followed by
+the run's date line.
 
 Synthesis is cited: the prompt receives a numbered source set built from the
 findings and is instructed to cite inline as ``[n]`` drawn only from it, surface
@@ -20,6 +21,9 @@ from golem.agent.prompts import assemble_system_prompt
 from golem.agent.research.citations import NumberedSource
 from golem.agent.research.models import CONTENTLESS_STATUSES, Finding, FindingStatus
 
+# The worker-visibility sentences, the background paragraph and the background
+# field are the wording the planner replays tested on 2026-12-24 (8 of 8 plans
+# passed); change them only against new replays.
 _DECOMPOSE_PROMPT = (
     "You are the supervisor of a research team. Decide whether the user's query "
     "needs research or can be answered directly.\n\n"
@@ -30,7 +34,11 @@ _DECOMPOSE_PROMPT = (
     "make the answer better.\n\n"
     "If you research, break the query into focused, non-overlapping subtasks. "
     "Each subtask is handled by one isolated worker that can search the web and "
-    "read pages, and knows nothing of the others. Scale effort to the question: "
+    "read pages, and knows nothing of the others. A worker sees only your "
+    "background field and its own subtask. It never sees the user's query, your "
+    "plan or another subtask. All subtasks run at the same time, so a subtask "
+    "must never refer to another subtask, another worker or a result that does "
+    "not exist yet. Scale effort to the question: "
     "one subtask for a narrow fact-find, a handful for a comparison, more for a "
     "broad survey. Never produce more than {max_workers} subtasks.\n\n"
     "Each subtask needs:\n"
@@ -39,11 +47,17 @@ _DECOMPOSE_PROMPT = (
     "- scope: the in and out boundaries, so workers do not overlap.\n"
     "- output_format: how the worker should shape its answer.\n"
     "- source_hints: optional pointers to where to look (omit if none).\n\n"
+    "Also write background: two to four sentences that every worker receives with "
+    "its subtask. Name the country, people, organizations and time period the "
+    "query is about. State anything the query takes for granted as the user's "
+    "claim, not as fact. Copy names exactly as the user wrote them: do not add "
+    "first names, titles or other details from memory.\n\n"
     "Respond with ONE JSON object and nothing else.\n\n"
     "To answer directly:\n"
     '{{"kind": "answer", "answer": "<your complete answer>"}}\n\n'
     "To research:\n"
     '{{"kind": "plan", "plan": "<one or two sentences on your approach>", '
+    '"background": "<two to four sentences for every worker>", '
     '"subtasks": [{{"label": "...", "objective": "...", "scope": "...", '
     '"output_format": "...", "source_hints": "..."}}]}}\n\n'
     "No prose, no code fence, nothing outside the JSON object."
@@ -77,11 +91,14 @@ _ASSESS_PROMPT = (
     "that another round can realistically close. Never re-dispatch a subtask that "
     "already came back empty or errored with the same objective unchanged; change "
     "the angle or drop it. Never produce more than {max_workers} new subtasks.\n\n"
+    "Write background for the new workers as well: they see only it and their own "
+    "subtask.\n\n"
     "Respond with ONE JSON object and nothing else.\n\n"
     "To finish:\n"
     '{{"kind": "done"}}\n\n'
     "To run another round:\n"
-    '{{"kind": "continue", "plan": "<what this round targets>", "subtasks": '
+    '{{"kind": "continue", "plan": "<what this round targets>", '
+    '"background": "<two to four sentences for every worker>", "subtasks": '
     '[{{"label": "...", "objective": "...", "scope": "...", "output_format": '
     '"...", "source_hints": "..."}}]}}\n\n'
     "No prose, no code fence, nothing outside the JSON object."
@@ -174,6 +191,7 @@ def decompose_messages(
     *,
     max_workers: int,
     carry_forward: str | None = None,
+    date_line: str = "",
 ) -> list[BaseMessage]:
     """Build the decompose call's messages.
 
@@ -188,6 +206,7 @@ def decompose_messages(
         max_workers: The breadth cap to bind into the prompt.
         carry_forward: The prior run's report on a continuation, or ``None`` on a
             fresh run.
+        date_line: The run's date line, or ``""`` for none.
 
     Returns:
         A system message (golem.md plus the decompose instructions) and a human
@@ -196,7 +215,7 @@ def decompose_messages(
     prompt = _DECOMPOSE_PROMPT.format(max_workers=max_workers)
     if carry_forward:
         prompt += _DECOMPOSE_CONTINUATION_NOTE
-    system = assemble_system_prompt(prompt, golem_md or None)
+    system = assemble_system_prompt(prompt, golem_md or None, date_line)
     if carry_forward:
         human = (
             f"Prior research report (continue from its stated gaps):\n\n{carry_forward}"
@@ -213,6 +232,7 @@ def assess_messages(
     golem_md: str,
     *,
     max_workers: int,
+    date_line: str = "",
 ) -> list[BaseMessage]:
     """Build the assess call's messages.
 
@@ -221,13 +241,14 @@ def assess_messages(
         findings: The findings accumulated across rounds so far.
         golem_md: The per-run golem.md snapshot, or ``""`` when absent.
         max_workers: The breadth cap to bind into the prompt.
+        date_line: The run's date line, or ``""`` for none.
 
     Returns:
         A system message (golem.md plus the assess instructions) and a human
         message carrying the query and the findings digest.
     """
     system = assemble_system_prompt(
-        _ASSESS_PROMPT.format(max_workers=max_workers), golem_md or None
+        _ASSESS_PROMPT.format(max_workers=max_workers), golem_md or None, date_line
     )
     human = f"Research query:\n\n{query}\n\nFindings so far:\n\n{_format_findings(findings)}"
     return [SystemMessage(content=system), HumanMessage(content=human)]
@@ -283,6 +304,7 @@ def synthesize_messages(
     golem_md: str,
     *,
     target_words: int,
+    date_line: str = "",
 ) -> list[BaseMessage]:
     """Build the synthesize call's messages with the numbered citable set.
 
@@ -298,6 +320,7 @@ def synthesize_messages(
         golem_md: The per-run golem.md snapshot, or ``""`` when absent.
         target_words: The report length the writing rules ask for, rendered
             with a thousands separator.
+        date_line: The run's date line, or ``""`` for none.
 
     Returns:
         A system message (golem.md plus the synthesize instructions) and a human
@@ -305,7 +328,9 @@ def synthesize_messages(
         sources, and the gaps to surface.
     """
     system = assemble_system_prompt(
-        _SYNTHESIZE_PROMPT.format(target_words=f"{target_words:,}"), golem_md or None
+        _SYNTHESIZE_PROMPT.format(target_words=f"{target_words:,}"),
+        golem_md or None,
+        date_line,
     )
     usable = [finding for finding in findings if finding.status not in CONTENTLESS_STATUSES]
     findings_block = _format_findings(usable) if usable else "(none)"

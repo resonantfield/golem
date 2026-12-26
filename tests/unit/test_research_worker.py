@@ -35,6 +35,7 @@ from golem.agent.research.worker import (
     _derive_status,
     _finalize,
     _finalize_system_prompt,
+    _frame_subtask,
     _nudge_for,
     _parse_worker_result,
     _trim_transcript,
@@ -1086,3 +1087,17 @@ async def test_worker_stop_event_reports_natural_end(
 
     stop = next(r for r in caplog.records if r.getMessage() == "worker stopping")
     assert stop.__dict__["stop_reason"] == "natural end"
+
+
+def test_frame_subtask_puts_the_background_first() -> None:
+    plain = _frame_subtask(SUBTASK)
+    assert plain.startswith("Objective: ")
+    assert _frame_subtask(SUBTASK, "It is about Freedonia.") == (
+        "Background from the research lead (it may repeat claims from the user that nobody "
+        f"has checked): It is about Freedonia.\n\n{plain}"
+    )
+
+
+@pytest.mark.parametrize("background", ["", "  \n "])
+def test_frame_subtask_omits_a_blank_background(background: str) -> None:
+    assert _frame_subtask(SUBTASK, background) == _frame_subtask(SUBTASK)

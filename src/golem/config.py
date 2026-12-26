@@ -8,6 +8,7 @@ import logging
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal, Self
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import yaml
 from pydantic import (
@@ -488,6 +489,9 @@ class GolemConfig(BaseSettings):
             the status page.
         tools_manifest: Dotted import paths for tool classes to register.
         project_context_file: Path to the golem.md project context file.
+        timezone: IANA name of the timezone whose date the system prompts state,
+            for example ``"America/New_York"`` (``GOLEM_TIMEZONE``). An unknown
+            name is rejected by :func:`load_config`.
         log_level: Root logging level (e.g. ``"INFO"``, ``"DEBUG"``): it applies
             to Golem and to every library logger without its own level. The
             ``httpx``, ``httpcore`` and ``uvicorn.access`` loggers follow
@@ -515,6 +519,7 @@ class GolemConfig(BaseSettings):
     personas_dir: Path = Path("personas")
     tools_manifest: list[str] = []
     project_context_file: Path | None = Path("golem.md")
+    timezone: str = "UTC"
     log_level: str = "INFO"
     log_format: Literal["auto", "json", "console"] = "auto"
     log_third_party_level: str = "WARNING"
@@ -667,9 +672,9 @@ def load_config(yaml_path: Path = Path("golem.yaml")) -> GolemConfig:
     Raises:
         ConfigurationError: If any topology references a backend that is not
             defined in the ``backends`` section, a backend other than a
-            llama-server declares ``supports_thinking_budget``, tracing is
-            enabled with no endpoint, or the trace export batch size exceeds
-            the queue size.
+            llama-server declares ``supports_thinking_budget``, ``timezone`` is
+            not a known IANA name, tracing is enabled with no endpoint, or the
+            trace export batch size exceeds the queue size.
         pydantic.ValidationError: If required fields are missing or values
             are invalid.
     """
@@ -731,6 +736,16 @@ def load_config(yaml_path: Path = Path("golem.yaml")) -> GolemConfig:
                 f"server_type is '{backend.server_type}'. The thinking budget is only "
                 "supported with server_type 'llama-server'."
             )
+
+    try:
+        ZoneInfo(config.timezone)
+    except (ZoneInfoNotFoundError, ValueError) as exc:
+        # ValueError covers names that are not a valid relative key, such as an
+        # empty string or an absolute path.
+        raise ConfigurationError(
+            f"timezone {config.timezone!r} is not a known IANA timezone name. Use a "
+            "name such as 'UTC' or 'America/New_York'."
+        ) from exc
 
     tracing = config.observability.tracing
     if tracing.enabled and tracing.endpoint is None:

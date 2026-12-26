@@ -2,7 +2,7 @@
 
 from pathlib import Path
 from typing import Any
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock
 
 from langchain_core.messages import AIMessage, HumanMessage
 
@@ -78,49 +78,45 @@ def test_build_react_graph_selects_default_backend() -> None:
     router.get.assert_called_once_with("test-backend")
 
 
-def test_build_react_graph_loads_project_context(tmp_path: Path) -> None:
+async def _system_prompt_sent(golem_config: GolemConfig, **state: object) -> str:
+    """Run one turn and return the system prompt the client was given."""
+    router = _make_router()
+    graph = build_react_graph(
+        registry=_make_registry(),
+        router=router,
+        config=_make_topology_config(),
+        golem_config=golem_config,
+    )
+    initial_state = {
+        "messages": [HumanMessage(content="hi")],
+        "status_updates": [],
+        "correlation_id": "c",
+        "budget_usage": {"llm_calls": 0, "tool_calls": 0, "total_tokens": 0},
+        **state,
+    }
+    await graph.ainvoke(initial_state, config={"configurable": {"thread_id": "sys"}})
+    return str(router.get.return_value.chat.call_args.args[0][0].content)
+
+
+async def test_react_graph_loads_project_context(tmp_path: Path) -> None:
     ctx_file = tmp_path / "golem.md"
     ctx_file.write_text("My project context")
-    golem_config = _make_golem_config(project_context_file=ctx_file)
-
-    # Patch assemble_system_prompt to capture the call args
-    with patch("golem.agent.graph.assemble_system_prompt") as mock_assemble:
-        mock_assemble.return_value = "assembled"
-        build_react_graph(
-            registry=_make_registry(),
-            router=_make_router(),
-            config=_make_topology_config(),
-            golem_config=golem_config,
-        )
-    mock_assemble.assert_called_once_with(REACT_SYSTEM_PROMPT, "My project context")
+    prompt = await _system_prompt_sent(_make_golem_config(project_context_file=ctx_file))
+    assert prompt == f"My project context\n\n---\n\n{REACT_SYSTEM_PROMPT}"
 
 
-def test_build_react_graph_no_project_context_file(tmp_path: Path) -> None:
+async def test_react_graph_no_project_context_file(tmp_path: Path) -> None:
     golem_config = _make_golem_config(project_context_file=tmp_path / "missing.md")
-
-    with patch("golem.agent.graph.assemble_system_prompt") as mock_assemble:
-        mock_assemble.return_value = "assembled"
-        build_react_graph(
-            registry=_make_registry(),
-            router=_make_router(),
-            config=_make_topology_config(),
-            golem_config=golem_config,
-        )
-    mock_assemble.assert_called_once_with(REACT_SYSTEM_PROMPT, None)
+    assert await _system_prompt_sent(golem_config) == REACT_SYSTEM_PROMPT
 
 
-def test_build_react_graph_no_project_context_none() -> None:
-    golem_config = _make_golem_config(project_context_file=None)
+async def test_react_graph_no_project_context_none() -> None:
+    assert await _system_prompt_sent(_make_golem_config()) == REACT_SYSTEM_PROMPT
 
-    with patch("golem.agent.graph.assemble_system_prompt") as mock_assemble:
-        mock_assemble.return_value = "assembled"
-        build_react_graph(
-            registry=_make_registry(),
-            router=_make_router(),
-            config=_make_topology_config(),
-            golem_config=golem_config,
-        )
-    mock_assemble.assert_called_once_with(REACT_SYSTEM_PROMPT, None)
+
+async def test_react_graph_takes_the_date_line_from_state() -> None:
+    prompt = await _system_prompt_sent(_make_golem_config(), date_line="DATE")
+    assert prompt == f"DATE\n\n---\n\n{REACT_SYSTEM_PROMPT}"
 
 
 # ---------------------------------------------------------------------------

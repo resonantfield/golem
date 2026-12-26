@@ -68,6 +68,9 @@ class ResearchState(TypedDict):
         golem_md: The per-run golem.md snapshot, resolved once at run setup and
             read by every supervisor node and worker so the whole run sees one
             consistent project context. Empty string when no file is present.
+        date_line: The line stating today's date, computed once at run setup and
+            read by every supervisor node and worker, so a run that crosses
+            midnight still sees one date.
         status_updates: Status events emitted during the run. Uses
             ``operator.add`` so each node's updates are concatenated.
     """
@@ -86,4 +89,5 @@ class ResearchState(TypedDict):
     carry_forward: str | None
     correlation_id: str
     golem_md: str
+    date_line: str
     status_updates: Annotated[list[StatusEvent], operator.add]
