@@ -39,7 +39,7 @@ run_round -> assess --continue--> run_round
 ```
 
 - **Workers** are ReAct loops restricted to the `research`-tagged tools (`web_search` and `fetch_webpage`), each with its own LLM-call, tool-call and token budget.
-- **Bounds.** A round cap, a supervisor budget and a wall-clock deadline stop the research phase. A stopped run still writes its report (synthesis is exempt from the deadline) and ends it with an offer to continue. The next message in that conversation starts a fresh bounded run that carries the previous report forward.
+- **Bounds.** A round cap, a supervisor budget and a wall-clock deadline stop the research phase. A stopped run still writes its report (synthesis is exempt from the deadline) and ends it with an offer to continue. A report cut off at its length limit carries a notice instead of that offer. The next message in that conversation starts a fresh bounded run that carries the previous report forward.
 - **Citations.** The report cites sources inline as `[n]`, drawn only from a numbered set built from the pages workers actually fetched. A citation that does not resolve gets one repair attempt and is then stripped, and a `## Sources` list of the cited pages follows the report text (every gathered page when no citation survives). Remaining gaps (angles a worker could not cover, empty or failed subtasks) are handed to synthesis to state in the report.
 - **Placement.** Every Research LLM call goes through the admission layer described below, so workers run concurrently across backends up to their free slots.
 

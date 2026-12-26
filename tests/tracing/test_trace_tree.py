@@ -540,9 +540,15 @@ class TestResearchVariants:
 
     async def test_round_cap_guard_and_citation_repair(self) -> None:
         async with _open_app(_config(max_rounds=1)) as app:
-            await self._round_cap_run(app)
+            await self._round_cap_run(
+                app, repair="A claim [1] and still dangling [7].", accepted=True
+            )
 
-    async def _round_cap_run(self, app: _App) -> None:
+    async def test_rejected_citation_repair_is_not_recorded_as_repaired(self) -> None:
+        async with _open_app(_config(max_rounds=1)) as app:
+            await self._round_cap_run(app, repair="A claim [1].", accepted=False)
+
+    async def _round_cap_run(self, app: _App, *, repair: str, accepted: bool) -> None:
         with respx.mock:
             respx.post(SUP_URL).mock(
                 side_effect=_scripted(
@@ -553,7 +559,7 @@ class TestResearchVariants:
                             )
                         ),
                         _sse("A claim [1] and a dangling one [7]."),
-                        _sse("A claim [1] and still dangling [7]."),
+                        _sse(repair),
                     ]
                 )
             )
@@ -576,7 +582,7 @@ class TestResearchVariants:
 
         synthesize = tree.child(tree.root, "research.synthesize")
         got = attrs(synthesize)
-        assert got["golem.citations.repaired"] is True
+        assert got["golem.citations.repaired"] is accepted
         assert got["golem.citations.stripped"] == 1
         assert got["golem.citations.cited"] == 1
         assert got["golem.continuation_offered"] is True

@@ -33,8 +33,9 @@ class LLMClientError(GolemError):
         backend_name: Name of the backend that produced the error.
         status_code: HTTP status code, if applicable.
         response_body: The backend's error body, truncated by the client, when
-            the backend answered with an error status. It is backend text: for
-            logs, traces and classification only, never for a caller.
+            the backend answered with an error status or reported an error
+            inside a stream. It is backend text: for logs, traces and
+            classification only, never for a caller.
     """
 
     def __init__(

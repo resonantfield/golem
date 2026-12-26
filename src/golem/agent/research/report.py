@@ -68,6 +68,8 @@ _LIST_ITEM = re.compile(r"^[ \t]*(?:[-*+]|\d+[.)])[ \t]+\S")
 # "  12. item": the period after it is the marker, not a sentence end.
 _LIST_NUMBER_PREFIX = re.compile(r"^[ \t]*\d+$")
 
+_NON_SPACE = re.compile(r"\S")
+
 _HEADING = re.compile(r"^[ \t]{0,3}#{1,6}(?:\s|$)")
 
 # Abbreviations whose period does not end a sentence. Deliberately short: a
@@ -75,6 +77,26 @@ _HEADING = re.compile(r"^[ \t]{0,3}#{1,6}(?:\s|$)")
 _ABBREVIATIONS = frozenset(
     {"mr", "mrs", "ms", "dr", "prof", "vs", "st", "gen", "sen", "rep", "gov", "col", "lt", "no"}
 )
+
+
+def _word_before(text: str, end: int) -> str:
+    """Return the run of letters and digits just before ``end``, or ``""``.
+
+    One newline between the word and ``end`` is skipped.
+
+    Args:
+        text: The whole report text.
+        end: The offset of the punctuation mark.
+
+    Returns:
+        The word, without scanning any text before it.
+    """
+    if end and text[end - 1] == "\n":
+        end -= 1
+    start = end
+    while start and text[start - 1].isalnum():
+        start -= 1
+    return text[start:end]
 
 
 def _is_sentence_end(text: str, match: re.Match[str]) -> bool:
@@ -91,20 +113,21 @@ def _is_sentence_end(text: str, match: re.Match[str]) -> bool:
     Returns:
         Whether the match is a sentence end the report may be cut after.
     """
-    after = text[match.end() :].lstrip()
-    if after[:1].islower():
+    following = _NON_SPACE.search(text, match.end())
+    if following is not None and following.group().islower():
         # "approx. five" or "e.g. the": the sentence carries on.
         return False
     if text[match.start()] != ".":
         return True
-    before = text[: match.start()]
-    line = before[before.rfind("\n") + 1 :]
+    # Only the text next to the candidate is read: copying everything before it
+    # would make the trim quadratic in the report length.
+    start = match.start()
+    line = text[text.rfind("\n", 0, start) + 1 : start]
     if _LIST_NUMBER_PREFIX.match(line):
         return False
-    word_match = re.search(r"[^\W_]+$", before)
-    if word_match is None:
+    word = _word_before(text, start)
+    if not word:
         return True
-    word = word_match.group()
     if len(word) == 1 and word.isalpha():
         # An initial: "U.S.", "J. Smith", "e.g.".
         return False

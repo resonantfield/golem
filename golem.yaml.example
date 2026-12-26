@@ -128,9 +128,11 @@ topologies:
       # plus the report. thinking_budget_tokens caps the thinking alone, so a
       # long reasoning trace cannot leave the report cut off or empty; it must
       # be below max_tokens and is sent only when the supervisor backend sets
-      # supports_thinking_budget (null: no separate cap). target_words is the
-      # report length the prompt asks for. A report that still reaches
-      # max_tokens is trimmed to its last full sentence and marked as cut.
+      # supports_thinking_budget (null: no separate cap). target_words is a
+      # ceiling the prompt sets, not a goal: the prompt also limits the report
+      # to five sections of 220 words, so values far above 1400 have little
+      # effect. A report that still reaches max_tokens is trimmed to its last
+      # full sentence and marked as cut.
       synthesis:
         max_tokens: 16384
         thinking_budget_tokens: null

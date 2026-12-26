@@ -220,7 +220,9 @@ class SynthesisSettings(BaseModel):
             report. ``None`` sends no separate cap. Sent only to a supervisor
             backend that declares ``supports_thinking_budget``. Must be below
             ``max_tokens``.
-        target_words: The report length the synthesis prompt asks for.
+        target_words: The most words the synthesis prompt allows the report: a
+            ceiling, not a goal. The prompt also limits the report to five
+            sections of 220 words, so values far above 1,400 have little effect.
     """
 
     model_config = ConfigDict(extra="forbid")

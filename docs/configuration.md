@@ -215,7 +215,7 @@ The synthesis call writes the report. `limits.synthesis`:
 |---|---|---|---|
 | `max_tokens` | int | `16384` | Completion cap for a synthesis call and for its citation repair call. It covers thinking plus the report. A report that reaches it is trimmed to its last complete sentence or list item and gets a notice above it (see below). |
 | `thinking_budget_tokens` | int or `null` | `null` | Cap on the thinking alone. When the model reaches it, the backend closes the reasoning and the model starts the report. Must be below `max_tokens`. Sent only when the supervisor backend sets `supports_thinking_budget`; `null` sends no separate cap. |
-| `target_words` | int | `1400` | The report length the synthesis prompt asks for ("At most 1,400 words in total"). A request to the model, not an enforced limit. |
+| `target_words` | int | `1400` | A ceiling on the report length, stated in the synthesis prompt ("At most 1,400 words in total"). A request to the model, not enforced in code. The prompt also limits the report to five sections of 220 words, so values far above 1,400 have little effect. |
 
 The supervisor's decision calls are decompose and assess. `limits.decision`:
 
@@ -230,7 +230,7 @@ The supervisor's decision calls are decompose and assess. `limits.decision`:
 |---|---|
 | No report text (thinking used the whole cap) | Counts as a failed attempt. Synthesis retries once, then returns the report compiled from the findings. |
 | Report text, and the backend stopped at `max_tokens` | Kept. It is trimmed to its last complete sentence or list item, unresolved citation markers are stripped without a repair call, and this notice is put above it: `> **Note:** This report reached its length limit and ends early. Some findings are missing from it.` No continuation offer is appended, even after a limit stop, because a continued run would restart from the cut report. |
-| Anything else with text | Used as the report. An unresolved citation gets one repair call; a repair reply that is empty or cut off is discarded and the markers are stripped from the original. |
+| Anything else with text | Used as the report. An unresolved citation gets one repair call; a repair reply that is empty, cut off, or shorter than 80 percent of the original (both measured without citation markers) is discarded and the markers are stripped from the original. |
 
 The result is recorded as the run's report outcome (`complete`, `truncated` or `modelless`): in the `golem` block of a forced blocking response as `report_outcome`, on the root span as `golem.report.outcome`, and on the `research.synthesize` span as `golem.synthesis.outcome` with `golem.synthesis.attempts`. A research run that answers directly has no report outcome.
 

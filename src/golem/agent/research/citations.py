@@ -16,6 +16,8 @@ graph so they can be unit-tested in isolation:
 - :func:`strip_invalid_citations` removes any dangling marker the model still
   emitted after the one allowed repair, so the report never ships a citation that
   points nowhere.
+- :func:`length_without_citations` measures a report's text without its markers, so
+  a repaired report can be compared with the original.
 - :func:`render_sources_section` renders the appended sources section.
 """
 
@@ -146,6 +148,19 @@ def strip_invalid_citations(report: str, valid: set[int]) -> str:
         return match.group(0) if number in valid else ""
 
     return _DANGLING_RE.sub(_replace, report)
+
+
+def length_without_citations(report: str) -> int:
+    """Return the report's length without citation markers or outer whitespace.
+
+    Args:
+        report: The report text.
+
+    Returns:
+        The number of characters left once every ``[n]`` marker (each with one
+        optional leading space) and the surrounding whitespace are removed.
+    """
+    return len(_DANGLING_RE.sub("", report).strip())
 
 
 def _render_entry(numbered_source: NumberedSource) -> str:

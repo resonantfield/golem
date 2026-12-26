@@ -47,7 +47,7 @@ class ResearchState(TypedDict):
         stop_reason: A short human phrase naming why the run stopped, set
             wherever ``stopped_on_limit`` is; the synthesis continuation footer
             interpolates it. The modelless report does not read it: it always
-            names the unreachable report model, matching its fixed preamble.
+            names the report model's failure, matching its preamble.
             ``None`` when the run finished without a limit stop.
         report: The final answer text: the synthesized report, or on the direct
             path decompose's answer or fallback message (returned by

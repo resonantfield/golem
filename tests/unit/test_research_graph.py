@@ -17,6 +17,7 @@ from langchain_core.messages import AIMessage, BaseMessage, HumanMessage
 
 from golem.agent.research.graph import (
     _DECISION_THINKING_CLOSE,
+    _STOP_SYNTHESIS_FAILED,
     _SUPERVISOR_REPAIR_MAX_TOKENS,
     _SYNTHESIS_THINKING_CLOSE,
     CONTINUATION_MARKER,
@@ -106,6 +107,28 @@ class _RaisingWorker:
 
     async def ainvoke(self, state: AgentState, config: object = None) -> AgentState:
         raise self._error
+
+
+class _ScriptedAdmission:
+    """An admission stand-in that plays a fixed script of replies and errors."""
+
+    def __init__(self, script: list[AIMessage | Exception]) -> None:
+        self._script = list(script)
+        self.calls = 0
+
+    async def chat(
+        self,
+        role: str,
+        messages: list[BaseMessage],
+        *,
+        deadline: float | None,
+        **kwargs: object,
+    ) -> tuple[AIMessage, TokenUsage]:
+        self.calls += 1
+        step = self._script.pop(0)
+        if isinstance(step, Exception):
+            raise step
+        return step, TokenUsage(prompt_tokens=5, completion_tokens=2, total_tokens=7)
 
 
 class _RaisingAdmission:
@@ -884,8 +907,7 @@ async def test_synthesize_raise_through_is_contained_with_modelless_report() -> 
     report = result["report"]
     assert "finding one content" in report  # the findings' content is compiled in
     assert "https://ex.test/a" in report  # numbered sources listed
-    assert "could not be generated" in report  # honest degradation preamble
-    assert "unreachable after a retry" in report  # names the degradation cause
+    assert report.startswith(_COMPILED_PREAMBLE)  # honest degradation preamble
     assert CONTINUATION_MARKER in report  # continuation offer present
     assert admission.calls == 2  # one retry: two attempts before degrading
     # The node returned a report and a final message; it never raised.
@@ -1004,8 +1026,8 @@ async def test_continuation_footer_names_the_round_cap_stop() -> None:
     assert "the round cap was reached" in result["report"]
 
 
-async def test_continuation_footer_names_backend_death_on_modelless_report() -> None:
-    """Stop-reason footer: the modelless footer names the same cause as its preamble (unreachable),
+async def test_continuation_footer_names_the_synthesis_failure_on_modelless_report() -> None:
+    """Stop-reason footer: the modelless footer names the same cause as its preamble,
     even when a limit flag with a different stop_reason is also set."""
     admission = _RaisingAdmission()
     finding = _finding_with_sources("https://a.test/", content="found")
@@ -1015,7 +1037,7 @@ async def test_continuation_footer_names_backend_death_on_modelless_report() -> 
         limits=_limits(),
         emitter=_emitter(),
     )
-    assert "the report-writing model was unreachable" in result["report"]
+    assert _STOP_SYNTHESIS_FAILED in result["report"]
     assert "the round cap was reached" not in result["report"]  # no disagreement
 
 
@@ -1295,6 +1317,69 @@ async def test_synthesize_empty_twice_gives_the_compiled_report() -> None:
     assert "what the worker found" in result["report"]
     assert "[1] https://a.test/" in result["report"]
     assert result["budget_usage"]["total_tokens"] == 14
+    assert result["budget_usage"]["llm_calls"] == 2  # both empty replies were served
+
+
+_COMPILED_PREAMBLE = (
+    "Note: the report-writing model could not produce a usable report after two attempts. "
+    "The findings gathered during this run are compiled below directly, without model "
+    "synthesis or inline citations."
+)
+
+_EMPTY_REPLY = AIMessage(content="")
+_CALL_FAILED = BackendsExhaustedError("no reachable backend")
+_STREAM_ERROR = LLMClientError("Error in the stream from 'sup'", backend_name="sup")
+
+
+@pytest.mark.parametrize(
+    ("script", "served"),
+    [
+        ([_EMPTY_REPLY, _EMPTY_REPLY], 2),
+        ([_CALL_FAILED, _CALL_FAILED], 0),
+        ([_CALL_FAILED, _EMPTY_REPLY], 1),
+        ([_EMPTY_REPLY, _CALL_FAILED], 1),
+        ([_STREAM_ERROR, _STREAM_ERROR], 0),
+    ],
+)
+async def test_compiled_report_wording_is_the_same_for_every_cause(
+    script: list[AIMessage | Exception], served: int
+) -> None:
+    admission = _ScriptedAdmission(script)
+    result = await synthesize(
+        _state(),
+        admission=admission,  # type: ignore[arg-type]
+        limits=_limits(),
+        emitter=_emitter(),
+    )
+
+    assert admission.calls == 2
+    assert result["report_outcome"] == "modelless"
+    assert result["report"].startswith(_COMPILED_PREAMBLE + "\n\n")
+    assert _STOP_SYNTHESIS_FAILED == (
+        "the report-writing model could not produce a usable report after two attempts"
+    )
+    offer = result["report"].removeprefix(_COMPILED_PREAMBLE)
+    assert _STOP_SYNTHESIS_FAILED in offer
+    assert "unreachable" not in result["report"]
+    # Only the replies the backend served count against the budget.
+    assert result["budget_usage"]["llm_calls"] == served
+    assert result["budget_usage"]["total_tokens"] == 7 * served
+
+
+async def test_synthesize_failed_then_complete_counts_one_call() -> None:
+    # Also the retry after an error event in the stream (an LLMClientError).
+    admission = _ScriptedAdmission([_STREAM_ERROR, AIMessage(content="The report.")])
+    result = await synthesize(
+        _state(),
+        admission=admission,  # type: ignore[arg-type]
+        limits=_limits(),
+        emitter=_emitter(),
+    )
+
+    assert admission.calls == 2
+    assert result["report"] == "The report."
+    assert result["report_outcome"] == "complete"
+    assert result["budget_usage"] == {"llm_calls": 1, "tool_calls": 0, "total_tokens": 7}
 
 
 async def test_synthesize_failure_twice_records_the_modelless_outcome() -> None:
@@ -1369,6 +1454,72 @@ async def test_synthesize_empty_repair_reply_is_discarded() -> None:
 
     assert "Good claim [1]. Bad claim." in result["report"]
     assert result["report_outcome"] == "complete"
+
+
+_LONG_REPORT = "Good claim [1]. Bad claim [5]." + " The coalition holds a majority." * 10
+
+
+@pytest.mark.parametrize(
+    "repair",
+    [
+        pytest.param("[5] [6]", id="only-invalid-markers"),
+        pytest.param("Bad claim [1].", id="one-corrected-sentence"),
+        # Markers do not count toward the length, so citations cannot pad a stub.
+        pytest.param("Bad claim [1]." + " [1]" * 200, id="padded-with-markers"),
+    ],
+)
+async def test_synthesize_repair_that_shrinks_the_report_is_rejected(
+    repair: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    admission = FakeAdmission([AIMessage(content=_LONG_REPORT), AIMessage(content=repair)])
+    finding = _finding_with_sources("https://a.test/")
+    with caplog.at_level(logging.WARNING):
+        result = await synthesize(
+            _state(findings=[finding]), admission=admission, limits=_limits(), emitter=_emitter()
+        )
+
+    original = _LONG_REPORT.replace(" [5]", "")
+    assert result["report"].startswith(original)
+    assert "[5]" not in result["report"]
+    assert result["report_outcome"] == "complete"
+    # The rejected reply was served, so it still counts, tokens included.
+    assert result["budget_usage"] == {"llm_calls": 2, "tool_calls": 0, "total_tokens": 14}
+    rejected = [
+        r
+        for r in caplog.records
+        if r.getMessage() == "citation repair reply unusable; keeping the original report"
+    ]
+    assert len(rejected) == 1
+    fields = rejected[0].__dict__
+    assert fields["original_chars"] == len(original.replace(" [1]", "").strip())
+    assert fields["repair_chars"] < 0.8 * fields["original_chars"]
+
+
+async def test_synthesize_full_length_repair_is_accepted_and_stripped() -> None:
+    # The repair fixed one marker and left another dangling: accepted, then stripped.
+    repair = _LONG_REPORT.replace("[5]", "[1]") + " One more [9]."
+    admission = FakeAdmission([AIMessage(content=_LONG_REPORT), AIMessage(content=repair)])
+    finding = _finding_with_sources("https://a.test/")
+    result = await synthesize(
+        _state(findings=[finding]), admission=admission, limits=_limits(), emitter=_emitter()
+    )
+
+    assert "Bad claim [1]." in result["report"]
+    assert "One more." in result["report"]
+    assert "[9]" not in result["report"]
+
+
+@pytest.mark.parametrize(("repair_chars", "accepted"), [(80, True), (79, False)])
+async def test_synthesize_repair_length_threshold(repair_chars: int, accepted: bool) -> None:
+    admission = FakeAdmission(
+        [AIMessage(content="a" * 100 + " [5]"), AIMessage(content="b" * repair_chars + " [1]")]
+    )
+    finding = _finding_with_sources("https://a.test/")
+    result = await synthesize(
+        _state(findings=[finding]), admission=admission, limits=_limits(), emitter=_emitter()
+    )
+
+    assert result["report"].startswith("b" if accepted else "a" * 100)
 
 
 async def test_direct_path_leaves_the_report_outcome_unset() -> None:

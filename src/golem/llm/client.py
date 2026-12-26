@@ -544,7 +544,8 @@ class LLMClient:
             LLMStallError: If a streamed call goes silent past the stall timeout.
             LLMIncompleteStreamError: If a streamed call ends with neither a
                 finish reason nor ``[DONE]``.
-            LLMClientError: If the server returns an HTTP error.
+            LLMClientError: If the server returns an HTTP error, or reports an
+                error inside a stream.
             httpx.RequestError: If the connection to the backend fails.
                 Transport errors other than timeouts are not wrapped; the
                 admission layer catches them to fail over.
@@ -656,7 +657,8 @@ class LLMClient:
             LLMIncompleteStreamError: If the stream ends with neither a finish
                 reason nor ``[DONE]``.
             LLMTimeoutError: On a connect/transport timeout.
-            LLMClientError: If the server returns an HTTP error.
+            LLMClientError: If the server returns an HTTP error, or reports an
+                error inside the stream.
             httpx.RequestError: If the connection to the backend fails (not
                 wrapped, as in :meth:`chat`).
         """
@@ -710,7 +712,7 @@ class LLMClient:
             timeout: The transport timeout, read disabled.
             stall_timeout_seconds: Maximum silence tolerated between SSE events.
             traced: Whether the request is traced; gates the span timings and
-                the partial text kept on a stall.
+                the partial text kept on a stall or an error event.
 
         Returns:
             Tuple of ``(AIMessage, TokenUsage)``.
@@ -720,7 +722,8 @@ class LLMClient:
             LLMIncompleteStreamError: If the stream ends with neither a finish
                 reason nor ``[DONE]``.
             LLMTimeoutError: On a connect/transport timeout.
-            LLMClientError: If the server returns an HTTP error.
+            LLMClientError: If the server returns an HTTP error, or reports an
+                error inside the stream.
             httpx.RequestError: If the connection to the backend fails.
         """
         content_parts: list[str] = []
@@ -802,6 +805,23 @@ class LLMClient:
                         chunk: _JsonDict = json.loads(payload_json)
                     except json.JSONDecodeError:
                         continue
+                    if chunk.get("error") is not None:
+                        # The reply failed after the 200 was sent. Raise now: a
+                        # [DONE] may still follow and would make the partial
+                        # text look complete.
+                        if traced:
+                            tracing.set_attributes(
+                                {
+                                    "golem.llm.partial_output": "".join(content_parts),
+                                    "golem.llm.partial_reasoning": "".join(reasoning_parts),
+                                }
+                            )
+                        raise self._stream_event_error(
+                            chunk["error"],
+                            events_received=events,
+                            chars_aggregated=sum(len(p) for p in content_parts)
+                            + sum(len(p) for p in reasoning_parts),
+                        )
                     if chunk.get("usage"):
                         usage_raw = chunk["usage"]
                     for choice in chunk.get("choices") or []:
@@ -995,6 +1015,47 @@ class LLMClient:
             f"HTTP {status_code} from '{self._name}': {body}",
             backend_name=self._name,
             status_code=status_code,
+            response_body=body,
+        )
+
+    def _stream_event_error(
+        self,
+        error: object,
+        *,
+        events_received: int,
+        chars_aggregated: int,
+    ) -> LLMClientError:
+        """Build a logged :class:`LLMClientError` from an ``error`` event in a stream.
+
+        The counterpart of :meth:`_status_error` for a failure the server
+        reports after it has already answered 200, so the exception carries no
+        status code.
+
+        Args:
+            error: The event's ``error`` value: usually an object, sometimes a
+                plain string.
+            events_received: SSE events received, this one included.
+            chars_aggregated: Characters aggregated (content plus reasoning)
+                before the error.
+
+        Returns:
+            The :class:`LLMClientError` to raise, with the error truncated to
+            :data:`_ERROR_BODY_CHARS` in its message and ``response_body``.
+        """
+        text = error if isinstance(error, str) else json.dumps(error, ensure_ascii=False)
+        body = text[:_ERROR_BODY_CHARS]
+        logger.error(
+            "streaming chat returned an error",
+            extra={
+                "backend": self._name,
+                "response_body": body,
+                "events_received": events_received,
+                "chars_aggregated": chars_aggregated,
+            },
+        )
+        return LLMClientError(
+            f"Error in the stream from '{self._name}': {body}",
+            backend_name=self._name,
             response_body=body,
         )
 

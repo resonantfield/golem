@@ -1297,6 +1297,62 @@ async def test_streaming_without_finish_reason_or_done_raises(
     assert excinfo.value.chars_aggregated == len("hmm") + len("half a rep")
 
 
+_SERVER_ERROR = {"message": "the KV cache is full", "type": "server_error", "code": 500}
+
+
+@pytest.mark.parametrize("tail", [[_SSE_DONE], []], ids=["then-done", "without-done"])
+@respx.mock
+async def test_streaming_error_event_raises_with_the_server_message(
+    deepseek_client: LLMClient, caplog: pytest.LogCaptureFixture, tail: list[bytes]
+) -> None:
+    frames = [
+        _sse({"choices": [{"delta": {"content": "half a rep"}}]}),
+        _sse({"error": _SERVER_ERROR}),
+        *tail,
+    ]
+    respx.post(COMPLETIONS_URL).mock(return_value=_stream_response(frames))
+
+    with caplog.at_level(logging.ERROR), pytest.raises(LLMClientError) as excinfo:
+        await deepseek_client.chat([HumanMessage(content="q")], stall_timeout_seconds=5.0)
+
+    assert type(excinfo.value) is LLMClientError  # not LLMIncompleteStreamError
+    assert "the KV cache is full" in str(excinfo.value)
+    assert excinfo.value.response_body is not None
+    assert "the KV cache is full" in excinfo.value.response_body
+    assert excinfo.value.status_code is None  # the HTTP status was 200
+    assert excinfo.value.backend_name == "test-backend"
+    logged = [r for r in caplog.records if r.getMessage() == "streaming chat returned an error"]
+    assert len(logged) == 1
+    assert "the KV cache is full" in logged[0].__dict__["response_body"]
+
+
+@respx.mock
+async def test_streaming_error_event_raises_at_once(deepseek_client: LLMClient) -> None:
+    # The next frame never comes in time: waiting for it would stall instead.
+    frames = [_sse({"error": "x" * 5000}), _SSE_DONE]
+    respx.post(COMPLETIONS_URL).mock(return_value=_stream_response(frames, gaps=[0.0, 5.0]))
+
+    with pytest.raises(LLMClientError) as excinfo:
+        await deepseek_client.chat([HumanMessage(content="q")], stall_timeout_seconds=0.2)
+
+    assert type(excinfo.value) is LLMClientError
+    assert excinfo.value.response_body == "x" * 500  # truncated
+
+
+@respx.mock
+async def test_streaming_null_error_is_not_an_error(deepseek_client: LLMClient) -> None:
+    frames = [
+        _sse({"error": None, "choices": [{"delta": {"content": "whole"}}]}),
+        _sse({"error": None, "choices": [{"delta": {}, "finish_reason": "stop"}]}),
+        _SSE_DONE,
+    ]
+    respx.post(COMPLETIONS_URL).mock(return_value=_stream_response(frames))
+
+    msg, _ = await deepseek_client.chat([HumanMessage(content="q")], stall_timeout_seconds=5.0)
+
+    assert msg.content == "whole"
+
+
 @respx.mock
 async def test_streaming_with_done_alone_passes(deepseek_client: LLMClient) -> None:
     frames = [_sse({"choices": [{"delta": {"content": "whole"}}]}), _SSE_DONE]

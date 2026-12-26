@@ -106,3 +106,18 @@ def test_synthesize_target_words_come_from_the_argument() -> None:
 
     assert "- At most 900 words in total." in system
     assert "1,400" not in system
+
+
+def test_synthesize_prompt_states_what_the_reader_cannot_know() -> None:
+    system = _text(synthesize_messages(QUERY, [], [], "", target_words=1400)[0])
+
+    assert (
+        "State in the report what the reader still cannot know, rather than papering "
+        "over it. Do not list pages, outlets or official sites that were not read. "
+        "If no sources were gathered, say so"
+    ) in system
+    # The old wording asked for the reasons, which invited fetch-failure detail.
+    assert "what could not be determined and why" not in system
+    # The Gaps to surface input is unchanged.
+    human = _text(synthesize_messages(QUERY, [], [], "", target_words=1400)[-1])
+    assert "Gaps to surface" in human

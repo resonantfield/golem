@@ -391,6 +391,24 @@ class TestStreaming:
         assert got["golem.llm.partial_reasoning"] == "hmm"
 
     @respx.mock
+    async def test_error_event_keeps_the_partial_text(
+        self, mem: MemoryTracing, client: LLMClient
+    ) -> None:
+        frames = [
+            _sse({"choices": [{"delta": {"reasoning": "hmm"}}]}),
+            _sse({"choices": [{"delta": {"content": "partial"}}]}),
+            _sse({"error": {"message": "engine died"}}),
+            _SSE_DONE,
+        ]
+        respx.post(COMPLETIONS_URL).mock(return_value=_stream_response(frames))
+        with mem.request(), pytest.raises(LLMClientError, match="engine died"):
+            await client.chat([HumanMessage(content="q")], stall_timeout_seconds=5.0)
+        span = mem.one("llm.chat")
+        assert span.status.status_code is StatusCode.ERROR
+        assert attrs(span)["golem.llm.partial_output"] == "partial"
+        assert attrs(span)["golem.llm.partial_reasoning"] == "hmm"
+
+    @respx.mock
     async def test_streaming_http_error_is_recorded(
         self, mem: MemoryTracing, client: LLMClient
     ) -> None:
