@@ -61,6 +61,7 @@ class _RaisingClient:
         top_k: int | None = None,
         presence_penalty: float | None = None,
         chat_template_kwargs: dict[str, bool | int | str] | None = None,
+        thinking_budget: object = None,
     ) -> tuple[AIMessage, TokenUsage]:
         self.calls += 1
         raise self._error

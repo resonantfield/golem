@@ -21,7 +21,7 @@ from opentelemetry.trace import StatusCode
 from golem.config import BackendConfig
 from golem.exceptions import LLMClientError, LLMStallError
 from golem.llm.client import LLMClient
-from golem.llm.models import ToolSchema
+from golem.llm.models import ThinkingBudget, ToolSchema
 from golem.tracing import attributes as attr
 from tests.tracing.support import MemoryTracing, attrs, parent_name
 
@@ -401,3 +401,33 @@ class TestStreaming:
         assert span.status.status_code is StatusCode.ERROR
         assert attrs(span)["http.response.status_code"] == 503
         assert attrs(span)["golem.llm.streaming"] is True
+
+
+@respx.mock
+async def test_thinking_budget_is_visible_in_the_invocation_parameters(
+    mem: MemoryTracing,
+) -> None:
+    frames = [
+        _sse({"choices": [{"delta": {"content": "report"}, "finish_reason": "stop"}]}),
+        _sse({"choices": [], "usage": USAGE}),
+        _SSE_DONE,
+    ]
+    respx.post(COMPLETIONS_URL).mock(return_value=_stream_response(frames))
+    llm = LLMClient(
+        "supervisor-llm", _config(server_type="llama-server", supports_thinking_budget=True)
+    )
+    try:
+        with mem.request():
+            await llm.chat(
+                [HumanMessage(content="q")],
+                stall_timeout_seconds=5.0,
+                thinking_budget=ThinkingBudget(tokens=16384, message="close"),
+            )
+    finally:
+        await llm.close()
+    got = attrs(mem.one("llm.chat"))
+    params = json.loads(got[SpanAttributes.LLM_INVOCATION_PARAMETERS])
+    assert params["reasoning_budget_tokens"] == 16384
+    assert params["reasoning_budget_message"] == "close"
+    # The cap bounds thinking; it does not turn thinking off.
+    assert got["golem.llm.thinking"] == "default"

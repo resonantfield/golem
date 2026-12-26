@@ -20,17 +20,21 @@ Every supervisor LLM call routes through the :class:`AdmissionRouter` as the
 Synthesis is cited and the run is continuable: synthesis builds a numbered
 citable set from the findings' sources, instructs inline ``[n]`` citation, guards
 citation integrity with one repair retry, splits used from referenced sources,
-and surfaces gaps. A hard stop (the round cap, the deadline, too little wall
-clock left for another round, the supervisor budget, or a contained assess
-failure) sets ``stopped_on_limit`` and ends the report with a deterministic
-continuation offer; :func:`parse_continuation` detects that offer
-on a follow-up request so the run carries the prior report forward.
+and surfaces gaps. Each synthesis reply is checked before it is used: one with
+no report text counts as a failed attempt, and one cut at its token cap is
+trimmed and marked with a notice instead of shipping as if complete. A hard
+stop (the round cap, the deadline, too little wall clock left for another
+round, the supervisor budget, or a contained assess failure) sets
+``stopped_on_limit`` and ends the report with a deterministic continuation
+offer (a truncated report gets none); :func:`parse_continuation` detects that
+offer on a follow-up request so the run carries the prior report forward.
 """
 
 import asyncio
 import logging
 from collections import Counter
 from collections.abc import Callable, Coroutine, Iterable
+from dataclasses import dataclass
 from typing import Any
 
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage
@@ -67,6 +71,13 @@ from golem.agent.research.prompts import (
     synthesize_messages,
     synthesize_repair_messages,
 )
+from golem.agent.research.report import (
+    TRUNCATION_NOTICE,
+    ReportOutcome,
+    SynthesisOutcome,
+    classify_synthesis_reply,
+    trim_truncated_report,
+)
 from golem.agent.research.state import ResearchState
 
 # These two parsers are shared with the worker boundary; reuse them so the
@@ -78,7 +89,7 @@ from golem.agent.research.worker import (
     run_worker,
 )
 from golem.agent.state import BudgetUsage
-from golem.config import ResearchLimits, ResearchRoleBudget, TopologyConfig
+from golem.config import ResearchLimits, ResearchRoleBudget, SynthesisSettings, TopologyConfig
 from golem.exceptions import (
     BackendsExhaustedError,
     ConfigurationError,
@@ -86,7 +97,7 @@ from golem.exceptions import (
     LLMClientError,
 )
 from golem.llm.admission import AdmissionRouter
-from golem.llm.models import TokenUsage
+from golem.llm.models import ThinkingBudget, TokenUsage
 from golem.status import StatusEmitter, StreamingStatusEmitter
 from golem.tools.provenance import SourceOrigin
 from golem.tools.registry import ToolRegistry
@@ -109,15 +120,18 @@ _ASSESS_DECISION: TypeAdapter[ContinueResearch | FinishResearch] = TypeAdapter(A
 # this often so the SSE stream never sits silent through a multi-minute report.
 _SYNTHESIS_HEARTBEAT_SECONDS: float = 15.0
 
-# Runaway-generation caps for supervisor calls, sized as backstops far above
-# healthy behavior, not as tight budgets. Healthy generations observed across the
-# campaign: decompose/assess ~1-5K tokens including thinking; synthesize up to
-# ~11K. A length-stop on any of these parses whatever arrived (the tolerant paths
-# already exist) rather than erroring; the caps only bound a runaway (one repair
-# generated for ~887s until the run deadline killed it).
-_DECOMPOSE_ASSESS_MAX_TOKENS: int = 8192
+# Runaway-generation cap for the decision repair call, sized as a backstop far
+# above healthy behavior, not as a tight budget (one repair generated for ~887s
+# until the run deadline killed it). The caps for the first decompose/assess
+# call and for synthesis are settings: ``limits.decision.max_tokens`` and
+# ``limits.synthesis.max_tokens``.
 _SUPERVISOR_REPAIR_MAX_TOKENS: int = 3072
-_SYNTHESIZE_MAX_TOKENS: int = 16384
+
+# What the backend appends to the reasoning when a thinking budget forces it to
+# close, written in the model's voice so the answer follows naturally. Sent only
+# with a configured ``thinking_budget_tokens`` to a backend that supports it.
+_SYNTHESIS_THINKING_CLOSE = "\n\nPlanning is done. I will write the report now.\n"
+_DECISION_THINKING_CLOSE = "\n\nI have planned enough. I will write the JSON object now.\n"
 
 # How much of an unparseable supervisor reply to log so the model's actual
 # output is finally visible when the decompose/assess parse lottery hits.
@@ -394,6 +408,29 @@ def _cap_subtasks(subtasks: list[SubtaskSpec], max_workers: int) -> list[Subtask
     return subtasks
 
 
+def _thinking_budget(
+    tokens: int | None, message: str, *, at_most: int | None = None
+) -> ThinkingBudget | None:
+    """Build a call's thinking budget from a configured token count.
+
+    Args:
+        tokens: The configured ``thinking_budget_tokens``, or ``None`` for no
+            separate thinking cap.
+        message: The closing message the backend appends on a forced close.
+        at_most: An upper limit on the budget for this call, when the call's
+            own completion cap is smaller than the configured budget allows.
+
+    Returns:
+        The budget to pass to the admission layer, or ``None`` when none is
+        configured.
+    """
+    if tokens is None:
+        return None
+    if at_most is not None:
+        tokens = min(tokens, at_most)
+    return ThinkingBudget(tokens=tokens, message=message)
+
+
 async def _decide[DecisionT](
     validate: Callable[[str], DecisionT],
     messages: list[BaseMessage],
@@ -402,6 +439,7 @@ async def _decide[DecisionT](
     deadline: float,
     max_tokens: int,
     repair_max_tokens: int,
+    thinking_budget_tokens: int | None,
 ) -> tuple[DecisionT | None, int, int]:
     """Run one supervisor decision call, repairing once on a parse failure.
 
@@ -419,6 +457,10 @@ async def _decide[DecisionT](
         deadline: The run's wall-clock deadline, bounding the slot wait.
         max_tokens: Runaway cap for the initial decision call.
         repair_max_tokens: Runaway cap for the (smaller) repair call.
+        thinking_budget_tokens: The configured cap on the decision's thinking,
+            or ``None``. The repair call sends the same budget limited to half
+            of ``repair_max_tokens``, so thinking can never use the whole of
+            the smaller cap.
 
     Returns:
         A ``(decision, calls, tokens)`` triple. ``decision`` is ``None`` when both
@@ -427,7 +469,11 @@ async def _decide[DecisionT](
     """
     with tracing.labels(phase="decide"):
         ai_message, usage = await admission.chat(
-            "supervisor", list(messages), deadline=deadline, max_tokens=max_tokens
+            "supervisor",
+            list(messages),
+            deadline=deadline,
+            max_tokens=max_tokens,
+            thinking_budget=_thinking_budget(thinking_budget_tokens, _DECISION_THINKING_CLOSE),
         )
     total_tokens = usage.total_tokens
     text = _message_text(ai_message)
@@ -451,6 +497,9 @@ async def _decide[DecisionT](
             deadline=deadline,
             temperature=0.0,
             max_tokens=repair_max_tokens,
+            thinking_budget=_thinking_budget(
+                thinking_budget_tokens, _DECISION_THINKING_CLOSE, at_most=repair_max_tokens // 2
+            ),
         )
     total_tokens += usage_repair.total_tokens
     repair_text = _message_text(ai_repair)
@@ -509,8 +558,9 @@ async def decompose(
                 messages,
                 admission=admission,
                 deadline=state["deadline"],
-                max_tokens=_DECOMPOSE_ASSESS_MAX_TOKENS,
+                max_tokens=limits.decision.max_tokens,
                 repair_max_tokens=_SUPERVISOR_REPAIR_MAX_TOKENS,
+                thinking_budget_tokens=limits.decision.thinking_budget_tokens,
             ),
             emitter,
             event_type="thinking",
@@ -777,8 +827,9 @@ async def assess(
                 messages,
                 admission=admission,
                 deadline=state["deadline"],
-                max_tokens=_DECOMPOSE_ASSESS_MAX_TOKENS,
+                max_tokens=limits.decision.max_tokens,
                 repair_max_tokens=_SUPERVISOR_REPAIR_MAX_TOKENS,
+                thinking_budget_tokens=limits.decision.thinking_budget_tokens,
             ),
             emitter,
             event_type="thinking",
@@ -858,25 +909,33 @@ async def _synthesis_call_with_heartbeat(
     messages: list[BaseMessage],
     *,
     temperature: float = 0.7,
-    max_tokens: int,
+    settings: SynthesisSettings,
 ) -> tuple[AIMessage, TokenUsage]:
     """Run one deadline-exempt synthesis call, emitting a throttled heartbeat.
 
-    Deadline-exempt (``deadline=None``) and runaway-capped by ``max_tokens``.
+    Deadline-exempt (``deadline=None``), capped by ``settings.max_tokens``, and
+    carrying the synthesis thinking budget when one is configured.
 
     Args:
         admission: The admission router; the call is placed as ``supervisor``.
         emitter: The supervisor status emitter for the heartbeat.
         messages: The synthesis (or repair) messages.
         temperature: Sampling temperature.
-        max_tokens: The synthesis runaway cap.
+        settings: The synthesis caps.
 
     Returns:
         The ``(AIMessage, TokenUsage)`` from the call.
     """
     return await _run_with_heartbeat(
         admission.chat(
-            "supervisor", messages, deadline=None, temperature=temperature, max_tokens=max_tokens
+            "supervisor",
+            messages,
+            deadline=None,
+            temperature=temperature,
+            max_tokens=settings.max_tokens,
+            thinking_budget=_thinking_budget(
+                settings.thinking_budget_tokens, _SYNTHESIS_THINKING_CLOSE
+            ),
         ),
         emitter,
         event_type="synthesizing",
@@ -884,54 +943,135 @@ async def _synthesis_call_with_heartbeat(
     )
 
 
+def _finish_reason(message: AIMessage) -> str | None:
+    """Return the backend's finish reason for a reply, or ``None`` when absent."""
+    reason = message.response_metadata.get("finish_reason")
+    return reason if isinstance(reason, str) else None
+
+
+def _reply_token_fields(usage: TokenUsage, settings: SynthesisSettings) -> dict[str, int]:
+    """Build the token-count log fields for an empty or truncated synthesis reply."""
+    return {
+        "prompt_tokens": usage.prompt_tokens,
+        "completion_tokens": usage.completion_tokens,
+        "total_tokens": usage.total_tokens,
+        "max_tokens": settings.max_tokens,
+    }
+
+
+@dataclass(frozen=True)
+class _SynthesisResult:
+    """What the synthesis attempts produced.
+
+    Args:
+        message: The reply to build the report from, or ``None`` when no
+            attempt produced report text (the modelless fallback).
+        outcome: The reply's classification: ``TRUNCATED`` or ``COMPLETE``;
+            ``EMPTY`` when ``message`` is ``None``.
+        usage: The token usage of ``message``'s own call, or ``None`` when
+            ``message`` is ``None``.
+        attempts: Synthesis calls attempted (1 or 2).
+        replies: Of those, the calls that returned a reply, empty ones included.
+        tokens: Token usage summed over the calls that returned a reply, since
+            the backend served them.
+    """
+
+    message: AIMessage | None
+    outcome: SynthesisOutcome
+    usage: TokenUsage | None
+    attempts: int
+    replies: int
+    tokens: int
+
+
 async def _synthesize_with_retry(
     admission: AdmissionRouter,
     emitter: StatusEmitter,
     messages: list[BaseMessage],
-) -> tuple[AIMessage, TokenUsage, int] | None:
-    """Run the synthesis call with one retry; return the result or ``None``.
+    settings: SynthesisSettings,
+) -> _SynthesisResult:
+    """Run the synthesis call with one retry and classify what came back.
 
-    Each attempt is a fresh deadline-exempt streaming call with a heartbeat. Any
-    admission/client failure (a stall included, since :class:`LLMStallError` is an
-    :class:`LLMClientError`) is contained. Returns ``(message, usage, calls)`` on
-    success, or ``None`` when both attempts failed, signaling the modelless
-    fallback so the node never raises.
+    Each attempt is a fresh deadline-exempt streaming call with a heartbeat. An
+    attempt fails when the call raises (any admission/client failure, a stall
+    included, since :class:`LLMStallError` is an :class:`LLMClientError`) or
+    when the reply has no report text (thinking used the whole completion cap).
+    Either kind of failure is contained and uses the one retry; after two
+    failures the result carries no message, signaling the modelless fallback,
+    so the node never raises.
 
     Args:
         admission: The admission router.
         emitter: The supervisor status emitter.
         messages: The synthesis messages.
+        settings: The synthesis caps.
 
     Returns:
-        ``(AIMessage, TokenUsage, calls_made)`` on success, else ``None``.
+        The first reply with report text and its classification, or a result
+        with no message when both attempts failed.
     """
-    last_exc: Exception | None = None
+    tokens = 0
+    replies = 0
+    last_failure = "none"
     for attempt in (1, 2):
         try:
             # The label must be active when the heartbeat creates the call's
             # task, so it wraps this outermost await.
             with tracing.labels(phase="synthesis"):
                 ai_message, usage = await _synthesis_call_with_heartbeat(
-                    admission, emitter, messages, max_tokens=_SYNTHESIZE_MAX_TOKENS
+                    admission, emitter, messages, settings=settings
                 )
-            return ai_message, usage, attempt
         except (BackendsExhaustedError, DeadlineExceededError, LLMClientError) as exc:
-            last_exc = exc
+            last_failure = type(exc).__name__
             logger.warning(
                 "synthesis call failed",
-                extra={"attempt": attempt, "error_type": type(exc).__name__},
+                extra={"attempt": attempt, "error_type": last_failure},
             )
+            continue
+        tokens += usage.total_tokens
+        replies += 1
+        finish_reason = _finish_reason(ai_message)
+        outcome = classify_synthesis_reply(_message_text(ai_message), finish_reason)
+        if outcome is SynthesisOutcome.EMPTY:
+            # The backend answered but wrote no report: with one cap covering
+            # thinking plus report, thinking can use all of it.
+            last_failure = "empty_reply"
+            logger.warning(
+                "synthesis reply was empty",
+                extra={
+                    "attempt": attempt,
+                    "finish_reason": finish_reason,
+                    **_reply_token_fields(usage, settings),
+                },
+            )
+            continue
+        return _SynthesisResult(
+            message=ai_message,
+            outcome=outcome,
+            usage=usage,
+            attempts=attempt,
+            replies=replies,
+            tokens=tokens,
+        )
     logger.error(
-        "synthesis unreachable after retry; rendering a modelless report",
-        extra={"error_type": type(last_exc).__name__ if last_exc else None},
+        "synthesis produced no report after retry; rendering a modelless report",
+        extra={"last_failure": last_failure},
     )
-    return None
+    return _SynthesisResult(
+        message=None,
+        outcome=SynthesisOutcome.EMPTY,
+        usage=None,
+        attempts=2,
+        replies=replies,
+        tokens=tokens,
+    )
 
 
 def _build_modelless_report(findings: list[Finding], numbered: list[NumberedSource]) -> str:
     """Build a terminal report from the findings alone, without calling the model.
 
-    Used when synthesis is unreachable after a retry. Compiles each finding's
+    Used when synthesis is unreachable after a retry, or returned no report
+    text on both attempts. Compiles each finding's
     content under its subtask heading, surfaces open gaps and empty/errored
     subtasks, and lists every gathered source via the same
     :func:`render_sources_section` helper as normal synthesis (all of them,
@@ -971,6 +1111,7 @@ async def synthesize(
     state: ResearchState,
     *,
     admission: AdmissionRouter,
+    limits: ResearchLimits,
     emitter: StatusEmitter,
 ) -> dict[str, Any]:  # noqa: ANN401 -- LangGraph partial-state update
     """Write the cited report from the findings and return it as the answer.
@@ -978,26 +1119,37 @@ async def synthesize(
     Builds the numbered, deduped citable set from all findings' sources and
     instructs inline ``[n]`` citation only from it. The synthesis call is
     deadline-exempt and streams with a heartbeat, and it is bounded by a failure
-    ladder: on any admission/client failure (a stall included) it retries once,
-    and on a second failure it degrades to a modelless report built directly from
-    the findings. Synthesize never raises out of the node. On success the
-    integrity guard checks every ``[n]`` resolves to the set; an unresolved
-    citation gets one repair retry (itself contained), and any marker still
-    dangling is stripped so the report never ships a citation that points
-    nowhere. The used/referenced split is then computed from the report text, the
-    sources section is appended, and on a hard-limit stop the deterministic
-    continuation offer is appended last.
+    ladder: an attempt that raises (a stall included) or returns no report text
+    is retried once, and after a second failure the node degrades to a modelless
+    report built directly from the findings. Synthesize never raises out of the
+    node.
+
+    A complete report goes through the integrity guard: an unresolved ``[n]``
+    gets one repair retry (itself contained, and discarded if its reply is empty
+    or cut off), and any marker still dangling is stripped so the report never
+    ships a citation that points nowhere. A report cut at the token cap is not
+    repaired: it is trimmed to its last complete sentence or list item, its
+    unresolved markers are stripped, and a code-written notice is put above it.
+
+    The used/referenced split is then computed from the report text and the
+    sources section is appended. On a hard-limit stop the deterministic
+    continuation offer is appended last, except on a truncated report: a
+    continued run would restart from the cut report, because the findings are
+    not kept across runs.
 
     Args:
         state: The current research state.
         admission: The admission router for the supervisor call.
+        limits: The research topology's nested limits; ``limits.synthesis``
+            carries the call caps and the report length target.
         emitter: The supervisor status emitter.
 
     Returns:
-        A partial state update setting ``report``, the final ``messages``, and
-        ``budget_usage``.
+        A partial state update setting ``report``, ``report_outcome``, the
+        final ``messages``, and ``budget_usage``.
     """
     await emitter.emit("synthesizing", "Writing the research report.")
+    settings = limits.synthesis
     query = _latest_query(state["messages"])
     findings = state["findings"]
     numbered = build_numbered_sources(findings)
@@ -1010,15 +1162,22 @@ async def synthesize(
         },
     )
 
-    messages = synthesize_messages(query, findings, numbered, state["golem_md"])
-    attempt = await _synthesize_with_retry(admission, emitter, messages)
-    if attempt is None:
-        # Both attempts failed: degrade to a modelless terminal report. No model
-        # tokens were produced, so the supervisor budget is unchanged.
+    messages = synthesize_messages(
+        query, findings, numbered, state["golem_md"], target_words=settings.target_words
+    )
+    result = await _synthesize_with_retry(admission, emitter, messages, settings)
+    report_outcome: ReportOutcome
+    if result.message is None:
+        # Both attempts failed: degrade to a modelless terminal report. Only an
+        # attempt that returned an (empty) reply spent supervisor budget; a
+        # call that raised reported no usage.
+        report_outcome = "modelless"
         report = _build_modelless_report(findings, numbered)
         tracing.set_attributes(
             {
                 "golem.synthesis.modelless": True,
+                "golem.synthesis.outcome": report_outcome,
+                "golem.synthesis.attempts": result.attempts,
                 "golem.citations.numbered": len(numbered),
                 "golem.citations.cited": 0,
                 "golem.citations.repaired": False,
@@ -1030,50 +1189,90 @@ async def synthesize(
         )
         return {
             "report": report,
+            "report_outcome": report_outcome,
             "messages": [AIMessage(content=report)],
-            "budget_usage": state["budget_usage"],
+            "budget_usage": _add_supervisor_usage(
+                state["budget_usage"], result.replies, result.tokens
+            ),
         }
 
-    ai_message, token_usage, calls = attempt
-    report = _message_text(ai_message)
-    tokens = token_usage.total_tokens
+    report = _message_text(result.message)
+    calls = result.attempts
+    tokens = result.tokens
+    truncated = result.outcome is SynthesisOutcome.TRUNCATED
+    report_outcome = "truncated" if truncated else "complete"
 
-    # Integrity guard: one repair retry on an unresolved citation, then strip any
-    # marker that still dangles so the report never ships a dead citation. The
-    # repair call is itself contained: a failure there degrades to stripping, not
-    # a raise.
     repaired = False
     stripped = 0
-    invalid = find_invalid_citations(report, valid)
-    if invalid:
+    if truncated:
         logger.warning(
-            "synthesis emitted unresolved citations; one repair retry",
-            extra={"invalid": sorted(invalid)},
+            "synthesis report was truncated",
+            extra={
+                "finish_reason": _finish_reason(result.message),
+                "attempt": result.attempts,
+                "report_chars": len(report),
+                **_reply_token_fields(result.usage or TokenUsage(), settings),
+            },
         )
-        repair_messages = synthesize_repair_messages(messages, report, invalid, valid)
-        try:
-            with tracing.labels(phase="citation_repair"):
-                repair_message, repair_usage = await _synthesis_call_with_heartbeat(
-                    admission,
-                    emitter,
-                    repair_messages,
-                    temperature=0.0,
-                    max_tokens=_SYNTHESIZE_MAX_TOKENS,
-                )
-            repaired = True
-            report = _message_text(repair_message)
-            calls += 1
-            tokens += repair_usage.total_tokens
-        except (BackendsExhaustedError, DeadlineExceededError, LLMClientError) as exc:
-            logger.warning(
-                "citation repair call failed; stripping dangling markers instead",
-                extra={"error_type": type(exc).__name__},
-            )
-        still_invalid = find_invalid_citations(report, valid)
-        if still_invalid:
-            logger.warning("citations still unresolved after repair; stripping dangling markers")
-            stripped = len(still_invalid)
+        # No repair call for a cut report: a rewrite under the same cap would
+        # likely be cut again. Trim to a clean end and strip directly.
+        report = trim_truncated_report(report)
+        stripped = len(find_invalid_citations(report, valid))
+        if stripped:
             report = strip_invalid_citations(report, valid)
+    else:
+        # Integrity guard: one repair retry on an unresolved citation, then strip
+        # any marker that still dangles so the report never ships a dead
+        # citation. The repair call is itself contained: a failure there, or a
+        # reply that is empty or cut off, degrades to stripping, not a raise.
+        invalid = find_invalid_citations(report, valid)
+        if invalid:
+            logger.warning(
+                "synthesis emitted unresolved citations; one repair retry",
+                extra={"invalid": sorted(invalid)},
+            )
+            repair_messages = synthesize_repair_messages(messages, report, invalid, valid)
+            try:
+                with tracing.labels(phase="citation_repair"):
+                    repair_message, repair_usage = await _synthesis_call_with_heartbeat(
+                        admission,
+                        emitter,
+                        repair_messages,
+                        temperature=0.0,
+                        settings=settings,
+                    )
+            except (BackendsExhaustedError, DeadlineExceededError, LLMClientError) as exc:
+                logger.warning(
+                    "citation repair call failed; stripping dangling markers instead",
+                    extra={"error_type": type(exc).__name__},
+                )
+            else:
+                calls += 1
+                tokens += repair_usage.total_tokens
+                repair_text = _message_text(repair_message)
+                repair_finish = _finish_reason(repair_message)
+                repair_outcome = classify_synthesis_reply(repair_text, repair_finish)
+                if repair_outcome is SynthesisOutcome.COMPLETE:
+                    repaired = True
+                    report = repair_text
+                else:
+                    # A cut or empty rewrite is worse than the report it was
+                    # meant to fix: keep the original and strip its markers.
+                    logger.warning(
+                        "citation repair reply unusable; keeping the original report",
+                        extra={
+                            "repair_outcome": repair_outcome.value,
+                            "finish_reason": repair_finish,
+                            **_reply_token_fields(repair_usage, settings),
+                        },
+                    )
+            still_invalid = find_invalid_citations(report, valid)
+            if still_invalid:
+                logger.warning(
+                    "citations still unresolved after repair; stripping dangling markers"
+                )
+                stripped = len(still_invalid)
+                report = strip_invalid_citations(report, valid)
 
     # Only the cited half is rendered: a gathered-but-uncited page backed no
     # claim. When nothing survived as a citation (the model cited none, or the
@@ -1083,25 +1282,37 @@ async def synthesize(
     # survived rejection, so that fallback is real pages, not error pages.
     used, _uncited = split_used_referenced(report, numbered)
     sources_section = render_sources_section(used or numbered)
+    if truncated:
+        report = f"{TRUNCATION_NOTICE}\n\n{report}"
     if sources_section:
         report = f"{report}\n\n{sources_section}"
-    if state["stopped_on_limit"]:
+    # No offer on a truncated report: the findings are not kept across runs, so
+    # a continuation would plan from the cut report instead of the research.
+    offer_continuation = bool(state["stopped_on_limit"]) and not truncated
+    if offer_continuation:
         reason = state.get("stop_reason") or _STOP_ROUND_CAP
         report = f"{report}\n\n{_continuation_offer(reason)}"
 
     tracing.set_attributes(
         {
             "golem.synthesis.modelless": False,
+            "golem.synthesis.outcome": report_outcome,
+            "golem.synthesis.attempts": result.attempts,
             "golem.citations.numbered": len(numbered),
             "golem.citations.cited": len(used),
             "golem.citations.repaired": repaired,
             "golem.citations.stripped": stripped,
-            "golem.continuation_offered": bool(state["stopped_on_limit"]),
+            "golem.continuation_offered": offer_continuation,
             SpanAttributes.OUTPUT_VALUE: report,
         }
     )
     usage = _add_supervisor_usage(state["budget_usage"], calls, tokens)
-    return {"report": report, "messages": [AIMessage(content=report)], "budget_usage": usage}
+    return {
+        "report": report,
+        "report_outcome": report_outcome,
+        "messages": [AIMessage(content=report)],
+        "budget_usage": usage,
+    }
 
 
 async def finalize_direct(
@@ -1211,7 +1422,7 @@ def build_research_graph(
     async def synthesize_node(state: ResearchState, writer: StreamWriter) -> dict[str, Any]:  # noqa: ANN401
         emitter = _supervisor_emitter(writer, state["correlation_id"])
         with tracing.span("research.synthesize", kind=tracing.CHAIN):
-            return await synthesize(state, admission=admission, emitter=emitter)
+            return await synthesize(state, admission=admission, limits=limits, emitter=emitter)
 
     async def finalize_direct_node(state: ResearchState, writer: StreamWriter) -> dict[str, Any]:  # noqa: ANN401
         emitter = _supervisor_emitter(writer, state["correlation_id"])

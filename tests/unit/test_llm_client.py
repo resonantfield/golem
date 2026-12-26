@@ -15,10 +15,15 @@ import respx
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
 
 from golem.config import BackendConfig
-from golem.exceptions import LLMClientError, LLMStallError, LLMTimeoutError
+from golem.exceptions import (
+    LLMClientError,
+    LLMIncompleteStreamError,
+    LLMStallError,
+    LLMTimeoutError,
+)
 from golem.health.models import HealthReason, HealthState
 from golem.llm.client import LLMClient
-from golem.llm.models import ToolSchema
+from golem.llm.models import ThinkingBudget, ToolSchema
 from golem.llm.usage import activate_usage_tally, deactivate_usage_tally
 
 # ---------------------------------------------------------------------------
@@ -1199,3 +1204,142 @@ async def test_chat_records_usage_even_when_the_reply_fails_to_parse(client: LLM
 
     assert tally.snapshot().total_tokens == 12
     assert tally.llm_calls == 1
+
+
+# ---------------------------------------------------------------------------
+# Thinking budget request fields (research reliability, stage 1)
+# ---------------------------------------------------------------------------
+
+
+def _budget_client(*, supported: bool) -> LLMClient:
+    return LLMClient(
+        name="test-backend",
+        config=BackendConfig(
+            url=BASE_URL,
+            model_name="test-model",
+            capabilities=frozenset({"text", "reasoning"}),
+            reasoning_format="deepseek",
+            server_type="llama-server",
+            supports_thinking_budget=supported,
+        ),
+    )
+
+
+_BUDGET = ThinkingBudget(tokens=512, message="\n\nPlanning is done.\n")
+_BUDGET_FIELDS = ("reasoning_budget_tokens", "reasoning_budget_message")
+
+
+def test_build_payload_sends_the_thinking_budget_only_with_argument_and_flag() -> None:
+    sent = _budget_client(supported=True)._build_payload(  # noqa: SLF001 -- the wired body
+        [HumanMessage(content="q")], None, 0.7, 100, thinking_budget=_BUDGET
+    )
+    assert sent["reasoning_budget_tokens"] == 512
+    assert sent["reasoning_budget_message"] == "\n\nPlanning is done.\n"
+    # Thinking stays on: the cap never rides with a thinking-off switch.
+    assert "chat_template_kwargs" not in sent
+
+    no_argument = _budget_client(supported=True)._build_payload(  # noqa: SLF001
+        [HumanMessage(content="q")], None, 0.7, 100
+    )
+    no_flag = _budget_client(supported=False)._build_payload(  # noqa: SLF001
+        [HumanMessage(content="q")], None, 0.7, 100, thinking_budget=_BUDGET
+    )
+    for payload in (no_argument, no_flag):
+        for field in _BUDGET_FIELDS:
+            assert field not in payload
+
+
+@respx.mock
+async def test_thinking_budget_reaches_the_wire_on_both_chat_paths() -> None:
+    client = _budget_client(supported=True)
+    route = respx.post(COMPLETIONS_URL).mock(
+        return_value=httpx.Response(200, json=make_completion_response("ok"))
+    )
+    await client.chat([HumanMessage(content="q")], thinking_budget=_BUDGET)
+    plain = json.loads(route.calls[0].request.content)
+    assert plain["reasoning_budget_tokens"] == 512
+
+    frames = [
+        _sse({"choices": [{"delta": {"content": "ok"}, "finish_reason": "stop"}]}),
+        _SSE_DONE,
+    ]
+    route.mock(return_value=_stream_response(frames))
+    await client.chat(
+        [HumanMessage(content="q")], stall_timeout_seconds=5.0, thinking_budget=_BUDGET
+    )
+    streamed = json.loads(route.calls[1].request.content)
+    assert streamed["stream"] is True
+    assert streamed["reasoning_budget_tokens"] == 512
+    assert streamed["reasoning_budget_message"] == "\n\nPlanning is done.\n"
+
+
+# ---------------------------------------------------------------------------
+# A stream must finish
+# ---------------------------------------------------------------------------
+
+
+@respx.mock
+async def test_streaming_without_finish_reason_or_done_raises(
+    deepseek_client: LLMClient,
+) -> None:
+    frames = [
+        _sse({"choices": [{"delta": {"reasoning_content": "hmm"}}]}),
+        _sse({"choices": [{"delta": {"content": "half a rep"}}]}),
+    ]
+    respx.post(COMPLETIONS_URL).mock(return_value=_stream_response(frames))
+
+    with pytest.raises(LLMIncompleteStreamError) as excinfo:
+        await deepseek_client.chat([HumanMessage(content="q")], stall_timeout_seconds=5.0)
+
+    assert isinstance(excinfo.value, LLMClientError)
+    assert excinfo.value.backend_name == "test-backend"
+    assert excinfo.value.events_received == 2
+    assert excinfo.value.chars_aggregated == len("hmm") + len("half a rep")
+
+
+@respx.mock
+async def test_streaming_with_done_alone_passes(deepseek_client: LLMClient) -> None:
+    frames = [_sse({"choices": [{"delta": {"content": "whole"}}]}), _SSE_DONE]
+    respx.post(COMPLETIONS_URL).mock(return_value=_stream_response(frames))
+
+    msg, _ = await deepseek_client.chat([HumanMessage(content="q")], stall_timeout_seconds=5.0)
+
+    assert msg.content == "whole"
+    assert msg.response_metadata["finish_reason"] is None
+
+
+@respx.mock
+async def test_streaming_with_finish_reason_alone_passes(deepseek_client: LLMClient) -> None:
+    frames = [_sse({"choices": [{"delta": {"content": "whole"}, "finish_reason": "length"}]})]
+    respx.post(COMPLETIONS_URL).mock(return_value=_stream_response(frames))
+
+    msg, _ = await deepseek_client.chat([HumanMessage(content="q")], stall_timeout_seconds=5.0)
+
+    assert msg.response_metadata["finish_reason"] == "length"
+
+
+@respx.mock
+async def test_streaming_answer_written_twice_yields_only_the_second_object(
+    deepseek_client: LLMClient,
+) -> None:
+    """After a forced close of thinking the model wrote its JSON, second-guessed
+    itself, wrote a literal close tag and wrote the JSON again. Only what
+    follows the tag is the answer."""
+    first = '{"kind": "plan", "plan": "first", "subtasks": []}'
+    second = '{"kind": "plan", "plan": "second", "subtasks": []}'
+    frames = [
+        _sse({"choices": [{"delta": {"reasoning_content": "capped thinking"}}]}),
+        _sse({"choices": [{"delta": {"content": first}}]}),
+        _sse(
+            {"choices": [{"delta": {"content": " Wait, let me reconsider the scope. </think>"}}]}
+        ),
+        _sse({"choices": [{"delta": {"content": second}, "finish_reason": "stop"}]}),
+        _SSE_DONE,
+    ]
+    respx.post(COMPLETIONS_URL).mock(return_value=_stream_response(frames))
+
+    msg, _ = await deepseek_client.chat([HumanMessage(content="q")], stall_timeout_seconds=5.0)
+
+    assert msg.content == second
+    assert "first" in msg.additional_kwargs["reasoning_content"]
+    assert "capped thinking" in msg.additional_kwargs["reasoning_content"]

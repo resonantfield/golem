@@ -13,6 +13,7 @@ from langchain_core.messages import BaseMessage
 from langgraph.graph.message import add_messages
 
 from golem.agent.research.models import Finding, ResearchPlan
+from golem.agent.research.report import ReportOutcome
 from golem.agent.state import BudgetUsage
 from golem.status import StatusEvent
 
@@ -53,6 +54,12 @@ class ResearchState(TypedDict):
             finalize_direct). ``None`` until decompose or synthesize sets it. A
             later continuation reads the report back from the resent chat
             history, not from this field.
+        report_outcome: How the report came to be: ``"complete"`` (the model
+            wrote it), ``"truncated"`` (the model's report was cut at its token
+            cap, trimmed and marked with a notice) or ``"modelless"`` (compiled
+            from the findings because synthesis produced nothing usable).
+            ``None`` until synthesize runs, and on the direct path. Independent
+            of ``stopped_on_limit``, which is about the research phase.
         carry_forward: On a continuation, the prior run's report (its offer
             stripped) carried forward as decompose context; ``None`` on a fresh
             run. Only the report is carried, never the raw findings, so context
@@ -75,6 +82,7 @@ class ResearchState(TypedDict):
     stopped_on_limit: bool
     stop_reason: str | None
     report: str | None
+    report_outcome: ReportOutcome | None
     carry_forward: str | None
     correlation_id: str
     golem_md: str

@@ -44,6 +44,9 @@ class RunSummary:
         continuation: Research: a prior report was carried forward into this
             run. ``None`` for Quick.
         findings: Research: finding counts by status. ``None`` for Quick.
+        report_outcome: Research: ``"complete"``, ``"truncated"`` or
+            ``"modelless"``. ``None`` for Quick and for a research run that
+            answered directly.
     """
 
     answer: str
@@ -53,6 +56,7 @@ class RunSummary:
     stopped_on_limit: bool
     continuation: bool | None
     findings: dict[str, int] | None
+    report_outcome: str | None = None
 
 
 def config_sha256(yaml_path: Path) -> str | None:
@@ -109,6 +113,7 @@ def summarize_run(state: Mapping[str, Any]) -> RunSummary:
         stopped_on_limit=bool(state.get("stopped_on_limit")),
         continuation=state.get("carry_forward") is not None,
         findings={status.value: counts.get(status.value, 0) for status in FindingStatus},
+        report_outcome=state.get("report_outcome"),
     )
 
 
@@ -129,6 +134,7 @@ def summary_attributes(summary: RunSummary) -> dict[str, AttributeValue | None]:
         "golem.stop_reason": summary.stop_reason,
         "golem.stopped_on_limit": summary.stopped_on_limit,
         "golem.continuation": summary.continuation,
+        "golem.report.outcome": summary.report_outcome,
     }
     for status, count in (summary.findings or {}).items():
         out[f"golem.findings.{status}"] = count

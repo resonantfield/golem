@@ -190,7 +190,10 @@ class SubtaskSpec(BaseModel):
         objective: What the worker should find out.
         scope: In/out boundaries, so workers do not overlap.
         output_format: How the worker should shape its answer.
-        source_hints: Optional pointers to where to look.
+        source_hints: Optional pointers to where to look. The supervisor is
+            asked for a string but sometimes writes a list of strings; a list
+            is joined with ``"; "`` and an empty list becomes ``None``, so that
+            shape does not cost a repair call.
     """
 
     label: str
@@ -198,6 +201,23 @@ class SubtaskSpec(BaseModel):
     scope: str
     output_format: str
     source_hints: str | None = None
+
+    @field_validator("source_hints", mode="before")
+    @classmethod
+    def _join_source_hints_list(cls, value: object) -> object:
+        """Join a list of string hints into one string.
+
+        Args:
+            value: The raw ``source_hints`` value.
+
+        Returns:
+            The joined string for a list of strings, ``None`` for an empty
+            list, and any other value unchanged so normal validation still
+            rejects it.
+        """
+        if isinstance(value, list) and all(isinstance(item, str) for item in value):
+            return "; ".join(value) or None
+        return value
 
 
 class DirectAnswer(BaseModel):

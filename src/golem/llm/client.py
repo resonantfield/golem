@@ -20,10 +20,15 @@ from opentelemetry.semconv.attributes.http_attributes import HTTP_RESPONSE_STATU
 
 from golem import tracing
 from golem.config import BackendConfig
-from golem.exceptions import LLMClientError, LLMStallError, LLMTimeoutError
+from golem.exceptions import (
+    LLMClientError,
+    LLMIncompleteStreamError,
+    LLMStallError,
+    LLMTimeoutError,
+)
 from golem.health.checkable import probe_http_health
 from golem.health.models import HealthReason, HealthState, HealthStatus
-from golem.llm.models import TokenUsage, ToolSchema
+from golem.llm.models import ThinkingBudget, TokenUsage, ToolSchema
 from golem.llm.usage import record_usage
 from golem.tracing import AttributeValue, SpanAttributes
 from golem.tracing import attributes as attr
@@ -181,6 +186,7 @@ class LLMClient:
         top_k: int | None = None,
         presence_penalty: float | None = None,
         chat_template_kwargs: dict[str, bool | int | str] | None = None,
+        thinking_budget: ThinkingBudget | None = None,
     ) -> _JsonDict:
         """Assemble the OpenAI-compatible chat completion request body.
 
@@ -198,6 +204,10 @@ class LLMClient:
             presence_penalty: Optional presence penalty; serialized only when set.
             chat_template_kwargs: Optional chat-template switches (e.g. a
                 backend's thinking-off kwargs); serialized only when set.
+            thinking_budget: Optional cap on the call's thinking; serialized as
+                llama.cpp's ``reasoning_budget_tokens`` and
+                ``reasoning_budget_message`` only when this backend declares
+                ``supports_thinking_budget``.
 
         Returns:
             Dict ready for JSON encoding.
@@ -222,6 +232,9 @@ class LLMClient:
             payload["tools"] = [t.model_dump() for t in tools]
         if structured_output is not None and self._config.supports_structured_output:
             payload["structured_outputs"] = {"json": structured_output}
+        if thinking_budget is not None and self._config.supports_thinking_budget:
+            payload["reasoning_budget_tokens"] = thinking_budget.tokens
+            payload["reasoning_budget_message"] = thinking_budget.message
         return payload
 
     def _extract_reasoning(self, content: str) -> tuple[str, str | None]:
@@ -491,6 +504,7 @@ class LLMClient:
         top_k: int | None = None,
         presence_penalty: float | None = None,
         chat_template_kwargs: dict[str, bool | int | str] | None = None,
+        thinking_budget: ThinkingBudget | None = None,
     ) -> tuple[AIMessage, TokenUsage]:
         """Send a chat completion request and return the full response.
 
@@ -519,6 +533,8 @@ class LLMClient:
             presence_penalty: Optional presence penalty; sent only when set.
             chat_template_kwargs: Optional chat-template switches (e.g. this
                 backend's thinking-off kwargs); sent only when set.
+            thinking_budget: Optional cap on the call's thinking; sent only
+                when this backend declares ``supports_thinking_budget``.
 
         Returns:
             Tuple of ``(AIMessage, TokenUsage)``.
@@ -526,6 +542,8 @@ class LLMClient:
         Raises:
             LLMTimeoutError: If the request exceeds the configured timeout.
             LLMStallError: If a streamed call goes silent past the stall timeout.
+            LLMIncompleteStreamError: If a streamed call ends with neither a
+                finish reason nor ``[DONE]``.
             LLMClientError: If the server returns an HTTP error.
             httpx.RequestError: If the connection to the backend fails.
                 Transport errors other than timeouts are not wrapped; the
@@ -543,6 +561,7 @@ class LLMClient:
                 top_k=top_k,
                 presence_penalty=presence_penalty,
                 chat_template_kwargs=chat_template_kwargs,
+                thinking_budget=thinking_budget,
             )
 
         url = f"{self._config.url}/chat/completions"
@@ -556,6 +575,7 @@ class LLMClient:
             top_k=top_k,
             presence_penalty=presence_penalty,
             chat_template_kwargs=chat_template_kwargs,
+            thinking_budget=thinking_budget,
         )
         logger.debug("chat request", extra={"backend": self._name})
 
@@ -592,6 +612,7 @@ class LLMClient:
         top_k: int | None = None,
         presence_penalty: float | None = None,
         chat_template_kwargs: dict[str, bool | int | str] | None = None,
+        thinking_budget: ThinkingBudget | None = None,
     ) -> tuple[AIMessage, TokenUsage]:
         """Stream a chat completion and aggregate it into the non-streaming shape.
 
@@ -623,6 +644,8 @@ class LLMClient:
             presence_penalty: Optional presence penalty; sent only when set.
             chat_template_kwargs: Optional chat-template switches; sent only
                 when set.
+            thinking_budget: Optional cap on the call's thinking; sent only on
+                a supporting backend.
 
         Returns:
             Tuple of ``(AIMessage, TokenUsage)``, identical in shape to
@@ -630,6 +653,8 @@ class LLMClient:
 
         Raises:
             LLMStallError: If no SSE event arrives within the stall timeout.
+            LLMIncompleteStreamError: If the stream ends with neither a finish
+                reason nor ``[DONE]``.
             LLMTimeoutError: On a connect/transport timeout.
             LLMClientError: If the server returns an HTTP error.
             httpx.RequestError: If the connection to the backend fails (not
@@ -647,6 +672,7 @@ class LLMClient:
             top_k=top_k,
             presence_penalty=presence_penalty,
             chat_template_kwargs=chat_template_kwargs,
+            thinking_budget=thinking_budget,
         )
         # Ask the server to emit a usage record in the final chunk so the streamed
         # result carries real token counts, matching the non-streaming path.
@@ -691,6 +717,8 @@ class LLMClient:
 
         Raises:
             LLMStallError: If no SSE event arrives within the stall timeout.
+            LLMIncompleteStreamError: If the stream ends with neither a finish
+                reason nor ``[DONE]``.
             LLMTimeoutError: On a connect/transport timeout.
             LLMClientError: If the server returns an HTTP error.
             httpx.RequestError: If the connection to the backend fails.
@@ -708,6 +736,7 @@ class LLMClient:
         finish_reason: str | None = None
         usage_raw: _JsonDict = {}
         events = 0
+        done_seen = False
 
         try:
             async with self._http.stream("POST", url, json=payload, timeout=timeout) as response:
@@ -761,6 +790,7 @@ class LLMClient:
                     if payload_json is None:
                         continue
                     if payload_json == "[DONE]":
+                        done_seen = True
                         break
                     events += 1
                     if traced and not seen_event:
@@ -806,6 +836,26 @@ class LLMClient:
                 f"Streaming request to '{self._name}' timed out",
                 backend_name=self._name,
             ) from exc
+
+        if finish_reason is None and not done_seen:
+            # The server closed the stream without saying the reply was
+            # finished, so the text may be a fragment. Accepting it would pass
+            # a cut reply on as a complete one.
+            chars = sum(len(p) for p in content_parts) + sum(len(p) for p in reasoning_parts)
+            logger.warning(
+                "stream ended without a finish reason or [DONE]",
+                extra={
+                    "backend": self._name,
+                    "events_received": events,
+                    "chars_aggregated": chars,
+                },
+            )
+            raise LLMIncompleteStreamError(
+                f"Stream from '{self._name}' ended without a finish reason or [DONE]",
+                backend_name=self._name,
+                events_received=events,
+                chars_aggregated=chars,
+            )
 
         message: _JsonDict = {"content": "".join(content_parts)}
         reasoning_joined = "".join(reasoning_parts)

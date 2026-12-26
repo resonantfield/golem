@@ -572,3 +572,67 @@ class TestDescribeConfigSource:
 
         assert source.path == (tmp_path / "absent.yaml").resolve()
         assert source.modified_at is None
+
+
+class TestSynthesisAndDecisionSettings:
+    """Supervisor call caps and thinking budgets (research reliability, stage 1)."""
+
+    def _limits(self, **extra: object) -> ResearchLimits:
+        return ResearchLimits.model_validate({**_RESEARCH_LIMITS, **extra})
+
+    def test_defaults_reproduce_the_former_constants(self) -> None:
+        limits = self._limits()
+        assert limits.synthesis.max_tokens == 16384
+        assert limits.synthesis.thinking_budget_tokens is None
+        assert limits.synthesis.target_words == 1400
+        assert limits.decision.max_tokens == 8192
+        assert limits.decision.thinking_budget_tokens is None
+
+    def test_configured_values_parse(self) -> None:
+        limits = self._limits(
+            synthesis={"max_tokens": 32768, "thinking_budget_tokens": 16384, "target_words": 900},
+            decision={"max_tokens": 4096, "thinking_budget_tokens": 1024},
+        )
+        assert limits.synthesis.thinking_budget_tokens == 16384
+        assert limits.synthesis.target_words == 900
+        assert limits.decision.thinking_budget_tokens == 1024
+
+    @pytest.mark.parametrize(
+        ("section", "values"),
+        [
+            ("synthesis", {"max_tokens": 0}),
+            ("synthesis", {"max_tokens": -1}),
+            ("synthesis", {"thinking_budget_tokens": 0}),
+            ("synthesis", {"target_words": 0}),
+            ("synthesis", {"max_tokens": 1000, "thinking_budget_tokens": 1000}),
+            ("synthesis", {"max_tokens": 1000, "thinking_budget_tokens": 2000}),
+            ("synthesis", {"unknown_key": 1}),
+            ("decision", {"max_tokens": 0}),
+            ("decision", {"thinking_budget_tokens": -5}),
+            ("decision", {"max_tokens": 100, "thinking_budget_tokens": 100}),
+            ("decision", {"target_words": 5}),
+        ],
+    )
+    def test_bad_values_are_rejected(self, section: str, values: dict[str, int]) -> None:
+        with pytest.raises(ValidationError):
+            self._limits(**{section: values})
+
+    def test_supports_thinking_budget_defaults_false(self) -> None:
+        backend = BackendConfig.model_validate(_backend())
+        assert backend.supports_thinking_budget is False
+
+    def test_support_flag_on_llama_server_loads(self, tmp_path: Path) -> None:
+        data = _research_yaml(["w1"])
+        data["backends"]["sup"]["supports_thinking_budget"] = True  # type: ignore[index]
+        config = load_config(write_yaml(tmp_path, data))
+        assert config.backends["sup"].supports_thinking_budget is True
+
+    @pytest.mark.parametrize("server_type", ["vllm", "openai-generic"])
+    def test_support_flag_on_another_server_type_is_rejected(
+        self, tmp_path: Path, server_type: str
+    ) -> None:
+        data = _research_yaml(["w1"])
+        data["backends"]["w1"]["server_type"] = server_type  # type: ignore[index]
+        data["backends"]["w1"]["supports_thinking_budget"] = True  # type: ignore[index]
+        with pytest.raises(ConfigurationError, match="w1"):
+            load_config(write_yaml(tmp_path, data))

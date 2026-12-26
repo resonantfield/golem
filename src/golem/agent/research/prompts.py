@@ -110,6 +110,23 @@ _SYNTHESIZE_PROMPT = (
     "incomplete, and its Uncovered line names what is missing. The subtasks "
     "listed under Gaps to surface returned nothing usable; state those gaps "
     "plainly and do not fill them from your own knowledge.\n\n"
+    # The writing rules below are the wording the 2026-12-24 replays tested
+    # (913 to 1,128 words in three runs); change them only against new replays.
+    "Write for a reader who asked one question and has five minutes.\n"
+    "- At most {target_words} words in total.\n"
+    "- Open with a short answer: two or three sentences that answer the question "
+    "and give your overall judgment of the situation.\n"
+    "- Then at most five sections, each at most 220 words, ordered by how much "
+    "they matter to the question.\n"
+    "- Select. Leave out full lists of names, program details and figures that do "
+    "not change the answer.\n"
+    "- Compare the findings before you write. Where two disagree, use the more "
+    "recent or better sourced one, and mention the disagreement only if it matters "
+    "to the reader.\n"
+    "- Close with what is uncertain: at most five gaps that matter to the reader. "
+    "Never mention tools, failed page loads, error codes or how the research was "
+    "done.\n"
+    "- Plan briefly, then write. Do not draft the report in your reasoning.\n\n"
     "Write the report now."
 )
 
@@ -263,6 +280,8 @@ def synthesize_messages(
     findings: list[Finding],
     numbered: list[NumberedSource],
     golem_md: str,
+    *,
+    target_words: int,
 ) -> list[BaseMessage]:
     """Build the synthesize call's messages with the numbered citable set.
 
@@ -276,13 +295,17 @@ def synthesize_messages(
         findings: The findings to synthesize the report from.
         numbered: The numbered, deduped source set; the only citable set.
         golem_md: The per-run golem.md snapshot, or ``""`` when absent.
+        target_words: The report length the writing rules ask for, rendered
+            with a thousands separator.
 
     Returns:
         A system message (golem.md plus the synthesize instructions) and a human
         message carrying the query, the usable findings digest, the numbered
         sources, and the gaps to surface.
     """
-    system = assemble_system_prompt(_SYNTHESIZE_PROMPT, golem_md or None)
+    system = assemble_system_prompt(
+        _SYNTHESIZE_PROMPT.format(target_words=f"{target_words:,}"), golem_md or None
+    )
     usable = [finding for finding in findings if finding.status not in CONTENTLESS_STATUSES]
     findings_block = _format_findings(usable) if usable else "(none)"
     human = (

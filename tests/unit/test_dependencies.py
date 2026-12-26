@@ -7,6 +7,7 @@ initial probe runs against unreachable local backends, which fails fast and does
 not block startup (the point of the non-fatal probe).
 """
 
+import logging
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -152,5 +153,47 @@ async def test_prebuilt_config_without_a_source_records_none() -> None:
     await setup_dependencies(app, config=_config())
     try:
         assert app.state.config_source is None
+    finally:
+        await teardown_dependencies(app)
+
+
+def _budget_config(*, supported: bool, budget: int | None) -> GolemConfig:
+    config = _config()
+    limits = config.topologies["research"].limits
+    assert isinstance(limits, ResearchLimits)
+    limits.decision.thinking_budget_tokens = budget
+    config.backends["sup"].supports_thinking_budget = supported
+    return config
+
+
+def _budget_warnings(caplog: pytest.LogCaptureFixture) -> list[logging.LogRecord]:
+    return [r for r in caplog.records if "thinking budget" in r.getMessage()]
+
+
+async def test_startup_warns_once_when_the_supervisor_lacks_thinking_budget_support(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    app = FastAPI()
+    with caplog.at_level(logging.WARNING):
+        await setup_dependencies(app, config=_budget_config(supported=False, budget=4096))
+    try:
+        records = _budget_warnings(caplog)
+        assert len(records) == 1
+        assert records[0].levelno == logging.WARNING
+        assert records[0].__dict__["topology"] == "research"
+        assert records[0].__dict__["backend"] == "sup"
+    finally:
+        await teardown_dependencies(app)
+
+
+@pytest.mark.parametrize(("supported", "budget"), [(True, 4096), (False, None), (True, None)])
+async def test_startup_does_not_warn_when_supported_or_unset(
+    caplog: pytest.LogCaptureFixture, supported: bool, budget: int | None
+) -> None:
+    app = FastAPI()
+    with caplog.at_level(logging.WARNING):
+        await setup_dependencies(app, config=_budget_config(supported=supported, budget=budget))
+    try:
+        assert _budget_warnings(caplog) == []
     finally:
         await teardown_dependencies(app)

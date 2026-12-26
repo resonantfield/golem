@@ -172,3 +172,47 @@ class TestFindingInvariant:
         assert "empty finding must not carry content" in messages[0]
         assert f"({len(secret)} chars)" in messages[0]
         assert secret not in messages[0]
+
+
+# ---------------------------------------------------------------------------
+# SubtaskSpec.source_hints accepts a list of strings
+# ---------------------------------------------------------------------------
+
+
+def _spec_with(**extra: object) -> SubtaskSpec:
+    return SubtaskSpec.model_validate(
+        {"label": "t", "objective": "o", "scope": "s", "output_format": "f", **extra}
+    )
+
+
+def test_source_hints_string_is_kept() -> None:
+    assert _spec_with(source_hints="official sites").source_hints == "official sites"
+
+
+def test_source_hints_list_is_joined() -> None:
+    spec = _spec_with(source_hints=["knesset.gov.il", "Times of Israel"])
+    assert spec.source_hints == "knesset.gov.il; Times of Israel"
+
+
+def test_source_hints_empty_list_becomes_none() -> None:
+    assert _spec_with(source_hints=[]).source_hints is None
+
+
+def test_source_hints_missing_is_none() -> None:
+    assert _spec_with().source_hints is None
+
+
+@pytest.mark.parametrize("bad", [5, {"a": "b"}, ["ok", 3], [["nested"]]])
+def test_source_hints_other_types_still_fail(bad: object) -> None:
+    with pytest.raises(ValidationError):
+        _spec_with(source_hints=bad)
+
+
+def test_plan_with_list_source_hints_validates_without_a_repair() -> None:
+    raw = (
+        '{"kind": "plan", "plan": "p", "subtasks": [{"label": "t", "objective": "o", '
+        '"scope": "s", "output_format": "f", "source_hints": ["a", "b"]}]}'
+    )
+    decision = _RESEARCH_DECISION.validate_json(raw)
+    assert isinstance(decision, ResearchPlan)
+    assert decision.subtasks[0].source_hints == "a; b"

@@ -109,6 +109,7 @@ class RecordingAdmission:
         top_k: int | None = None,
         presence_penalty: float | None = None,
         thinking: bool = True,
+        thinking_budget: object = None,
     ) -> tuple[AIMessage, TokenUsage]:
         self.calls.append(
             {

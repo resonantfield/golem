@@ -37,6 +37,11 @@ backends:
     # bounded by limits.supervisor_stall_timeout_seconds (silence, default
     # 90 s); for them this value caps only connect, write and pool waits.
     llm_request_timeout_seconds: 900.0
+    # Set true when this llama-server honors a per-request thinking cap (the
+    # reasoning_budget_tokens and reasoning_budget_message request fields).
+    # Only then are limits.synthesis / limits.decision thinking_budget_tokens
+    # sent. Allowed only with server_type llama-server.
+    supports_thinking_budget: false
 
   worker-llm:
     # Quick and the research workers: a batching server (vLLM) that serves
@@ -119,6 +124,22 @@ topologies:
         presence_penalty: 1.0        # Qwen3 thinking-mode guidance against repetition
         content_floor_chars: 400     # below this an OK-shaped result is a stub
         salvage_retry: true
+      # The synthesis call (and its citation repair). max_tokens covers thinking
+      # plus the report. thinking_budget_tokens caps the thinking alone, so a
+      # long reasoning trace cannot leave the report cut off or empty; it must
+      # be below max_tokens and is sent only when the supervisor backend sets
+      # supports_thinking_budget (null: no separate cap). target_words is the
+      # report length the prompt asks for. A report that still reaches
+      # max_tokens is trimmed to its last full sentence and marked as cut.
+      synthesis:
+        max_tokens: 16384
+        thinking_budget_tokens: null
+        target_words: 1400
+      # The decompose and assess calls, same meaning. Their JSON repair call
+      # keeps a fixed 3072-token cap and sends at most half of it as budget.
+      decision:
+        max_tokens: 8192
+        thinking_budget_tokens: null
 
 # Tool classes to register, by dotted path. Quick offers every registered tool;
 # research workers get the research-tagged ones (web_search, fetch_webpage).

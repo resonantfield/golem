@@ -72,7 +72,9 @@ Golem checks the configuration in two places, and a failed check in either stops
 **When the file is loaded:**
 
 - Unknown top-level keys are rejected (`extra_forbidden`).
-- Unknown keys are also rejected inside both `limits` shapes, `limits.supervisor`, `limits.worker` and `limits.finalize`.
+- Unknown keys are also rejected inside both `limits` shapes, `limits.supervisor`, `limits.worker`, `limits.finalize`, `limits.synthesis` and `limits.decision`.
+- In `limits.synthesis` and `limits.decision` every value must be positive, and `thinking_budget_tokens`, when set, must be below `max_tokens`.
+- A backend that sets `supports_thinking_budget` must have `server_type: llama-server`. Otherwise: `Backend 'worker-llm' sets supports_thinking_budget but its server_type is 'vllm'. The thinking budget is only supported with server_type 'llama-server'.`
 - Unknown keys inside `backends.<name>`, `topologies.<name>` and `server` are silently ignored. A misspelling such as `slot: 8` loads and leaves `slots` at its default, so check the status page to confirm what was loaded.
 - Required fields with no default: `backends` and `topologies` at the top level; `url`, `model_name`, `capabilities` and `server_type` for each backend; `display_name`, `builder` and `role_backends` for each topology; and, for research limits, `supervisor`, `worker`, `max_workers`, `max_rounds`, `max_wall_clock_seconds` and `max_call_retries`, with all three fields of each role budget.
 - A missing or unrecognized `server_type` raises a `ConfigurationError` naming the backend, for example: `Backend(s) ['worker-llm'] must set 'server_type' to one of: 'llama-server', 'vllm', 'openai-generic'.`
@@ -122,6 +124,7 @@ Each key under `backends` is a free label that topologies use to refer to the ba
 | `reasoning_format` | string or `null` | `null` | `deepseek` moves inline `<think>...</think>` text out of the message content into the reasoning. Any other value, or `null`, leaves content as the server returned it. Reasoning the server returns in a separate field (`reasoning` or `reasoning_content`) is read either way. |
 | `supports_structured_output` | bool | `false` | When true, a request that carries a JSON schema also sends it as vLLM's `structured_outputs` field. Only the research worker's finalize call carries one. Golem sends no other structured-output form, so enable this only for vLLM. When false the schema is not sent and the reply goes through a tolerant parser. |
 | `thinking_off_kwargs` | map | `{enable_thinking: false}` | Sent as `chat_template_kwargs` only on the research worker's finalize salvage retry, using the values of whichever backend serves that call. `{}` sends nothing, so the retry runs with the backend's default thinking behavior. |
+| `supports_thinking_budget` | bool | `false` | When true, a research supervisor call that has a thinking budget configured (`limits.synthesis.thinking_budget_tokens`, `limits.decision.thinking_budget_tokens`) sends it as llama.cpp's `reasoning_budget_tokens` and `reasoning_budget_message` request fields. Thinking stays on; the cap only bounds it. Allowed only with `server_type: llama-server`. When false the budget is not sent, and startup logs one warning if a budget is configured for a topology whose supervisor backend lacks the flag. |
 | `max_context_tokens` | int | `8192` | Display only. The status page compares it with the context size the server reports. Golem does not truncate or budget prompts by it. |
 | `mtp_enabled` | bool | `false` | Placeholder with no function. |
 | `max_predict_tokens` | int | `4096` | Placeholder with no function; never sent. |
@@ -191,6 +194,8 @@ The nested `limits` shape. The supervisor and each worker have their own budgets
 | `supervisor_stall_timeout_seconds` | float | `90.0` | Every supervisor call streams, synthesis included. A call is aborted after this many seconds without a new streamed line, and the abort uses one attempt under `max_call_retries`. A call that keeps producing output never trips it. Worker calls do not stream and ignore it. |
 | `worker_turn_max_tokens` | int | `8192` | `max_tokens` sent on every worker loop turn. The finalize call uses `finalize.max_tokens` instead. |
 | `finalize` | mapping | all defaults below | Settings for each worker's finalize call. |
+| `synthesis` | mapping | all defaults below | Caps and length target for the synthesis call. |
+| `decision` | mapping | all defaults below | Caps for the decompose and assess calls. |
 
 Each worker ends with a finalize call: one call without tools that turns the worker's research transcript into its structured result. `limits.finalize`:
 
@@ -203,6 +208,31 @@ Each worker ends with a finalize call: one call without tools that turns the wor
 | `presence_penalty` | float | `1.0` | Sent on finalize calls only. |
 | `content_floor_chars` | int | `400` | A result whose content is shorter than this is classed as a stub (so is one ending in a colon or a bullet opener, whatever its length). |
 | `salvage_retry` | bool | `true` | When the first attempt produced no answer text, did not follow the JSON shape, or is a stub, make exactly one more finalize call with thinking off, sending the serving backend's `thinking_off_kwargs`. |
+
+The synthesis call writes the report. `limits.synthesis`:
+
+| Field | Type | Default | Effect |
+|---|---|---|---|
+| `max_tokens` | int | `16384` | Completion cap for a synthesis call and for its citation repair call. It covers thinking plus the report. A report that reaches it is trimmed to its last complete sentence or list item and gets a notice above it (see below). |
+| `thinking_budget_tokens` | int or `null` | `null` | Cap on the thinking alone. When the model reaches it, the backend closes the reasoning and the model starts the report. Must be below `max_tokens`. Sent only when the supervisor backend sets `supports_thinking_budget`; `null` sends no separate cap. |
+| `target_words` | int | `1400` | The report length the synthesis prompt asks for ("At most 1,400 words in total"). A request to the model, not an enforced limit. |
+
+The supervisor's decision calls are decompose and assess. `limits.decision`:
+
+| Field | Type | Default | Effect |
+|---|---|---|---|
+| `max_tokens` | int | `8192` | Completion cap for the first decompose or assess call, thinking included. The JSON repair call keeps a fixed cap of 3072. |
+| `thinking_budget_tokens` | int or `null` | `null` | Cap on the thinking alone, as for synthesis. The JSON repair call sends the same budget limited to half of its own cap (1536). |
+
+**What happens to a synthesis reply.** Every reply is checked before it is used:
+
+| Reply | Handling |
+|---|---|
+| No report text (thinking used the whole cap) | Counts as a failed attempt. Synthesis retries once, then returns the report compiled from the findings. |
+| Report text, and the backend stopped at `max_tokens` | Kept. It is trimmed to its last complete sentence or list item, unresolved citation markers are stripped without a repair call, and this notice is put above it: `> **Note:** This report reached its length limit and ends early. Some findings are missing from it.` No continuation offer is appended, even after a limit stop, because a continued run would restart from the cut report. |
+| Anything else with text | Used as the report. An unresolved citation gets one repair call; a repair reply that is empty or cut off is discarded and the markers are stripped from the original. |
+
+The result is recorded as the run's report outcome (`complete`, `truncated` or `modelless`): in the `golem` block of a forced blocking response as `report_outcome`, on the root span as `golem.report.outcome`, and on the `research.synthesize` span as `golem.synthesis.outcome` with `golem.synthesis.attempts`. A research run that answers directly has no report outcome.
 
 ## Logging
 
@@ -270,7 +300,7 @@ A traced response carries the trace id in an `x-golem-trace-id` header, error re
 
 **The endpoint check.** At startup, and each time the switch is turned on, Golem posts an empty OTLP body to the endpoint and records the outcome: `ok` (a 2xx answer), `auth` (401 or 403), `error` (any other status), `timeout` or `unreachable`. The check never blocks startup or a request. An export that fails is counted on the status page and logged by the exporter; it never fails or slows the request that produced the spans, because export runs on a background thread.
 
-**The run summary.** A forced request (`x-golem-trace`) that is non-streaming gets one extra top-level field, `golem`, in its response: the trace id, the topology, the duration, how the run ended (`direct`, `rounds`, `stop_reason`, `stopped_on_limit`, `findings` by status; the research-only values are `null` for Quick) and the summed usage and call counts. No other response carries the field, so Open WebUI never receives it.
+**The run summary.** A forced request (`x-golem-trace`) that is non-streaming gets one extra top-level field, `golem`, in its response: the trace id, the topology, the duration, how the run ended (`direct`, `rounds`, `stop_reason`, `stopped_on_limit`, `report_outcome`, `findings` by status; the research-only values are `null` for Quick) and the summed usage and call counts. No other response carries the field, so Open WebUI never receives it.
 
 ```bash
 curl -s http://localhost:8100/v1/chat/completions \
@@ -311,7 +341,7 @@ These settings load, and the status page lists them with their values (defaults 
 | Setting | Shown on the status page in | Notes |
 |---|---|---|
 | `backends.<name>.mtp_enabled` | the backend's settings line | Placeholder. The MTP figures on the status page come from llama-server's own metrics, not from this flag. |
-| `backends.<name>.max_predict_tokens` | the backend's settings line | Placeholder; never sent to the backend. Research generation caps come from `worker_turn_max_tokens`, `finalize.max_tokens` and fixed supervisor caps. Quick sends no `max_tokens`, so the server's own limit applies. |
+| `backends.<name>.max_predict_tokens` | the backend's settings line | Placeholder; never sent to the backend. Research generation caps come from `worker_turn_max_tokens`, `finalize.max_tokens`, `synthesis.max_tokens`, `decision.max_tokens` and a fixed repair cap. Quick sends no `max_tokens`, so the server's own limit applies. |
 | `personas_dir` | the settings table | Placeholder reserved for the planned collaborative topology. |
 | `topologies.<name>.limits.max_wall_clock_seconds` (Quick) | the topology's settings line | Placeholder; Quick sets no deadline. Research enforces its own `max_wall_clock_seconds`. |
 | `topologies.<name>.limits.supervisor.max_tool_calls` (research) | the topology's settings line | Required by the schema but not read, because the supervisor has no tools. |
@@ -324,7 +354,7 @@ These values are fixed in code; no setting changes them.
 
 | Value | Fixed at |
 |---|---|
-| Supervisor generation caps | 8192 tokens for decompose and assess, 3072 for a decompose or assess repair, 16384 for synthesis and its citation repair |
+| Supervisor repair generation cap | 3072 tokens for a decompose or assess repair. The other supervisor caps are `limits.decision.max_tokens` and `limits.synthesis.max_tokens`. |
 | Supervisor sampling temperature | 0.7, and 0.0 for repair calls |
 | Remaining wall clock below which assess stops starting rounds | 120 seconds |
 | Slot wait for synthesis, which is deadline-exempt | 120 seconds |
@@ -461,6 +491,13 @@ topologies:
         presence_penalty: 1.0
         content_floor_chars: 400
         salvage_retry: true
+      synthesis:
+        max_tokens: 16384
+        thinking_budget_tokens: null
+        target_words: 1400
+      decision:
+        max_tokens: 8192
+        thinking_budget_tokens: null
 
 tools_manifest:
   - "golem.tools.datetime_tool.DatetimeTool"
