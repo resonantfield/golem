@@ -16,6 +16,8 @@ graph so they can be unit-tested in isolation:
 - :func:`strip_invalid_citations` removes any dangling marker the model still
   emitted after the one allowed repair, so the report never ships a citation that
   points nowhere.
+- :func:`strip_bare_citations` removes every marker from a text that has no
+  numbered source list, leaving links whose text is a number alone.
 - :func:`length_without_citations` measures a report's text without its markers, so
   a repaired report can be compared with the original.
 - :func:`render_sources_section` renders the appended sources section.
@@ -36,6 +38,10 @@ _CITATION_RE = re.compile(r"\[(\d+)\]")
 # Strips a dangling marker together with one optional leading space, so removing
 # an invalid ``[5]`` does not leave a double space behind.
 _DANGLING_RE = re.compile(r" ?\[(\d+)\]")
+
+# A numbered link, ``[1](`` or ``[[1]](`` (group 1, kept), or a bare marker with
+# one optional leading space. The link alternative comes first so it wins.
+_LINK_OR_MARKER_RE = re.compile(r"( ?\[(?:\d+|\[\d+\])\]\()| ?\[(?:\d+|\[\d+\])\]")
 
 
 class NumberedSource(BaseModel):
@@ -148,6 +154,22 @@ def strip_invalid_citations(report: str, valid: set[int]) -> str:
         return match.group(0) if number in valid else ""
 
     return _DANGLING_RE.sub(_replace, report)
+
+
+def strip_bare_citations(text: str) -> str:
+    """Remove every ``[n]`` marker, but leave numbered links alone.
+
+    For a text with no numbered source list under it, where a bare marker points
+    at nothing while ``[1](https://...)`` and ``[[1]](https://...)`` still work.
+
+    Args:
+        text: The text to clean.
+
+    Returns:
+        The text without bare markers, each removed together with one optional
+        leading space.
+    """
+    return _LINK_OR_MARKER_RE.sub(lambda match: match.group(1) or "", text)
 
 
 def length_without_citations(report: str) -> int:

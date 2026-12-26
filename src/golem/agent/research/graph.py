@@ -52,6 +52,7 @@ from golem.agent.research.citations import (
     length_without_citations,
     render_sources_section,
     split_used_referenced,
+    strip_bare_citations,
     strip_invalid_citations,
 )
 from golem.agent.research.models import (
@@ -271,12 +272,18 @@ def _continuation_offer(reason: str) -> str:
     )
 
 
-def research_user_urls(query: str, carry_forward: str | None) -> list[str]:
+def research_user_urls(
+    query: str,
+    carry_forward: str | None,
+    *,
+    previous_question: str | None = None,
+    previous_answer: str | None = None,
+) -> list[str]:
     """Return the URLs a research run should attribute to the user.
 
-    Taken from the user's own text, never from anything the supervisor wrote: the
-    supervisor may paraphrase or drop a link, and a user-supplied URL must
-    classify as ``USER`` regardless.
+    Taken from the query and the earlier conversation, never from this run's
+    plan: the supervisor may paraphrase or drop a link, and a user-supplied URL
+    must classify as ``USER`` regardless.
 
     ``carry_forward`` is included because a continuation seed keeps only the
     latest human turn (the approval message) and carries the prior report
@@ -284,18 +291,24 @@ def research_user_urls(query: str, carry_forward: str | None) -> list[str]:
     look model-originated on the continuation. It closes the case whenever the
     URL survived into the report text.
 
+    The previous question and answer are included for the same reason on a
+    follow-up: without them a worker could not open a page the earlier report
+    cited.
+
     Args:
         query: The latest human turn.
         carry_forward: The prior run's report on a continuation, else ``None``.
+        previous_question: The previous question on a follow-up, else ``None``.
+        previous_answer: The answer it received, else ``None``.
 
     Returns:
         The URLs to seed the provenance registry with, deduplicated in order.
     """
-    urls = extract_urls(query)
-    if carry_forward:
-        seen = set(urls)
-        urls.extend(url for url in extract_urls(carry_forward) if url not in seen)
-    return urls
+    urls: dict[str, None] = {}  # insertion-ordered set
+    for text in (query, carry_forward, previous_question, previous_answer):
+        if text:
+            urls.update(dict.fromkeys(extract_urls(text)))
+    return list(urls)
 
 
 def _latest_query(messages: list[BaseMessage]) -> str:
@@ -570,6 +583,11 @@ async def decompose(
     capped to ``max_workers`` and stored so routing goes to ``run_round``. An
     unparseable decision degrades to a direct fallback answer.
 
+    On a follow-up the planner also sees the previous question and answer. A
+    direct answer then loses any bare ``[n]`` marker, since no source list
+    follows it, and a plan's background is kept as ``query_context``, which tells
+    assess and synthesize what the query refers to.
+
     Args:
         state: The current research state.
         admission: The admission router for the supervisor call.
@@ -577,16 +595,29 @@ async def decompose(
         emitter: The supervisor status emitter.
 
     Returns:
-        A partial state update setting ``plan``/``report`` and ``budget_usage``.
+        A partial state update setting ``plan``/``report``, ``budget_usage``
+        and, for a plan, ``query_context``.
     """
     await emitter.emit("thinking", "Deciding whether to answer directly or plan research.")
     query = _latest_query(state["messages"])
-    tracing.set_attributes({SpanAttributes.INPUT_VALUE: query})
+    previous_answer = state["previous_answer"]
+    follow_up = previous_answer is not None
+    tracing.set_attributes(
+        {
+            SpanAttributes.INPUT_VALUE: query,
+            "golem.follow_up": follow_up,
+            "golem.previous_answer.chars": (
+                len(previous_answer) if previous_answer is not None else None
+            ),
+        }
+    )
     messages = decompose_messages(
         query,
         state["golem_md"],
         max_workers=limits.max_workers,
         carry_forward=state["carry_forward"],
+        previous_question=state["previous_question"],
+        previous_answer=previous_answer,
         date_line=state["date_line"],
     )
     try:
@@ -630,10 +661,11 @@ async def decompose(
         return {"plan": None, "direct": True, "report": _DECOMPOSE_FALLBACK, "budget_usage": usage}
     if isinstance(decision, DirectAnswer):
         await emitter.emit("speaking", "Answering directly; no research needed.")
-        tracing.set_attributes(
-            {"golem.decision": "answer", SpanAttributes.OUTPUT_VALUE: decision.answer}
-        )
-        return {"plan": None, "direct": True, "report": decision.answer, "budget_usage": usage}
+        # The earlier report's [n] numbers point at nothing here: a direct
+        # answer has no source list under it.
+        answer = strip_bare_citations(decision.answer) if follow_up else decision.answer
+        tracing.set_attributes({"golem.decision": "answer", SpanAttributes.OUTPUT_VALUE: answer})
+        return {"plan": None, "direct": True, "report": answer, "budget_usage": usage}
 
     subtasks = _cap_subtasks(decision.subtasks, limits.max_workers)
     plan = ResearchPlan(
@@ -652,7 +684,11 @@ async def decompose(
                 SpanAttributes.OUTPUT_MIME_TYPE: tracing.JSON_MIME_TYPE,
             }
         )
-    return {"plan": plan, "budget_usage": usage}
+    return {
+        "plan": plan,
+        "query_context": (plan.background or None) if follow_up else None,
+        "budget_usage": usage,
+    }
 
 
 async def run_round(
@@ -698,7 +734,12 @@ async def run_round(
 
     # Resolved once per round and handed to every worker, which installs it in
     # its own provenance registry.
-    user_urls = research_user_urls(_latest_query(state["messages"]), state["carry_forward"])
+    user_urls = research_user_urls(
+        _latest_query(state["messages"]),
+        state["carry_forward"],
+        previous_question=state["previous_question"],
+        previous_answer=state["previous_answer"],
+    )
 
     tasks = [
         run_worker(
@@ -866,6 +907,7 @@ async def assess(
         state["findings"],
         state["golem_md"],
         max_workers=limits.max_workers,
+        query_context=state["query_context"],
         date_line=state["date_line"],
     )
     try:
@@ -1224,6 +1266,7 @@ async def synthesize(
         numbered,
         state["golem_md"],
         target_words=settings.target_words,
+        query_context=state["query_context"],
         date_line=state["date_line"],
     )
     result = await _synthesize_with_retry(admission, emitter, messages, settings)

@@ -55,7 +55,9 @@ from golem.api.run_trace import (
 )
 from golem.api.status_page import TracingStatus, render_status_page
 from golem.api.streaming import (
+    ANSWER_SEPARATOR,
     CompletionEnvelope,
+    final_answer_text,
     format_done,
     format_status_event,
     format_token,
@@ -85,9 +87,9 @@ logger = logging.getLogger(__name__)
 # keeps the connection alive; used to collapse repeated heartbeat status lines to
 # a single visible line per phase.
 _SSE_KEEPALIVE = ": keepalive\n\n"
-# Sent between the status lines and the answer (or the failure text), so the
-# answer renders as its own paragraph outside the status blockquote.
-_ANSWER_SEPARATOR = "\n\n---\n\n"
+# How much of the previous exchange a research follow-up shows the planner.
+_PREVIOUS_QUESTION_MAX_CHARS = 4_000
+_PREVIOUS_ANSWER_MAX_CHARS = 40_000
 
 # Minimal ASGI type aliases. Pure ASGI (not BaseHTTPMiddleware) so the bound
 # correlation ID propagates into the endpoint, graph nodes, and SSE generator,
@@ -169,10 +171,11 @@ def _convert_messages(raw: list[dict[str, Any]]) -> list[Any]:  # noqa: ANN401
     """Convert OpenAI-format message dicts to langchain-core message objects.
 
     Only ``user``, ``assistant``, and ``system`` roles are converted; others
-    (``tool``) are skipped, as is an assistant turn with no text.
-    The whole converted history is passed to the graph; a research
-    continuation then keeps only the latest user turn (see
-    ``_seed_research_state``).
+    (``tool``) are skipped, as is an assistant turn with no text. Golem's own
+    status lines are removed from assistant turns (see ``_convert_message``).
+    The whole converted history is returned. Quick sends all of it to the
+    model; Research reads the latest user turn plus the previous exchange or a
+    carried-forward report (see ``_seed_research_state``).
 
     Args:
         raw: List of OpenAI-format message dicts.
@@ -185,6 +188,7 @@ def _convert_messages(raw: list[dict[str, Any]]) -> list[Any]:  # noqa: ANN401
             list of content parts; the error names the message's index.
     """
     result: list[BaseMessage] = []
+    cleaned = 0
     for index, msg in enumerate(raw):
         try:
             converted = _convert_message(msg)
@@ -198,18 +202,34 @@ def _convert_messages(raw: list[dict[str, Any]]) -> list[Any]:  # noqa: ANN401
             ) from exc
         if converted is not None:
             result.append(converted)
+        original = msg.get("content")
+        if (
+            msg.get("role") == "assistant"
+            and isinstance(original, str)
+            and original != (converted.content if converted is not None else "")
+        ):
+            cleaned += 1
+    # The count only: the text is the user's conversation.
+    logger.debug("assistant history cleaned", extra={"assistant_turns_cleaned": cleaned})
     return result
 
 
 def _convert_message(msg: dict[str, Any]) -> BaseMessage | None:  # noqa: ANN401
     """Convert one OpenAI-format message dict, or return ``None`` to drop it.
 
+    A streamed reply comes back with its status lines in front of the answer.
+    They are removed from an assistant turn's text here, before any topology
+    reads the history, so a model never sees them as something it said.
+    Assistant content that is a list of parts, and every user and system turn,
+    passes unchanged.
+
     Args:
         msg: One OpenAI-format message dict.
 
     Returns:
         The langchain-core message, or ``None`` for a role that is not
-        converted and for an assistant turn with no text.
+        converted and for an assistant turn with no text, one that holds
+        only status lines included.
 
     Raises:
         pydantic.ValidationError: If the content has a type the message
@@ -231,6 +251,8 @@ def _convert_message(msg: dict[str, Any]) -> BaseMessage | None:  # noqa: ANN401
         # already drops their ``tool`` results, and an empty assistant turn
         # would trail the user's question and shadow the research
         # continuation marker, which only the latest assistant turn carries.
+        if isinstance(content, str):
+            content = final_answer_text(content)
         if not content:
             return None
         return AIMessage(content=content)
@@ -665,6 +687,56 @@ def create_app(config: GolemConfig | None = None) -> FastAPI:
     return app
 
 
+def _limit_text(text: str, max_chars: int) -> str:
+    """Return ``text`` cut to ``max_chars`` at a line break.
+
+    Args:
+        text: The text to limit.
+        max_chars: The most characters to keep.
+
+    Returns:
+        ``text`` unchanged when it fits, otherwise its whole lines that fit, or
+        its first ``max_chars`` characters when the first line alone is longer.
+    """
+    if len(text) <= max_chars:
+        return text
+    cut = text.rfind("\n", 0, max_chars + 1)
+    return text[: cut if cut > 0 else max_chars]
+
+
+def _previous_exchange(messages: Sequence[BaseMessage]) -> tuple[str, str] | None:
+    """Return the question and answer that came before the latest user turn.
+
+    The answer is the latest assistant turn before the latest user turn, and the
+    question is the user turn before that. A run that never answered left no
+    assistant turn (see ``_convert_message``), so the exchange before it is
+    found instead.
+
+    Args:
+        messages: The converted request messages (the conversation history).
+
+    Returns:
+        The question and the answer, each limited in length, or ``None`` when
+        there is no such pair or one of the two has no text.
+    """
+    turns = [m for m in messages if isinstance(m, HumanMessage | AIMessage)]
+    while turns and not isinstance(turns.pop(), HumanMessage):
+        pass
+    while turns and not isinstance(turns[-1], AIMessage):
+        turns.pop()
+    if not turns:
+        return None
+    # ``.text`` reads only the text parts of a turn that also carries images.
+    answer = str(turns[-1].text)
+    question = next((str(m.text) for m in reversed(turns) if isinstance(m, HumanMessage)), "")
+    if not question.strip() or not answer.strip():
+        return None
+    return (
+        _limit_text(question, _PREVIOUS_QUESTION_MAX_CHARS),
+        _limit_text(answer, _PREVIOUS_ANSWER_MAX_CHARS),
+    )
+
+
 def _seed_research_state(
     messages: list[BaseMessage],
     limits: ResearchLimits,
@@ -684,7 +756,9 @@ def _seed_research_state(
     the prior report is carried forward as decompose context and only the new
     user turn is kept as the query, so context stays bounded. Budgets, deadline,
     round, and findings always start fresh, so each continuation is its own
-    bounded run. A request without the marker seeds a fresh run unchanged.
+    bounded run. A request without the marker seeds a fresh run; when an earlier
+    question was answered in the conversation, that question and its answer are
+    seeded too, so decompose can tell what a follow-up refers to.
 
     Args:
         messages: The converted request messages (the conversation history).
@@ -701,8 +775,11 @@ def _seed_research_state(
     if carry_forward is not None:
         latest_user = next((m for m in reversed(messages) if isinstance(m, HumanMessage)), None)
         seeded_messages = [latest_user] if latest_user is not None else messages
+        exchange = None
     else:
         seeded_messages = messages
+        exchange = _previous_exchange(messages)
+    previous_question, previous_answer = exchange if exchange is not None else (None, None)
     return {
         "messages": seeded_messages,
         "findings": [],
@@ -716,6 +793,9 @@ def _seed_research_state(
         "report": None,
         "report_outcome": None,
         "carry_forward": carry_forward,
+        "previous_question": previous_question,
+        "previous_answer": previous_answer,
+        "query_context": None,
         "correlation_id": correlation_id,
         "golem_md": golem_md,
         "date_line": date_line,
@@ -729,8 +809,8 @@ def react_user_urls(messages: Sequence[BaseMessage]) -> list[str]:
     Reads every human turn, not just the latest: ReAct is multi-turn, so a URL
     pasted in turn 1 and followed up on in turn 4 must still classify as ``USER``
     when it is fetched. This deliberately differs from the research topology,
-    which seeds from the latest query plus the carried-forward report because a
-    continuation discards prior history.
+    which seeds from what its planner reads: the latest query plus the previous
+    exchange or the carried-forward report.
 
     Args:
         messages: The converted request messages (full conversation history).
@@ -853,7 +933,7 @@ async def _stream_graph(
         content: str = final.content if hasattr(final, "content") else ""
         if content:
             if saw_status:
-                yield format_token(_ANSWER_SEPARATOR)
+                yield format_token(ANSWER_SEPARATOR)
             yield format_token(content)
     except (asyncio.CancelledError, GeneratorExit):
         # A client disconnect ends this generator early: by cancellation of the
@@ -877,7 +957,7 @@ async def _stream_graph(
         # A fixed text in place of the answer, sent the way an answer is: after
         # the separator when status lines were shown, through format_token.
         if saw_status:
-            yield format_token(_ANSWER_SEPARATOR)
+            yield format_token(ANSWER_SEPARATOR)
         yield format_token(failure_chat_text(failure, correlation_id))
     finally:
         # Logged here, not after the finally: a client disconnect cancels this

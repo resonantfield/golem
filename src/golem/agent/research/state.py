@@ -64,6 +64,16 @@ class ResearchState(TypedDict):
             stripped) carried forward as decompose context; ``None`` on a fresh
             run. Only the report is carried, never the raw findings, so context
             stays bounded across continuations.
+        previous_question: On a follow-up, the user's question before this one,
+            limited in length; ``None`` on a first question and on a
+            continuation. Set together with ``previous_answer``. Decompose
+            reads both, and their links count as the user's for the workers.
+        previous_answer: On a follow-up, the answer that question received,
+            without its status lines and limited in length; else ``None``.
+        query_context: On a follow-up that led to research, the first plan's
+            ``background``, which tells assess and synthesize what the query
+            refers to; else ``None``. Separate from ``plan``, which assess
+            clears before synthesis.
         correlation_id: Request-scoped identifier for log correlation.
         golem_md: The per-run golem.md snapshot, resolved once at run setup and
             read by every supervisor node and worker so the whole run sees one
@@ -87,6 +97,9 @@ class ResearchState(TypedDict):
     report: str | None
     report_outcome: ReportOutcome | None
     carry_forward: str | None
+    previous_question: str | None
+    previous_answer: str | None
+    query_context: str | None
     correlation_id: str
     golem_md: str
     date_line: str

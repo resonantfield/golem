@@ -11,6 +11,7 @@ from typing import Annotated, Final, Literal, Self
 
 from pydantic import (
     BaseModel,
+    BeforeValidator,
     ConfigDict,
     Field,
     HttpUrl,
@@ -220,6 +221,16 @@ class SubtaskSpec(BaseModel):
         return value
 
 
+def _null_to_blank(value: object) -> object:
+    """Return ``""`` for ``None`` and any other value unchanged."""
+    return "" if value is None else value
+
+
+# The planner sometimes writes ``"background": null`` for "none"; reading it as
+# blank saves a repair call.
+type _Background = Annotated[str, BeforeValidator(_null_to_blank)]
+
+
 class DirectAnswer(BaseModel):
     """Decompose decision: answer directly without dispatching workers.
 
@@ -242,14 +253,14 @@ class ResearchPlan(BaseModel):
         kind: Discriminator literal, always ``"plan"``.
         plan: The supervisor's narrative plan for the round.
         background: A short context note every worker receives ahead of its
-            subtask, since a worker never sees the user's query. Optional, so a
-            plan without one costs no repair call.
+            subtask, since a worker never sees the user's query. Optional, and
+            ``null`` reads as blank, so a plan without one costs no repair call.
         subtasks: The subtasks to dispatch this round.
     """
 
     kind: Literal["plan"] = "plan"
     plan: str
-    background: str = ""
+    background: _Background = ""
     subtasks: list[SubtaskSpec]
 
 
@@ -267,13 +278,13 @@ class ContinueResearch(BaseModel):
         kind: Discriminator literal, always ``"continue"``.
         plan: The supervisor's narrative plan for the next round.
         background: The context note for the new workers. When it is missing,
-            the assess node reuses the previous plan's.
+            blank or ``null``, the assess node reuses the previous plan's.
         subtasks: The subtasks to dispatch next round.
     """
 
     kind: Literal["continue"] = "continue"
     plan: str
-    background: str = ""
+    background: _Background = ""
     subtasks: list[SubtaskSpec]
 
 

@@ -6,6 +6,9 @@ graph wiring (the LLM call and the one repair retry) is exercised in
 ``test_research_graph.py``.
 """
 
+import pytest
+
+from golem.agent.research import citations
 from golem.agent.research.citations import (
     NumberedSource,
     build_numbered_sources,
@@ -208,3 +211,19 @@ def test_contentful_finding_keeps_its_sources_whatever_its_status() -> None:
         status=FindingStatus.PARTIAL,
     )
     assert len(build_numbered_sources([finding])) == 1
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("In May [3], says the BBC [1][2].", "In May, says the BBC."),
+        ("In May [[3]].", "In May."),
+        ("See [1](https://a.test/) now.", "See [1](https://a.test/) now."),
+        ("See [[1]](https://a.test/) now.", "See [[1]](https://a.test/) now."),
+        ("A [3] and [1](https://a.test/) [2]", "A and [1](https://a.test/)"),
+        ("As of [2026] (estimate).", "As of (estimate)."),
+        ("[BBC](https://a.test/) [golem]", "[BBC](https://a.test/) [golem]"),
+    ],
+)
+def test_strip_bare_citations_leaves_numbered_links_alone(text: str, expected: str) -> None:
+    assert citations.strip_bare_citations(text) == expected

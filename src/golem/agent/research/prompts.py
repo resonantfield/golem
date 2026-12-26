@@ -75,6 +75,26 @@ _DECOMPOSE_CONTINUATION_NOTE = (
     "answer directly."
 )
 
+# Appended to the decompose system prompt on a follow-up. The planner replay of
+# 2026-12-26 tested this wording (12 of 12 runs passed); change it only against
+# new replays.
+_DECOMPOSE_FOLLOW_UP_NOTE = (
+    "\n\nThis query comes after an earlier question in the same conversation. You "
+    "are given that question and the answer it received. Use them to work out what "
+    'the new query refers to, such as "these", "the second one" or "it".\n'
+    "- If the new query is about something else, ignore the earlier exchange "
+    "completely.\n"
+    "- If the earlier answer already contains what the user asks for, answer "
+    "directly from it. Say that this comes from the earlier research, and give "
+    "source names and links instead of [n] numbers. If you are unsure, or the user "
+    "wants something newer, plan research.\n"
+    "- If you plan research, name what the query refers to in full, in background "
+    "and in every subtask. Workers cannot see the earlier exchange. Take names "
+    "exactly as the earlier exchange writes them.\n"
+    "- The earlier answer may contain mistakes. Do not present its claims in "
+    "background as checked facts."
+)
+
 _ASSESS_PROMPT = (
     "You are the supervisor reviewing the findings gathered so far for the "
     "research query. Decide whether another round of research is warranted or the "
@@ -185,12 +205,32 @@ def _format_findings(findings: list[Finding]) -> str:
     return "\n\n".join(blocks)
 
 
+def _format_query(query: str, query_context: str | None) -> str:
+    """Render the query block that opens the assess and synthesize messages.
+
+    Args:
+        query: The user's research query, as written.
+        query_context: What the query refers to on a follow-up, or ``None``.
+
+    Returns:
+        The query under its heading, followed by the context when there is one.
+    """
+    block = f"Research query:\n\n{query}"
+    if query_context:
+        block += (
+            f"\n\nWhat the query refers to, according to the research lead:\n\n{query_context}"
+        )
+    return block
+
+
 def decompose_messages(
     query: str,
     golem_md: str,
     *,
     max_workers: int,
     carry_forward: str | None = None,
+    previous_question: str | None = None,
+    previous_answer: str | None = None,
     date_line: str = "",
 ) -> list[BaseMessage]:
     """Build the decompose call's messages.
@@ -198,7 +238,9 @@ def decompose_messages(
     On a continuation (``carry_forward`` set), the system prompt gains a note
     directing the supervisor to plan from the prior report's stated gaps and the
     new instruction rather than replan from scratch, and the prior report is
-    framed into the human turn ahead of the new query.
+    framed into the human turn ahead of the new query. On a follow-up
+    (``previous_answer`` set) the same happens with a note on how to use the
+    previous exchange, and with that exchange.
 
     Args:
         query: The user's research query (the new instruction on a continuation).
@@ -206,19 +248,32 @@ def decompose_messages(
         max_workers: The breadth cap to bind into the prompt.
         carry_forward: The prior run's report on a continuation, or ``None`` on a
             fresh run.
+        previous_question: The question before this one on a follow-up, else
+            ``None``.
+        previous_answer: The answer it received, else ``None``. Never set
+            together with ``carry_forward``.
         date_line: The run's date line, or ``""`` for none.
 
     Returns:
         A system message (golem.md plus the decompose instructions) and a human
-        message carrying the query, plus the prior report on a continuation.
+        message carrying the query, plus the prior report on a continuation or
+        the previous exchange on a follow-up.
     """
     prompt = _DECOMPOSE_PROMPT.format(max_workers=max_workers)
     if carry_forward:
         prompt += _DECOMPOSE_CONTINUATION_NOTE
+    elif previous_answer:
+        prompt += _DECOMPOSE_FOLLOW_UP_NOTE
     system = assemble_system_prompt(prompt, golem_md or None, date_line)
     if carry_forward:
         human = (
             f"Prior research report (continue from its stated gaps):\n\n{carry_forward}"
+            f"\n\nThe user now asks:\n\n{query}"
+        )
+    elif previous_answer:
+        human = (
+            f"Earlier question:\n\n{previous_question}"
+            f"\n\nEarlier answer:\n\n{previous_answer}"
             f"\n\nThe user now asks:\n\n{query}"
         )
     else:
@@ -232,6 +287,7 @@ def assess_messages(
     golem_md: str,
     *,
     max_workers: int,
+    query_context: str | None = None,
     date_line: str = "",
 ) -> list[BaseMessage]:
     """Build the assess call's messages.
@@ -241,6 +297,7 @@ def assess_messages(
         findings: The findings accumulated across rounds so far.
         golem_md: The per-run golem.md snapshot, or ``""`` when absent.
         max_workers: The breadth cap to bind into the prompt.
+        query_context: On a follow-up, what the query refers to, else ``None``.
         date_line: The run's date line, or ``""`` for none.
 
     Returns:
@@ -250,7 +307,10 @@ def assess_messages(
     system = assemble_system_prompt(
         _ASSESS_PROMPT.format(max_workers=max_workers), golem_md or None, date_line
     )
-    human = f"Research query:\n\n{query}\n\nFindings so far:\n\n{_format_findings(findings)}"
+    human = (
+        f"{_format_query(query, query_context)}\n\n"
+        f"Findings so far:\n\n{_format_findings(findings)}"
+    )
     return [SystemMessage(content=system), HumanMessage(content=human)]
 
 
@@ -304,6 +364,7 @@ def synthesize_messages(
     golem_md: str,
     *,
     target_words: int,
+    query_context: str | None = None,
     date_line: str = "",
 ) -> list[BaseMessage]:
     """Build the synthesize call's messages with the numbered citable set.
@@ -320,6 +381,7 @@ def synthesize_messages(
         golem_md: The per-run golem.md snapshot, or ``""`` when absent.
         target_words: The report length the writing rules ask for, rendered
             with a thousands separator.
+        query_context: On a follow-up, what the query refers to, else ``None``.
         date_line: The run's date line, or ``""`` for none.
 
     Returns:
@@ -335,7 +397,7 @@ def synthesize_messages(
     usable = [finding for finding in findings if finding.status not in CONTENTLESS_STATUSES]
     findings_block = _format_findings(usable) if usable else "(none)"
     human = (
-        f"Research query:\n\n{query}\n\n"
+        f"{_format_query(query, query_context)}\n\n"
         f"Findings:\n\n{findings_block}\n\n"
         f"Numbered sources (cite only these, as [n]):\n\n{_format_numbered_sources(numbered)}\n\n"
         f"Gaps to surface:\n\n{_format_gaps(findings)}"

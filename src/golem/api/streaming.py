@@ -9,6 +9,10 @@ opens a collapsed reasoning block when streamed assistant content contains
 inside it until the end tag arrives, so status text is angle-bracket escaped
 (:func:`escape_status_text`) and streamed content has those tags neutralized
 (:func:`neutralize_reasoning_tags`), whatever a model or engine emits.
+
+A chat client stores status lines and answer as one text and sends both back on
+the next turn, so :func:`final_answer_text`, which takes the answer out again,
+lives here beside the format it reads.
 """
 
 import json
@@ -21,6 +25,17 @@ from golem.api.models import ChatCompletionUsageChunk, CompletionUsage
 from golem.status import StatusEvent
 
 logger = logging.getLogger(__name__)
+
+# Sent between the status lines and the answer (or the failure text), so the
+# answer renders as its own paragraph outside the status blockquote.
+ANSWER_SEPARATOR = "\n\n---\n\n"
+
+# The start of a status line, in both forms format_status_event writes.
+_STATUS_LINE_RE = re.compile(r"> (?:\*\*\[.*?\]\*\*|\*\[thinking\]\*) ")
+
+# A summary line that is only a rule. Followed by blank lines it would read as
+# ANSWER_SEPARATOR, so format_status_event writes the same rule as ``***``.
+_RULE_LINE_RE = re.compile(r"^---$", re.MULTILINE)
 
 # The tags Open WebUI interprets in streamed assistant content: its
 # DEFAULT_REASONING_TAGS and DEFAULT_SOLUTION_TAGS (backend/open_webui/utils/
@@ -119,7 +134,9 @@ def format_status_event(event: StatusEvent) -> str:
     summary and the agent name are both angle-bracket escaped via
     :func:`escape_status_text` for every event type (worker labels are
     model-chosen, so the name is model-derived text too): this is the single
-    point every status line passes through.
+    point every status line passes through. A summary line that is only ``---``
+    is written as ``***``, which renders the same, so
+    :data:`ANSWER_SEPARATOR` never appears inside a status block.
 
     Args:
         event: The status event to format.
@@ -127,13 +144,41 @@ def format_status_event(event: StatusEvent) -> str:
     Returns:
         An SSE ``data:`` line with markdown-formatted content.
     """
-    summary = escape_status_text(event.summary)
+    summary = _RULE_LINE_RE.sub("***", escape_status_text(event.summary))
     agent_name = escape_status_text(event.agent_name)
     if event.event_type == "thinking":
         text = f"> *[thinking]* {summary}\n"
     else:
         text = f"> **[{agent_name}]** {summary}\n"
     return _sse_chunk(text)
+
+
+def final_answer_text(text: str) -> str:
+    """Return the answer from a streamed reply, without its status lines.
+
+    The answer follows the first separator, since :func:`format_status_event`
+    keeps the separator out of the status block. A model that has seen status
+    lines may imitate them, so a further block made up only of status lines and
+    closed by a separator is dropped too. Status-like lines anywhere else belong
+    to the answer and are kept. A chat from before the separator was kept out of
+    status blocks can keep some old thinking text.
+
+    Args:
+        text: An assistant turn as the client stored it.
+
+    Returns:
+        ``text`` unchanged when it does not start with a status line, otherwise
+        the stripped answer, or ``""`` when the run never answered.
+    """
+    if _STATUS_LINE_RE.match(text) is None:
+        return text
+    _status, _separator, answer = text.partition(ANSWER_SEPARATOR)
+    while True:
+        block, separator, rest = answer.partition(ANSWER_SEPARATOR)
+        lines = [line for line in block.splitlines() if line.strip()]
+        if not separator or not all(_STATUS_LINE_RE.match(line) for line in lines):
+            return answer.strip()
+        answer = rest
 
 
 def format_token(token: str) -> str:

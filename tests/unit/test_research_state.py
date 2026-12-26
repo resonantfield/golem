@@ -15,6 +15,9 @@ def test_research_state_keys() -> None:
         "stopped_on_limit",
         "report",
         "carry_forward",
+        "previous_question",
+        "previous_answer",
+        "query_context",
         "correlation_id",
         "status_updates",
     ):
