@@ -221,16 +221,16 @@ class SynthesisSettings(BaseModel):
             report. ``None`` sends no separate cap. Sent only to a supervisor
             backend that declares ``supports_thinking_budget``. Must be below
             ``max_tokens``.
-        target_words: The most words the synthesis prompt allows the report: a
-            ceiling, not a goal. The prompt also limits the report to five
-            sections of 220 words, so values far above 1,400 have little effect.
+        target_words: The report length the synthesis prompt asks the model to
+            aim for: a target, not a ceiling. The prompt also asks for less when
+            the findings are thin.
     """
 
     model_config = ConfigDict(extra="forbid")
 
     max_tokens: int = Field(default=16384, gt=0)
     thinking_budget_tokens: int | None = Field(default=None, gt=0)
-    target_words: int = Field(default=1400, gt=0)
+    target_words: int = Field(default=2000, gt=0)
 
     @model_validator(mode="after")
     def _thinking_budget_below_cap(self) -> Self:

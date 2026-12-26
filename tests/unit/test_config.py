@@ -584,7 +584,7 @@ class TestSynthesisAndDecisionSettings:
         limits = self._limits()
         assert limits.synthesis.max_tokens == 16384
         assert limits.synthesis.thinking_budget_tokens is None
-        assert limits.synthesis.target_words == 1400
+        assert limits.synthesis.target_words == 2000
         assert limits.decision.max_tokens == 8192
         assert limits.decision.thinking_budget_tokens is None
 

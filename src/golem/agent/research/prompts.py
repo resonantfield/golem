@@ -148,23 +148,20 @@ _SYNTHESIZE_PROMPT = (
     "incomplete, and its Uncovered line names what is missing. The subtasks "
     "listed under Gaps to surface returned nothing usable; state those gaps "
     "plainly and do not fill them from your own knowledge.\n\n"
-    # The writing rules below are the wording the 2026-12-24 replays tested
-    # (913 to 1,128 words in three runs); change them only against new replays.
-    "Write for a reader who asked one question and has five minutes.\n"
-    "- At most {target_words} words in total.\n"
-    "- Open with a short answer: two or three sentences that answer the question "
-    "and give your overall judgment of the situation.\n"
-    "- Then at most five sections, each at most 220 words, ordered by how much "
-    "they matter to the question.\n"
-    "- Select. Leave out full lists of names, program details and figures that do "
-    "not change the answer.\n"
-    "- Compare the findings before you write. Where two disagree, use the more "
-    "recent or better sourced one, and mention the disagreement only if it matters "
-    "to the reader.\n"
-    "- Close with what is uncertain: at most five gaps that matter to the reader. "
-    "Never mention tools, failed page loads, error codes or how the research was "
-    "done.\n"
-    "- Plan briefly, then write. Do not draft the report in your reasoning.\n\n"
+    "Write an in-depth report for a curious, intelligent reader who is new to this "
+    "subject.\n\n"
+    "Open with the answer in two or three sentences. Then go as deep as the "
+    "findings support, and explain causes and consequences, not only facts. Make it "
+    "a pleasure to read from start to finish, and easy to leave and come back to. "
+    "Aim for about {target_words} words, and write less when the findings are thin.\n\n"
+    "If the findings hold similar items the reader would want to look up later, "
+    "collect them in one short list named for what it holds.\n\n"
+    "Compare the findings before you write. Where two disagree, use the more recent "
+    "or better sourced one, and mention the disagreement if it matters to the "
+    "reader. Cite each claim once, with the source that supports it best.\n\n"
+    "Say what is still unknown, not how the research was done. Write in the "
+    "language of the question. In English, use American spelling.\n\n"
+    "Plan briefly, then write. Do not draft the report in your reasoning.\n\n"
     "Write the report now."
 )
 
@@ -379,8 +376,8 @@ def synthesize_messages(
         findings: The findings to synthesize the report from.
         numbered: The numbered, deduped source set; the only citable set.
         golem_md: The per-run golem.md snapshot, or ``""`` when absent.
-        target_words: The report length the writing rules ask for, rendered
-            with a thousands separator.
+        target_words: The report length the prompt asks the model to aim for,
+            rendered with a thousands separator.
         query_context: On a follow-up, what the query refers to, else ``None``.
         date_line: The run's date line, or ``""`` for none.
 

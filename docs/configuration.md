@@ -218,7 +218,7 @@ The synthesis call writes the report. `limits.synthesis`:
 |---|---|---|---|
 | `max_tokens` | int | `16384` | Completion cap for a synthesis call and for its citation repair call. It covers thinking plus the report. A report that reaches it is trimmed to its last complete sentence or list item and gets a notice above it (see below). |
 | `thinking_budget_tokens` | int or `null` | `null` | Cap on the thinking alone. When the model reaches it, the backend closes the reasoning and the model starts the report. Must be below `max_tokens`. Sent only when the supervisor backend sets `supports_thinking_budget`; `null` sends no separate cap. |
-| `target_words` | int | `1400` | A ceiling on the report length, stated in the synthesis prompt ("At most 1,400 words in total"). A request to the model, not enforced in code. The prompt also limits the report to five sections of 220 words, so values far above 1,400 have little effect. |
+| `target_words` | int | `2000` | The report length to aim for, stated in the synthesis prompt ("Aim for about 2,000 words"). A target, not a ceiling: it is a request to the model, not enforced in code, and the prompt asks for less when the findings are thin. |
 
 The supervisor's decision calls are decompose and assess. `limits.decision`:
 
@@ -503,7 +503,7 @@ topologies:
       synthesis:
         max_tokens: 16384
         thinking_budget_tokens: null
-        target_words: 1400
+        target_words: 2000
       decision:
         max_tokens: 8192
         thinking_budget_tokens: null

@@ -85,31 +85,34 @@ def test_synthesize_system_prompt_has_status_legend() -> None:
     assert "do not fill them from your own knowledge" in system
 
 
-_WRITING_RULES = """Write for a reader who asked one question and has five minutes.
-- At most 1,400 words in total.
-- Open with a short answer: two or three sentences that answer the question and give your overall judgment of the situation.
-- Then at most five sections, each at most 220 words, ordered by how much they matter to the question.
-- Select. Leave out full lists of names, program details and figures that do not change the answer.
-- Compare the findings before you write. Where two disagree, use the more recent or better sourced one, and mention the disagreement only if it matters to the reader.
-- Close with what is uncertain: at most five gaps that matter to the reader. Never mention tools, failed page loads, error codes or how the research was done.
-- Plan briefly, then write. Do not draft the report in your reasoning.
+_WRITING_RULES = """Write an in-depth report for a curious, intelligent reader who is new to this subject.
 
-Write the report now."""  # noqa: E501 -- the exact wording the replays tested
+Open with the answer in two or three sentences. Then go as deep as the findings support, and explain causes and consequences, not only facts. Make it a pleasure to read from start to finish, and easy to leave and come back to. Aim for about 2,000 words, and write less when the findings are thin.
+
+If the findings hold similar items the reader would want to look up later, collect them in one short list named for what it holds.
+
+Compare the findings before you write. Where two disagree, use the more recent or better sourced one, and mention the disagreement if it matters to the reader. Cite each claim once, with the source that supports it best.
+
+Say what is still unknown, not how the research was done. Write in the language of the question. In English, use American spelling.
+
+Plan briefly, then write. Do not draft the report in your reasoning.
+
+Write the report now."""  # noqa: E501 -- the exact wording
 
 
 def test_synthesize_system_prompt_ends_with_the_exact_writing_rules() -> None:
-    system = _text(synthesize_messages(QUERY, [], [], "", target_words=1400)[0])
+    system = _text(synthesize_messages(QUERY, [], [], "", target_words=2000)[0])
 
     assert system.endswith(_WRITING_RULES)
     # The rest of the prompt is unchanged up to the rules.
-    assert "do not fill them from your own knowledge.\n\nWrite for a reader" in system
+    assert "do not fill them from your own knowledge.\n\nWrite an in-depth report" in system
 
 
 def test_synthesize_target_words_come_from_the_argument() -> None:
     system = _text(synthesize_messages(QUERY, [], [], "", target_words=900)[0])
 
-    assert "- At most 900 words in total." in system
-    assert "1,400" not in system
+    assert "Aim for about 900 words, and" in system
+    assert "2,000" not in system
 
 
 def test_synthesize_prompt_states_what_the_reader_cannot_know() -> None:

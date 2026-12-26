@@ -1279,7 +1279,7 @@ async def test_synthesize_prompt_carries_the_configured_target_words() -> None:
     limits.synthesis.target_words = 2500
     await synthesize(_state(), admission=admission, limits=limits, emitter=_emitter())
     system = admission.calls[0][1][0].content
-    assert "- At most 2,500 words in total." in system
+    assert "Aim for about 2,500 words, and" in system
 
 
 async def test_synthesize_complete_report_records_the_outcome() -> None:
