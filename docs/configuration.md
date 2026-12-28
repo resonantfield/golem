@@ -128,7 +128,7 @@ Each key under `backends` is a free label that topologies use to refer to the ba
 | `supports_structured_output` | bool | `false` | When true, a request that carries a JSON schema also sends it as vLLM's `structured_outputs` field. Only the research worker's finalize call carries one. Golem sends no other structured-output form, so enable this only for vLLM. When false the schema is not sent and the reply goes through a tolerant parser. |
 | `thinking_off_kwargs` | map | `{enable_thinking: false}` | Sent as `chat_template_kwargs` only on the research worker's finalize salvage retry, using the values of whichever backend serves that call. `{}` sends nothing, so the retry runs with the backend's default thinking behavior. |
 | `supports_thinking_budget` | bool | `false` | When true, a research supervisor call that has a thinking budget configured (`limits.synthesis.thinking_budget_tokens`, `limits.decision.thinking_budget_tokens`) sends it as llama.cpp's `reasoning_budget_tokens` and `reasoning_budget_message` request fields. Thinking stays on; the cap only bounds it. Allowed only with `server_type: llama-server`. When false the budget is not sent, and startup logs one warning if a budget is configured for a topology whose supervisor backend lacks the flag. |
-| `max_context_tokens` | int | `8192` | Display only. The status page compares it with the context size the server reports. Golem does not truncate or budget prompts by it. |
+| `max_context_tokens` | int | `8192` | The status page compares it with the context size the server reports. On a research `worker` backend it also decides when a worker is reminded to wrap up: after a call whose prompt filled more than 75 percent of the smallest value among the worker backends. Set it on every worker backend, or the low default makes that reminder come early. Golem does not truncate prompts by it. |
 | `mtp_enabled` | bool | `false` | Placeholder with no function. |
 | `max_predict_tokens` | int | `4096` | Placeholder with no function; never sent. |
 
@@ -189,7 +189,7 @@ The nested `limits` shape. The supervisor and each worker have their own budgets
 | `supervisor.max_total_tokens` | int | required | Tokens summed over the supervisor's calls, checked together with `supervisor.max_llm_calls`. |
 | `worker.max_llm_calls` | int | required | Per worker: the cap on research-loop turns, checked after each round of tool calls. A reminder to wrap up is added when one call remains. The finalize call and its retries are not counted. It also sizes the worker's LangGraph recursion limit (2 x value + 3). |
 | `worker.max_tool_calls` | int | required | Per worker. A turn whose batch of tool calls would cross it is not run; the worker moves on to finalize. |
-| `worker.max_total_tokens` | int | required | Per worker: tokens summed over its loop turns, checked between steps. A reminder to wrap up is added when fewer than 12000 remain. |
+| `worker.max_total_tokens` | int | required | Per worker: tokens summed over its loop turns, checked between steps. A reminder to wrap up is added when fewer than 12000 remain, or less than twice what the previous turn used, or when the previous turn's prompt filled more than 75 percent of the smallest `max_context_tokens` among the worker backends. |
 | `max_workers` | int | required | Subtasks per round. The limit is stated in the decompose and assess prompts, and a longer plan is trimmed to it with a warning. All of a round's subtasks start at once and the admission layer throttles their calls to free slots, so this is not derived from `slots`. |
 | `max_rounds` | int | required | When the completed rounds reach it, the run goes to synthesis as a limit stop. It also sizes the run's LangGraph recursion limit (2 x value + 5). |
 | `max_wall_clock_seconds` | int | required | Sets the run's deadline when the request starts it. The deadline bounds slot waits and ends worker loops between turns, and at each assess step it sends the run to synthesis as a limit stop once it has passed or fewer than 120 seconds remain. Calls already running are not interrupted, and synthesis is exempt (it has its own 120-second slot wait), so the response can arrive after the deadline. |
@@ -197,10 +197,12 @@ The nested `limits` shape. The supervisor and each worker have their own budgets
 | `supervisor_stall_timeout_seconds` | float | `90.0` | Every supervisor call streams, synthesis included. A call is aborted after this many seconds without a new streamed line, and the abort uses one attempt under `max_call_retries`. A call that keeps producing output never trips it. Worker calls do not stream and ignore it. |
 | `worker_turn_max_tokens` | int | `8192` | `max_tokens` sent on every worker loop turn. The finalize call uses `finalize.max_tokens` instead. |
 | `finalize` | mapping | all defaults below | Settings for each worker's finalize call. |
-| `synthesis` | mapping | all defaults below | Caps and length target for the synthesis call. |
+| `synthesis` | mapping | all defaults below | Caps for the synthesis call. |
 | `decision` | mapping | all defaults below | Caps for the decompose and assess calls. |
+| `clarify` | bool | `true` | Whether the supervisor may ask the user one question instead of planning, when the query cannot be planned well without the answer. It never asks on a continuation or twice in a row. Applies to blocking requests too, so turn it off for a client that cannot reply. |
+| `interim_report` | bool | `true` | Whether a streamed run sends a short interim report after the first round, written by the worker model while the supervisor assesses the findings. The run waits for it at most 60 seconds after that assessment. Blocking requests never get one. |
 
-Each worker ends with a finalize call: one call without tools that turns the worker's research transcript into its structured result. `limits.finalize`:
+A worker's own last message becomes its result when it is complete and already follows the JSON shape. Otherwise the worker ends with a finalize call: one call without tools that turns its research transcript into the structured result. `limits.finalize`:
 
 | Field | Type | Default | Effect |
 |---|---|---|---|
@@ -211,6 +213,8 @@ Each worker ends with a finalize call: one call without tools that turns the wor
 | `presence_penalty` | float | `1.0` | Sent on finalize calls only. |
 | `content_floor_chars` | int | `400` | A result whose content is shorter than this is classed as a stub (so is one ending in a colon or a bullet opener, whatever its length). |
 | `salvage_retry` | bool | `true` | When the first attempt produced no answer text, did not follow the JSON shape, or is a stub, make exactly one more finalize call with thinking off, sending the serving backend's `thinking_off_kwargs`. |
+| `accept_valid_draft` | bool | `true` | Use the worker's last message as its result, without a finalize call, when it was not cut off, is JSON of the right shape (bare or in a code fence) and is not a stub by `content_floor_chars`. `false` always makes the finalize call. |
+| `transcript_max_chars` | int | `48000` | Characters of the worker's transcript sent to a finalize call; must be positive. Over it, whole turns (a model message with its tool results) that do not fit are left out, the newest considered first; the subtask is always kept, and the newest turn is kept with its longest tool results shortened. The default suits a 32K-token context window; raise it for a larger one, at about 4 characters per token. |
 
 The synthesis call writes the report. `limits.synthesis`:
 
@@ -218,7 +222,6 @@ The synthesis call writes the report. `limits.synthesis`:
 |---|---|---|---|
 | `max_tokens` | int | `16384` | Completion cap for a synthesis call and for its citation repair call. It covers thinking plus the report. A report that reaches it is trimmed to its last complete sentence or list item and gets a notice above it (see below). |
 | `thinking_budget_tokens` | int or `null` | `null` | Cap on the thinking alone. When the model reaches it, the backend closes the reasoning and the model starts the report. Must be below `max_tokens`. Sent only when the supervisor backend sets `supports_thinking_budget`; `null` sends no separate cap. |
-| `target_words` | int | `2000` | The report length to aim for, stated in the synthesis prompt ("Aim for about 2,000 words"). A target, not a ceiling: it is a request to the model, not enforced in code, and the prompt asks for less when the findings are thin. |
 
 The supervisor's decision calls are decompose and assess. `limits.decision`:
 
@@ -322,11 +325,11 @@ curl -s http://localhost:8100/v1/chat/completions \
 | Manifest entry | Tag | Configured by |
 |---|---|---|
 | `golem.tools.datetime_tool.DatetimeTool` | `utility` | nothing |
-| `golem.tools.calculator.CalculatorTool` | `utility` | nothing |
+| `golem.tools.calculator.CalculatorTool` | `utility`, `research` | nothing |
 | `golem.tools.web_search.WebSearchTool` | `research` | `SEARXNG_URL` |
 | `golem.tools.fetch_webpage.FetchWebpageTool` | `research` | `BROWSERLESS_URL`, `BROWSERLESS_TOKEN` |
 
-`web_search` requests results with `format=json`, so the SearXNG instance must allow JSON output. To write your own tool, see "Adding tools" in the [README](../README.md).
+`web_search` requests results with `format=json`, so the SearXNG instance must allow JSON output. A search with `category: science` also sends `categories=science`, which needs at least one science engine enabled in SearXNG. Golem runs one such search at a time, because SearXNG suspends the science engines quickly under load. To write your own tool, see "Adding tools" in the [README](../README.md).
 
 ## golem.md project context
 
@@ -355,7 +358,7 @@ These settings load, and the status page lists them with their values (defaults 
 | `topologies.<name>.limits.max_wall_clock_seconds` (Quick) | the topology's settings line | Placeholder; Quick sets no deadline. Research enforces its own `max_wall_clock_seconds`. |
 | `topologies.<name>.limits.supervisor.max_tool_calls` (research) | the topology's settings line | Required by the schema but not read, because the supervisor has no tools. |
 
-Two backend fields are display only: `capabilities`, of which the status page reads only whether `vision` is listed, and `max_context_tokens`, which it compares with the server's reported context size.
+One backend field is display only: `capabilities`, of which the status page reads only whether `vision` is listed.
 
 ## Values that are not configurable
 
@@ -364,10 +367,11 @@ These values are fixed in code; no setting changes them.
 | Value | Fixed at |
 |---|---|
 | Supervisor repair generation cap | 3072 tokens for a decompose or assess repair. The other supervisor caps are `limits.decision.max_tokens` and `limits.synthesis.max_tokens`. |
+| Interim report generation cap, and how long the run waits for it after assess | 4096 tokens, 60 seconds |
 | Supervisor sampling temperature | 0.7, and 0.0 for repair calls |
 | Remaining wall clock below which assess stops starting rounds | 120 seconds |
 | Slot wait for synthesis, which is deadline-exempt | 120 seconds |
-| Worker wrap-up reminder | when one LLM call or fewer than 12000 tokens remain |
+| Worker wrap-up reminder | when one LLM call remains, or fewer tokens than the larger of 12000 and twice what the previous turn used, or after a prompt over 75 percent of the smallest worker `max_context_tokens` |
 | Transport attempts per finalize call | 2 |
 | Backend stall detection | busy with no token progress for 60 seconds |
 | Tool request timeouts | `web_search` 15 seconds, `fetch_webpage` 30 seconds |
@@ -500,13 +504,16 @@ topologies:
         presence_penalty: 1.0
         content_floor_chars: 400
         salvage_retry: true
+        accept_valid_draft: true
+        transcript_max_chars: 48000
       synthesis:
         max_tokens: 16384
         thinking_budget_tokens: null
-        target_words: 2000
       decision:
         max_tokens: 8192
         thinking_budget_tokens: null
+      clarify: true
+      interim_report: true
 
 tools_manifest:
   - "golem.tools.datetime_tool.DatetimeTool"

@@ -15,6 +15,7 @@ from pydantic import (
     ConfigDict,
     Field,
     HttpUrl,
+    StringConstraints,
     TypeAdapter,
     field_validator,
     model_validator,
@@ -38,6 +39,8 @@ class Source(BaseModel):
         origin: How the URL was obtained. Defaults to ``UNKNOWN`` so existing
             construction sites and any checkpointed state written before the
             field existed keep working.
+        ref: The page's source number within the worker that read it (the ``3``
+            in ``[S3]``), or ``None`` when that run does not number its pages.
     """
 
     model_config = ConfigDict(frozen=True)
@@ -45,6 +48,7 @@ class Source(BaseModel):
     url: str
     title: str | None = None
     origin: SourceOrigin = SourceOrigin.UNKNOWN
+    ref: int | None = None
 
     @field_validator("url", mode="before")
     @classmethod
@@ -128,7 +132,8 @@ class Finding(BaseModel):
     Args:
         subtask_id: Graph-assigned UUID7 tying this finding back to its subtask.
         subtask: The objective the worker was given.
-        content: The worker's summarized answer; empty for EMPTY and ERRORED.
+        content: The worker's answer, with its own ``[S#]`` source numbers as it
+            wrote them; empty for EMPTY and ERRORED.
         sources: The pages the worker fetched and may be cited from.
         status: How completely the subtask was covered.
         uncovered: Angles the worker could not close, fuel for a next round.
@@ -243,6 +248,18 @@ class DirectAnswer(BaseModel):
     answer: str
 
 
+class ClarifyingQuestion(BaseModel):
+    """Decompose decision: ask the user one question before planning.
+
+    Args:
+        kind: Discriminator literal, always ``"clarify"``.
+        question: The question, not blank.
+    """
+
+    kind: Literal["clarify"] = "clarify"
+    question: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
+
+
 class ResearchPlan(BaseModel):
     """Decompose decision: research the query via a set of subtasks.
 
@@ -266,6 +283,11 @@ class ResearchPlan(BaseModel):
 
 type ResearchDecision = Annotated[DirectAnswer | ResearchPlan, Field(discriminator="kind")]
 """The supervisor's decompose decision: answer directly or plan a research round."""
+
+type ClarifiableDecision = Annotated[
+    DirectAnswer | ResearchPlan | ClarifyingQuestion, Field(discriminator="kind")
+]
+"""The decompose decision when the supervisor may also ask the user a question."""
 
 
 class ContinueResearch(BaseModel):

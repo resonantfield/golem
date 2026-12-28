@@ -70,6 +70,9 @@ class ResearchState(TypedDict):
             reads both, and their links count as the user's for the workers.
         previous_answer: On a follow-up, the answer that question received,
             without its status lines and limited in length; else ``None``.
+        interim_requested: Whether to send an interim report after the first
+            round. Set for a streaming request when ``limits.interim_report`` is
+            on. The interim report itself is only streamed, never kept in state.
         query_context: On a follow-up that led to research, the first plan's
             ``background``, which tells assess and synthesize what the query
             refers to; else ``None``. Separate from ``plan``, which assess
@@ -99,6 +102,7 @@ class ResearchState(TypedDict):
     carry_forward: str | None
     previous_question: str | None
     previous_answer: str | None
+    interim_requested: bool
     query_context: str | None
     correlation_id: str
     golem_md: str

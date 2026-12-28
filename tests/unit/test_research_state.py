@@ -17,6 +17,7 @@ def test_research_state_keys() -> None:
         "carry_forward",
         "previous_question",
         "previous_answer",
+        "interim_requested",
         "query_context",
         "correlation_id",
         "status_updates",

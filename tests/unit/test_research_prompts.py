@@ -53,7 +53,7 @@ def test_synthesize_findings_block_excludes_contentless() -> None:
         _finding("gamma", FindingStatus.ERRORED),
         _finding("delta", FindingStatus.PARTIAL, content="delta prose"),
     ]
-    human = _text(synthesize_messages(QUERY, findings, [], "", target_words=1400)[-1])
+    human = _text(synthesize_messages(QUERY, findings, [], "")[-1])
     findings_block, gaps_block = _blocks(human)
 
     assert "Finding 1 [status: ok] for subtask: alpha" in findings_block
@@ -69,7 +69,7 @@ def test_synthesize_all_contentless_renders_none() -> None:
         _finding("alpha", FindingStatus.EMPTY),
         _finding("beta", FindingStatus.ERRORED),
     ]
-    human = _text(synthesize_messages(QUERY, findings, [], "", target_words=1400)[-1])
+    human = _text(synthesize_messages(QUERY, findings, [], "")[-1])
     findings_block, gaps_block = _blocks(human)
 
     assert findings_block.strip() == "(none)"
@@ -78,56 +78,11 @@ def test_synthesize_all_contentless_renders_none() -> None:
 
 
 def test_synthesize_system_prompt_has_status_legend() -> None:
-    system = _text(synthesize_messages(QUERY, [], [], "", target_words=1400)[0])
+    system = _text(synthesize_messages(QUERY, [], [], "")[0])
 
     assert "ok" in system and "partial" in system
     assert "Gaps to surface" in system
     assert "do not fill them from your own knowledge" in system
-
-
-_WRITING_RULES = """Write an in-depth report for a curious, intelligent reader who is new to this subject.
-
-Open with the answer in two or three sentences. Then go as deep as the findings support, and explain causes and consequences, not only facts. Make it a pleasure to read from start to finish, and easy to leave and come back to. Aim for about 2,000 words, and write less when the findings are thin.
-
-If the findings hold similar items the reader would want to look up later, collect them in one short list named for what it holds.
-
-Compare the findings before you write. Where two disagree, use the more recent or better sourced one, and mention the disagreement if it matters to the reader. Cite each claim once, with the source that supports it best.
-
-Say what is still unknown, not how the research was done. Write in the language of the question. In English, use American spelling.
-
-Plan briefly, then write. Do not draft the report in your reasoning.
-
-Write the report now."""  # noqa: E501 -- the exact wording
-
-
-def test_synthesize_system_prompt_ends_with_the_exact_writing_rules() -> None:
-    system = _text(synthesize_messages(QUERY, [], [], "", target_words=2000)[0])
-
-    assert system.endswith(_WRITING_RULES)
-    # The rest of the prompt is unchanged up to the rules.
-    assert "do not fill them from your own knowledge.\n\nWrite an in-depth report" in system
-
-
-def test_synthesize_target_words_come_from_the_argument() -> None:
-    system = _text(synthesize_messages(QUERY, [], [], "", target_words=900)[0])
-
-    assert "Aim for about 900 words, and" in system
-    assert "2,000" not in system
-
-
-def test_synthesize_prompt_states_what_the_reader_cannot_know() -> None:
-    system = _text(synthesize_messages(QUERY, [], [], "", target_words=1400)[0])
-
-    assert (
-        "State in the report what the reader still cannot know, rather than papering "
-        "over it. Do not list pages, outlets or official sites that were not read. "
-        "If no sources were gathered, say so"
-    ) in system
-    # The old wording asked for the reasons, which invited fetch-failure detail.
-    assert "what could not be determined and why" not in system
-    # The Gaps to surface input is unchanged.
-    human = _text(synthesize_messages(QUERY, [], [], "", target_words=1400)[-1])
-    assert "Gaps to surface" in human
 
 
 def test_decompose_prompt_tells_the_planner_what_a_worker_sees() -> None:

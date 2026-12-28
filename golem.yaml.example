@@ -51,6 +51,8 @@ backends:
     # List `vision` only if the server accepts images.
     capabilities: [text, vision, reasoning]
     server_type: vllm
+    # On a worker backend this also times the reminder to wrap up: it comes once
+    # a worker's prompt fills three quarters of the window.
     max_context_tokens: 32768
     # null: vLLM's reasoning parser returns reasoning in its own field, which
     # Golem reads without this setting.
@@ -115,7 +117,8 @@ topologies:
       # The worker finalize call: sampling matched to Qwen3 thinking mode, a
       # completion cap that reasoning tokens also count against, and one
       # salvage retry with thinking off when attempt 1 produced no usable
-      # content (reasoning_only) or a stub.
+      # content (reasoning_only) or a stub. It runs only when a worker's own
+      # draft cannot be used as it is (accept_valid_draft).
       finalize:
         max_tokens: 8192
         temperature: 0.7
@@ -124,26 +127,38 @@ topologies:
         presence_penalty: 1.0        # Qwen3 thinking-mode guidance against repetition
         content_floor_chars: 400     # below this an OK-shaped result is a stub
         salvage_retry: true
+        # Use a complete draft that already follows the JSON shape as the
+        # finding, without a finalize call that would rewrite it.
+        accept_valid_draft: true
+        # Characters of the worker's transcript a finalize call is given; the
+        # oldest turns go first. 48000 suits a 32K-token context, so raise it for
+        # a larger one (about 4 characters per token).
+        transcript_max_chars: 48000
       # The synthesis call (and its citation repair). max_tokens covers thinking
       # plus the report. thinking_budget_tokens caps the thinking alone, so a
       # long reasoning trace cannot leave the report cut off or empty; it must
       # be below max_tokens and is sent only when the supervisor backend sets
-      # supports_thinking_budget (null: no separate cap). target_words is the
-      # length the prompt asks the report to aim for: a target, not a ceiling,
-      # and less when the findings are thin. A report that still reaches
-      # max_tokens is trimmed to its last full sentence and marked as cut.
+      # supports_thinking_budget (null: no separate cap). A report that still
+      # reaches max_tokens is trimmed to its last full sentence and marked as
+      # cut.
       synthesis:
         max_tokens: 16384
         thinking_budget_tokens: null
-        target_words: 2000
       # The decompose and assess calls, same meaning. Their JSON repair call
       # keeps a fixed 3072-token cap and sends at most half of it as budget.
       decision:
         max_tokens: 8192
         thinking_budget_tokens: null
+      # Let the supervisor ask the user one question before planning, when the
+      # query cannot be planned well without the answer.
+      clarify: true
+      # In streamed runs, send a short interim report after the first round,
+      # written by the worker model while the supervisor assesses the findings.
+      interim_report: true
 
 # Tool classes to register, by dotted path. Quick offers every registered tool;
-# research workers get the research-tagged ones (web_search, fetch_webpage).
+# research workers get the research-tagged ones (calculator, web_search,
+# fetch_webpage).
 tools_manifest:
   - "golem.tools.datetime_tool.DatetimeTool"
   - "golem.tools.calculator.CalculatorTool"

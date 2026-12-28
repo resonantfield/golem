@@ -38,8 +38,9 @@ FINALIZE_SYSTEM_PROMPT = (
     "calls, no prose outside the object. It must match this schema:\n\n"
     "{schema}\n\n"
     "{draft_guidance}\n\n"
-    "content is prose: one or more paragraphs in a single JSON string, with "
-    "no markdown headings, lists, tables, or line breaks. List genuinely "
+    "content is prose: one continuous paragraph in a single JSON string, with "
+    "no markdown headings, lists, tables, or line breaks. Keep every [S#] marker "
+    "with the claim it follows. List genuinely "
     "uncovered aspects in uncovered; use an empty list if none. Do not invent "
     "content or gaps."
 )

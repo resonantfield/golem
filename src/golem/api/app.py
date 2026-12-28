@@ -18,6 +18,7 @@ from pydantic import ValidationError
 
 from golem import tracing
 from golem.agent.prompts import current_date_line, resolve_golem_md
+from golem.agent.research.conversation import previous_exchange
 from golem.agent.research.graph import parse_continuation, research_recursion_limit
 from golem.agent.state import BudgetUsage
 from golem.api.dependencies import get_graph, setup_dependencies, teardown_dependencies
@@ -55,10 +56,10 @@ from golem.api.run_trace import (
 )
 from golem.api.status_page import TracingStatus, render_status_page
 from golem.api.streaming import (
-    ANSWER_SEPARATOR,
     CompletionEnvelope,
     final_answer_text,
     format_done,
+    format_interim_report,
     format_status_event,
     format_token,
     format_usage_chunk,
@@ -532,7 +533,12 @@ def create_app(config: GolemConfig | None = None) -> FastAPI:
         if topology.builder == "research" and isinstance(topology.limits, ResearchLimits):
             golem_md = resolve_golem_md(cfg.project_context_file)
             initial_state = _seed_research_state(
-                messages, topology.limits, correlation_id, golem_md, date_line
+                messages,
+                topology.limits,
+                correlation_id,
+                golem_md,
+                date_line,
+                stream=body.stream,
             )
             recursion_limit = research_recursion_limit(topology.limits)
         else:
@@ -704,45 +710,14 @@ def _limit_text(text: str, max_chars: int) -> str:
     return text[: cut if cut > 0 else max_chars]
 
 
-def _previous_exchange(messages: Sequence[BaseMessage]) -> tuple[str, str] | None:
-    """Return the question and answer that came before the latest user turn.
-
-    The answer is the latest assistant turn before the latest user turn, and the
-    question is the user turn before that. A run that never answered left no
-    assistant turn (see ``_convert_message``), so the exchange before it is
-    found instead.
-
-    Args:
-        messages: The converted request messages (the conversation history).
-
-    Returns:
-        The question and the answer, each limited in length, or ``None`` when
-        there is no such pair or one of the two has no text.
-    """
-    turns = [m for m in messages if isinstance(m, HumanMessage | AIMessage)]
-    while turns and not isinstance(turns.pop(), HumanMessage):
-        pass
-    while turns and not isinstance(turns[-1], AIMessage):
-        turns.pop()
-    if not turns:
-        return None
-    # ``.text`` reads only the text parts of a turn that also carries images.
-    answer = str(turns[-1].text)
-    question = next((str(m.text) for m in reversed(turns) if isinstance(m, HumanMessage)), "")
-    if not question.strip() or not answer.strip():
-        return None
-    return (
-        _limit_text(question, _PREVIOUS_QUESTION_MAX_CHARS),
-        _limit_text(answer, _PREVIOUS_ANSWER_MAX_CHARS),
-    )
-
-
 def _seed_research_state(
     messages: list[BaseMessage],
     limits: ResearchLimits,
     correlation_id: str,
     golem_md: str,
     date_line: str = "",
+    *,
+    stream: bool = False,
 ) -> dict[str, Any]:
     """Seed the initial ``ResearchState`` for a research run.
 
@@ -766,6 +741,8 @@ def _seed_research_state(
         correlation_id: The request's correlation id.
         golem_md: The resolved golem.md snapshot for this run.
         date_line: The request's date line, or ``""`` for none.
+        stream: Whether the reply is streamed. Only a streamed run can send an
+            interim report.
 
     Returns:
         A fully populated ``ResearchState`` as a plain dict.
@@ -778,8 +755,12 @@ def _seed_research_state(
         exchange = None
     else:
         seeded_messages = messages
-        exchange = _previous_exchange(messages)
-    previous_question, previous_answer = exchange if exchange is not None else (None, None)
+        exchange = previous_exchange(messages)
+    previous_question: str | None = None
+    previous_answer: str | None = None
+    if exchange is not None:
+        previous_question = _limit_text(exchange[0], _PREVIOUS_QUESTION_MAX_CHARS)
+        previous_answer = _limit_text(exchange[1], _PREVIOUS_ANSWER_MAX_CHARS)
     return {
         "messages": seeded_messages,
         "findings": [],
@@ -795,6 +776,7 @@ def _seed_research_state(
         "carry_forward": carry_forward,
         "previous_question": previous_question,
         "previous_answer": previous_answer,
+        "interim_requested": stream and limits.interim_report,
         "query_context": None,
         "correlation_id": correlation_id,
         "golem_md": golem_md,
@@ -868,11 +850,10 @@ async def _stream_graph(
     """Drive the graph and yield SSE chunks in real time.
 
     Status events emitted by nodes through the LangGraph custom stream are
-    formatted as visible markdown and yielded as they occur. Once the graph
-    completes, a separator is emitted (when any status was shown) so the
-    final answer renders as its own paragraph outside the status blockquote,
-    followed by the final assistant message, the usage chunk when requested,
-    and the terminal sentinel. A run that raises ends the same way, with a
+    sent as reasoning text as they occur, except an interim report, which is
+    sent as answer text. Once the graph completes, the final assistant message
+    follows as answer text, then the usage chunk when requested, and the
+    terminal sentinel. A run that raises ends the same way, with a
     fixed failure text (see :mod:`golem.api.failures`) in place of the answer;
     nothing is re-raised.
 
@@ -900,7 +881,6 @@ async def _stream_graph(
         "Starting stream",
         extra={"correlation_id": correlation_id, "thread_id": thread_id},
     )
-    saw_status = False
     last_visible: tuple[str, str, str] | None = None
     # Torn down in a finally rather than after the loop, so an early client
     # disconnect (which closes this generator with GeneratorExit, not an
@@ -922,8 +902,10 @@ async def _stream_graph(
                     yield _SSE_KEEPALIVE
                     continue
                 last_visible = key
-                saw_status = True
-                yield format_status_event(event)
+                if event.event_type == "interim_report":
+                    yield format_interim_report(event.summary)
+                else:
+                    yield format_status_event(event)
         snapshot = await graph.aget_state(config)
         if tracing.is_active():
             tracing.annotate(
@@ -932,8 +914,6 @@ async def _stream_graph(
         final = snapshot.values["messages"][-1]
         content: str = final.content if hasattr(final, "content") else ""
         if content:
-            if saw_status:
-                yield format_token(ANSWER_SEPARATOR)
             yield format_token(content)
     except (asyncio.CancelledError, GeneratorExit):
         # A client disconnect ends this generator early: by cancellation of the
@@ -954,10 +934,7 @@ async def _stream_graph(
         tracing.record_exception(exc, scope=tracing.REQUEST_SCOPE)
         failure = classify_failure(exc)
         mark_failure_on_root(failure)
-        # A fixed text in place of the answer, sent the way an answer is: after
-        # the separator when status lines were shown, through format_token.
-        if saw_status:
-            yield format_token(ANSWER_SEPARATOR)
+        # A fixed text in place of the answer, sent the way an answer is.
         yield format_token(failure_chat_text(failure, correlation_id))
     finally:
         # Logged here, not after the finally: a client disconnect cancels this

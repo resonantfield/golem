@@ -9,7 +9,8 @@ is prepended as project context via :func:`assemble_system_prompt`, followed by
 the run's date line.
 
 Synthesis is cited: the prompt receives a numbered source set built from the
-findings and is instructed to cite inline as ``[n]`` drawn only from it, surface
+findings, whose claims already carry its numbers, and is instructed to cite
+inline as ``[n]`` drawn only from it, surface
 remaining gaps, and leave the source list to the system (which appends it
 deterministically). The deduping, the used/referenced split, and the integrity
 guard live in :mod:`golem.agent.research.citations`.
@@ -18,7 +19,11 @@ guard live in :mod:`golem.agent.research.citations`.
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, SystemMessage
 
 from golem.agent.prompts import assemble_system_prompt
-from golem.agent.research.citations import NumberedSource
+from golem.agent.research.citations import (
+    NumberedSource,
+    apply_source_numbers,
+    build_numbered_sources,
+)
 from golem.agent.research.models import CONTENTLESS_STATUSES, Finding, FindingStatus
 
 # The worker-visibility sentences, the background paragraph and the background
@@ -52,6 +57,7 @@ _DECOMPOSE_PROMPT = (
     "query is about. State anything the query takes for granted as the user's "
     "claim, not as fact. Copy names exactly as the user wrote them: do not add "
     "first names, titles or other details from memory.\n\n"
+    "{clarify_rule}"
     "Respond with ONE JSON object and nothing else.\n\n"
     "To answer directly:\n"
     '{{"kind": "answer", "answer": "<your complete answer>"}}\n\n'
@@ -60,7 +66,31 @@ _DECOMPOSE_PROMPT = (
     '"background": "<two to four sentences for every worker>", '
     '"subtasks": [{{"label": "...", "objective": "...", "scope": "...", '
     '"output_format": "...", "source_hints": "..."}}]}}\n\n'
+    "{clarify_example}"
     "No prose, no code fence, nothing outside the JSON object."
+)
+
+# The two parts that let the planner ask the user a question. Both are left out
+# when it may not, which leaves the prompt exactly as it was without them.
+_CLARIFY_RULE = (
+    "You may instead ask the user one question, but ONLY when the query cannot be "
+    "planned well without the answer: different likely answers would send the "
+    "research in different directions, and neither the query nor the conversation "
+    "settles it. Typical cases are a missing budget, place or purpose for a "
+    "purchase, or a name that could mean two different things. Do not ask about "
+    "anything research can find out, about the length or format of the report, or "
+    "to be polite. If a sensible assumption exists, plan with it and state it in "
+    "background. When in doubt, research. Keep the question to one or two short "
+    "sentences.\n\n"
+)
+_CLARIFY_EXAMPLE = 'To ask the user:\n{"kind": "clarify", "question": "<your question>"}\n\n'
+
+# Appended to the decompose system prompt when the user has just answered a
+# clarifying question.
+_DECOMPOSE_CLARIFIED_NOTE = (
+    "\n\nThe user has answered your question. Plan the research now. If the reply "
+    "leaves the choice to you, make a sensible assumption and state it in "
+    "background. If the reply asks something else entirely, follow the reply."
 )
 
 # Appended to the decompose system prompt on a continuation, when the prior run
@@ -136,10 +166,13 @@ _SYNTHESIZE_PROMPT = (
     "in the list, and use each number exactly as given. Do not invent citation "
     "numbers and do not cite a number that is not in the list. Do not write your "
     "own bibliography, footnotes, or source list at the end: the system appends "
-    "the numbered source list for you, so just cite inline as you write.\n\n"
+    "the numbered source list for you, so just cite inline as you write. The "
+    "findings already carry [n] after the claims they support. Keep each number "
+    "with its claim, and do not move a number to a claim that does not carry "
+    "it.\n\n"
     "Surface the gaps plainly. The gaps section below lists the angles your "
     "workers could not cover and the subtasks that came back empty or errored. "
-    "State in the report what the reader still cannot know, rather than "
+    "State in the report what remains unknown about the subject, rather than "
     "papering over it. Do not list pages, outlets or official sites that were "
     "not read. If no sources were gathered, say so and write the best "
     "report you can from the findings without inline citations.\n\n"
@@ -150,19 +183,42 @@ _SYNTHESIZE_PROMPT = (
     "plainly and do not fill them from your own knowledge.\n\n"
     "Write an in-depth report for a curious, intelligent reader who is new to this "
     "subject.\n\n"
-    "Open with the answer in two or three sentences. Then go as deep as the "
-    "findings support, and explain causes and consequences, not only facts. Make it "
-    "a pleasure to read from start to finish, and easy to leave and come back to. "
-    "Aim for about {target_words} words, and write less when the findings are thin.\n\n"
-    "If the findings hold similar items the reader would want to look up later, "
-    "collect them in one short list named for what it holds.\n\n"
+    "You are the editor, not a transcriber. The findings hold several times more "
+    "than the reader wants. Decide which few ideas answer the question, build the "
+    "report around them, and leave the rest out. Do not give each finding its own "
+    "section. Say each thing once. Let the question decide the length: go deep "
+    "where depth helps the reader understand, and stop when nothing important is "
+    "missing. The reader should want to finish it in one sitting.\n\n"
+    'Begin with the heading "## Summary" and answer the question there in two or '
+    "three sentences. When the question asks what to choose, name your choices. "
+    'Next, under the heading "## In this report", list the sections in plain text, '
+    "with one short line each on what the reader will learn there. Give every "
+    "section a ## heading.\n\n"
+    "Explain causes and consequences, not only facts, in the order a newcomer "
+    "needs them. Write mostly in short paragraphs, and start a new one with each "
+    "new thought. A numbered list suits a series of separate reasons or steps. If "
+    "the report needs terms a newcomer may not know, explain each one where it "
+    "first appears and collect them in a short table near the end. If the findings "
+    "hold similar items the reader would want to look up later, collect them in one "
+    "short list or table named for what it holds.\n\n"
     "Compare the findings before you write. Where two disagree, use the more recent "
     "or better sourced one, and mention the disagreement if it matters to the "
     "reader. Cite each claim once, with the source that supports it best.\n\n"
-    "Say what is still unknown, not how the research was done. Write in the "
-    "language of the question. In English, use American spelling.\n\n"
+    "End with what is still unknown about the subject itself. Leave out how the "
+    "research was done, including pages or files that could not be read. Write in "
+    "the language of the question. In English, use American spelling, also where "
+    "the findings do not.\n\n"
     "Plan briefly, then write. Do not draft the report in your reasoning.\n\n"
     "Write the report now."
+)
+
+_INTERIM_PROMPT = (
+    "Write a short interim report for a user who is waiting for the full one. Use "
+    "only the findings below. Start with one short paragraph that gives the most "
+    "likely answer so far. Then list up to five of the most useful facts as plain "
+    "bullet points. If something important is still open, say so in one sentence. "
+    "No headings, no bold labels, no source numbers. Write in the language of the "
+    "question. In English, use American spelling."
 )
 
 # Fed back to the supervisor when the integrity guard finds citations that do not
@@ -176,11 +232,13 @@ _SYNTHESIZE_REPAIR_INSTRUCTION = (
 )
 
 
-def _format_findings(findings: list[Finding]) -> str:
+def _format_findings(findings: list[Finding], numbered: list[NumberedSource]) -> str:
     """Render the accumulated findings as a numbered, status-tagged digest.
 
     Args:
         findings: The findings gathered so far.
+        numbered: The numbered source set, whose numbers replace the workers'
+            own ``[S#]`` markers.
 
     Returns:
         A plain-text block, one entry per finding, carrying its status, the
@@ -194,10 +252,11 @@ def _format_findings(findings: list[Finding]) -> str:
     for index, finding in enumerate(findings, start=1):
         lines = [
             f"Finding {index} [status: {finding.status.value}] for subtask: {finding.subtask}",
-            finding.content or "(no content)",
+            apply_source_numbers(finding.content, finding, numbered) or "(no content)",
         ]
         if finding.uncovered:
-            lines.append("Uncovered: " + "; ".join(finding.uncovered))
+            gaps = "; ".join(finding.uncovered)
+            lines.append("Uncovered: " + apply_source_numbers(gaps, finding, numbered))
         blocks.append("\n".join(lines))
     return "\n\n".join(blocks)
 
@@ -229,6 +288,8 @@ def decompose_messages(
     previous_question: str | None = None,
     previous_answer: str | None = None,
     date_line: str = "",
+    may_clarify: bool = False,
+    clarified: bool = False,
 ) -> list[BaseMessage]:
     """Build the decompose call's messages.
 
@@ -250,17 +311,25 @@ def decompose_messages(
         previous_answer: The answer it received, else ``None``. Never set
             together with ``carry_forward``.
         date_line: The run's date line, or ``""`` for none.
+        may_clarify: Whether to offer the planner the clarifying question.
+        clarified: Whether the query includes the user's answer to one.
 
     Returns:
         A system message (golem.md plus the decompose instructions) and a human
         message carrying the query, plus the prior report on a continuation or
         the previous exchange on a follow-up.
     """
-    prompt = _DECOMPOSE_PROMPT.format(max_workers=max_workers)
+    prompt = _DECOMPOSE_PROMPT.format(
+        max_workers=max_workers,
+        clarify_rule=_CLARIFY_RULE if may_clarify else "",
+        clarify_example=_CLARIFY_EXAMPLE if may_clarify else "",
+    )
     if carry_forward:
         prompt += _DECOMPOSE_CONTINUATION_NOTE
     elif previous_answer:
         prompt += _DECOMPOSE_FOLLOW_UP_NOTE
+    if clarified:
+        prompt += _DECOMPOSE_CLARIFIED_NOTE
     system = assemble_system_prompt(prompt, golem_md or None, date_line)
     if carry_forward:
         human = (
@@ -306,9 +375,40 @@ def assess_messages(
     )
     human = (
         f"{_format_query(query, query_context)}\n\n"
-        f"Findings so far:\n\n{_format_findings(findings)}"
+        f"Findings so far:\n\n"
+        f"{_format_findings(findings, build_numbered_sources(findings))}"
     )
     return [SystemMessage(content=system), HumanMessage(content=human)]
+
+
+def interim_messages(
+    query: str,
+    findings: list[Finding],
+    *,
+    query_context: str | None = None,
+    date_line: str = "",
+) -> list[BaseMessage]:
+    """Build the interim report call's messages.
+
+    Args:
+        query: The user's research query.
+        findings: The first round's findings.
+        query_context: On a follow-up, what the query refers to, else ``None``.
+        date_line: The run's date line, or ``""`` for none.
+
+    Returns:
+        A system message (without golem.md) and a human message carrying the
+        query and the findings, both as the assess call shows them.
+    """
+    human = (
+        f"{_format_query(query, query_context)}\n\n"
+        f"Findings so far:\n\n"
+        f"{_format_findings(findings, build_numbered_sources(findings))}"
+    )
+    return [
+        SystemMessage(content=assemble_system_prompt(_INTERIM_PROMPT, None, date_line)),
+        HumanMessage(content=human),
+    ]
 
 
 def _format_numbered_sources(numbered: list[NumberedSource]) -> str:
@@ -330,7 +430,7 @@ def _format_numbered_sources(numbered: list[NumberedSource]) -> str:
     return "\n".join(lines)
 
 
-def _format_gaps(findings: list[Finding]) -> str:
+def _format_gaps(findings: list[Finding], numbered: list[NumberedSource]) -> str:
     """Render the remaining gaps to surface in the report.
 
     Collects every finding's uncovered angles and the subtasks that came back
@@ -339,6 +439,7 @@ def _format_gaps(findings: list[Finding]) -> str:
 
     Args:
         findings: The findings to read gaps from.
+        numbered: The numbered source set, for any ``[S#]`` marker in a gap.
 
     Returns:
         A plain-text gaps digest, or a notice that no gaps were flagged.
@@ -348,7 +449,8 @@ def _format_gaps(findings: list[Finding]) -> str:
         if finding.status in (FindingStatus.EMPTY, FindingStatus.ERRORED):
             lines.append(f"- Subtask came back {finding.status.value}: {finding.subtask}")
         for angle in finding.uncovered:
-            lines.append(f"- Uncovered for '{finding.subtask}': {angle}")
+            gap = apply_source_numbers(angle, finding, numbered)
+            lines.append(f"- Uncovered for '{finding.subtask}': {gap}")
     if not lines:
         return "(no gaps flagged)"
     return "\n".join(lines)
@@ -360,7 +462,6 @@ def synthesize_messages(
     numbered: list[NumberedSource],
     golem_md: str,
     *,
-    target_words: int,
     query_context: str | None = None,
     date_line: str = "",
 ) -> list[BaseMessage]:
@@ -376,8 +477,6 @@ def synthesize_messages(
         findings: The findings to synthesize the report from.
         numbered: The numbered, deduped source set; the only citable set.
         golem_md: The per-run golem.md snapshot, or ``""`` when absent.
-        target_words: The report length the prompt asks the model to aim for,
-            rendered with a thousands separator.
         query_context: On a follow-up, what the query refers to, else ``None``.
         date_line: The run's date line, or ``""`` for none.
 
@@ -386,18 +485,14 @@ def synthesize_messages(
         message carrying the query, the usable findings digest, the numbered
         sources, and the gaps to surface.
     """
-    system = assemble_system_prompt(
-        _SYNTHESIZE_PROMPT.format(target_words=f"{target_words:,}"),
-        golem_md or None,
-        date_line,
-    )
+    system = assemble_system_prompt(_SYNTHESIZE_PROMPT, golem_md or None, date_line)
     usable = [finding for finding in findings if finding.status not in CONTENTLESS_STATUSES]
-    findings_block = _format_findings(usable) if usable else "(none)"
+    findings_block = _format_findings(usable, numbered) if usable else "(none)"
     human = (
         f"{_format_query(query, query_context)}\n\n"
         f"Findings:\n\n{findings_block}\n\n"
         f"Numbered sources (cite only these, as [n]):\n\n{_format_numbered_sources(numbered)}\n\n"
-        f"Gaps to surface:\n\n{_format_gaps(findings)}"
+        f"Gaps to surface:\n\n{_format_gaps(findings, numbered)}"
     )
     return [SystemMessage(content=system), HumanMessage(content=human)]
 

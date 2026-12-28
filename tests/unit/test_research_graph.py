@@ -225,6 +225,7 @@ def _state(**overrides: object) -> ResearchState:
         "carry_forward": None,
         "previous_question": None,
         "previous_answer": None,
+        "interim_requested": False,
         "query_context": None,
         "correlation_id": "c",
         "golem_md": "",
@@ -1273,15 +1274,6 @@ async def test_synthesis_and_citation_repair_send_the_synthesis_thinking_budget(
     assert _SYNTHESIS_THINKING_CLOSE == "\n\nPlanning is done. I will write the report now.\n"
 
 
-async def test_synthesize_prompt_carries_the_configured_target_words() -> None:
-    admission = FakeAdmission([AIMessage(content="A report.")])
-    limits = _limits()
-    limits.synthesis.target_words = 2500
-    await synthesize(_state(), admission=admission, limits=limits, emitter=_emitter())
-    system = admission.calls[0][1][0].content
-    assert "Aim for about 2,500 words, and" in system
-
-
 async def test_synthesize_complete_report_records_the_outcome() -> None:
     admission = FakeAdmission([AIMessage(content="The report.")])
     result = await synthesize(_state(), admission=admission, limits=_limits(), emitter=_emitter())
@@ -1327,7 +1319,7 @@ async def test_synthesize_empty_twice_gives_the_compiled_report() -> None:
 _COMPILED_PREAMBLE = (
     "Note: the report-writing model could not produce a usable report after two attempts. "
     "The findings gathered during this run are compiled below directly, without model "
-    "synthesis or inline citations."
+    "synthesis."
 )
 
 _EMPTY_REPLY = AIMessage(content="")

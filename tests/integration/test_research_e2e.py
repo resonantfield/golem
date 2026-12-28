@@ -147,6 +147,7 @@ def _initial_state(query: str = "What is the state of X?") -> ResearchState:
         "carry_forward": None,
         "previous_question": None,
         "previous_answer": None,
+        "interim_requested": False,
         "query_context": None,
         "correlation_id": "e2e",
         "golem_md": "",
@@ -324,7 +325,7 @@ async def test_worker_recursion_limit_tracks_config_worker_budget(
 
     monkeypatch.setattr(
         "golem.agent.research.graph.build_research_worker",
-        lambda registry, admission, config: _CapturingWorker(),
+        lambda registry, admission, config, **_kwargs: _CapturingWorker(),
     )
 
     # A research config whose worker call budget is a non-default 40.
@@ -541,7 +542,11 @@ def _plan_alpha_beta() -> str:
 
 async def test_request_tally_counts_supervisor_parallel_workers_and_finalize() -> None:
     admission = _UsageRecordingAdmission([_plan_alpha_beta(), '{"kind": "done"}', "The report."])
-    graph = build_research_graph(_registry_with_fetch(), admission, _config())  # type: ignore[arg-type]
+    config = _config()
+    assert isinstance(config.limits, ResearchLimits)
+    # The scripted drafts are valid; make the workers finalize them anyway.
+    config.limits.finalize.accept_valid_draft = False
+    graph = build_research_graph(_registry_with_fetch(), admission, config)  # type: ignore[arg-type]
 
     tally, token = activate_usage_tally()
     try:

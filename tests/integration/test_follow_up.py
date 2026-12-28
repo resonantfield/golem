@@ -12,6 +12,7 @@ import httpx
 import pytest
 import respx
 
+from golem.api.streaming import ANSWER_SEPARATOR
 from tests.integration.test_date_and_background import _recording
 from tests.tracing.support import attrs
 from tests.tracing.test_trace_tree import (
@@ -32,6 +33,14 @@ from tests.tracing.test_trace_tree import (
 )
 
 Message = dict[str, Any]
+
+# What an older chat holds in front of an answer: status lines used to be sent as
+# answer text. Frozen here, because nothing writes this format any more.
+OLD_STATUS = (
+    "> *[thinking]* Calling LLM...\n"
+    '> **[golem]** calculator({"expression": "6*7"})\n'
+    f"> **[golem]** calculator -&gt; success\n{ANSWER_SEPARATOR}"
+)
 
 
 async def _send(app: _App, model: str, messages: list[Message], *, stream: bool) -> httpx.Response:
@@ -67,14 +76,14 @@ async def test_quick_history_holds_the_answer_and_no_status_line(
             respx.post(WRK_URL).mock(side_effect=_recording(_scripted(replies), sent))
             question = {"role": "user", "content": "What is 6*7?"}
             first = _stored_text(await _send(app, "quick", [question], stream=True))
-            assert "> **[golem]** calculator" in first  # the client did store status lines
+            assert first == "It is 42."  # status lines are not answer text
             with caplog.at_level(logging.DEBUG, logger="golem.api.app"):
                 await _send(
                     app,
                     "quick",
                     [
                         question,
-                        {"role": "assistant", "content": first},
+                        {"role": "assistant", "content": OLD_STATUS + first},
                         {"role": "user", "content": follow_up},
                     ],
                     stream=False,
@@ -141,7 +150,8 @@ async def test_research_question_then_follow_up() -> None:
             respx.post(WRK_URL).mock(side_effect=_by_objective(_research_workers()))
             first = _stored_text(await _send(app, "research", [question], stream=True))
         old_report = first[first.index("The report body cites its source [1].") :]
-        assert first.startswith("> *[thinking]* ")
+        assert "[Supervisor]" not in first
+        assert "[thinking]" not in first
 
         with respx.mock:
             respx.post(SUP_URL).mock(
@@ -155,7 +165,7 @@ async def test_research_question_then_follow_up() -> None:
                 "research",
                 [
                     question,
-                    {"role": "assistant", "content": first},
+                    {"role": "assistant", "content": OLD_STATUS + first},
                     {"role": "user", "content": follow_up},
                 ],
                 stream=False,

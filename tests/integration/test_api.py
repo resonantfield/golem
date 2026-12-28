@@ -722,7 +722,9 @@ async def test_streaming_include_usage_sends_summed_usage_chunk_before_done() ->
     # Exactly one usage chunk: every earlier data chunk carries content.
     earlier = [json.loads(p) for p in payloads[:-2]]
     assert all(chunk["choices"] for chunk in earlier)
-    assert "The answer is 4." in "".join(c["choices"][0]["delta"]["content"] for c in earlier)
+    assert "The answer is 4." in "".join(
+        c["choices"][0]["delta"].get("content", "") for c in earlier
+    )
 
 
 _ABSENT = object()
@@ -755,7 +757,9 @@ async def test_streaming_without_include_usage_sends_no_usage(stream_options: ob
     assert payloads[-1] == "[DONE]"
     chunks = [json.loads(p) for p in payloads[:-1]]
     # The run really happened (so the absence of usage is meaningful).
-    assert "The answer is 4." in "".join(c["choices"][0]["delta"]["content"] for c in chunks)
+    assert "The answer is 4." in "".join(
+        c["choices"][0]["delta"].get("content", "") for c in chunks
+    )
     assert all("usage" not in chunk for chunk in chunks)
     assert all(chunk["choices"] for chunk in chunks)
 
@@ -813,8 +817,7 @@ async def test_stream_graph_still_reports_usage_when_the_graph_fails(
 
     payloads = _data_payloads("".join(chunks))
     assert payloads[-1] == "[DONE]"
-    # The failure text comes first, in place of the answer; no status line was
-    # shown, so no separator precedes it.
+    # The failure text comes in place of the answer.
     assert len(payloads) == 3
     failure_text = json.loads(payloads[0])["choices"][0]["delta"]["content"]
     assert failure_text.startswith("Something went wrong inside Golem.")

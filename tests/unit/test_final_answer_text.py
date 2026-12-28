@@ -1,45 +1,25 @@
-"""Removing Golem's own status lines from an answer the client resends.
+"""Removing the status lines an older chat holds in front of an answer.
 
-Every input is built with the functions that format the stream, so a change to
-the status format breaks these tests instead of silently breaking the cleanup.
+Status used to be sent as answer text, so chats from then still carry it. The old
+format is frozen here: nothing writes it any more, and it must stay readable.
 """
-
-import json
 
 import pytest
 
 from golem.agent.research.report import TRUNCATION_NOTICE
-from golem.api.streaming import (
-    ANSWER_SEPARATOR,
-    final_answer_text,
-    format_status_event,
-    format_token,
-)
-from golem.status import StatusEvent
+from golem.api.streaming import final_answer_text
 
-
-def _text(*chunks: str) -> str:
-    """Join SSE chunks into the text a client stores."""
-    return "".join(
-        json.loads(chunk.removeprefix("data: "))["choices"][0]["delta"]["content"]
-        for chunk in chunks
-    )
+SEPARATOR = "\n\n---\n\n"
 
 
 def _status(summary: str, event_type: str = "tool_call", agent: str = "golem") -> str:
-    return format_status_event(
-        StatusEvent(
-            agent_name=agent,
-            agent_role="test",
-            event_type=event_type,
-            summary=summary,
-            correlation_id="c",
-        )
-    )
+    """Return one status line as it was stored, angle brackets already escaped."""
+    head = "*[thinking]*" if event_type == "thinking" else f"**[{agent}]**"
+    return f"> {head} {summary}\n"
 
 
 def _streamed(answer: str, *statuses: str) -> str:
-    return _text(*statuses, format_token(ANSWER_SEPARATOR), format_token(answer))
+    return "".join([*statuses, SEPARATOR, answer])
 
 
 @pytest.mark.parametrize(
@@ -59,7 +39,7 @@ def test_text_without_a_leading_status_line_is_unchanged(text: str) -> None:
     assert final_answer_text(text) == text
 
 
-@pytest.mark.parametrize("agent", ["golem", "Supervisor", "Researcher:US <policy> [2026]"])
+@pytest.mark.parametrize("agent", ["golem", "Supervisor", "Researcher:US &lt;policy&gt; [2026]"])
 def test_status_lines_are_removed(agent: str) -> None:
     text = _streamed(
         "The answer.",
@@ -71,7 +51,7 @@ def test_status_lines_are_removed(agent: str) -> None:
 
 
 def test_multi_line_thinking_with_rules_is_removed() -> None:
-    thinking = "First idea.\n\n---\n\nSecond idea.\n---\nThird."
+    thinking = "First idea.\n\n***\n\nSecond idea.\n***\nThird."
     text = _streamed(
         "The answer.", _status(thinking, "thinking"), _status("calculator -> success")
     )
@@ -79,7 +59,7 @@ def test_multi_line_thinking_with_rules_is_removed() -> None:
 
 
 @pytest.mark.parametrize(
-    "thinking", ["One.\n\n---\n\nTwo.", "One.\n\n---", "---\n\nTwo.", "One.\n\n---\n\n"]
+    "thinking", ["One.\n\n***\n\nTwo.", "One.\n\n***", "***\n\nTwo.", "One.\n\n***\n\n"]
 )
 def test_thinking_with_a_rule_as_the_last_status_line_is_removed(thinking: str) -> None:
     text = _streamed("The answer.", _status("x"), _status(thinking, "thinking"))
@@ -120,14 +100,4 @@ def test_an_imitated_status_block_before_the_answer_is_removed(copies: int) -> N
 
 
 def test_status_without_an_answer_gives_nothing() -> None:
-    assert final_answer_text(_text(_status("Calling LLM...", "thinking"), _status("x"))) == ""
-
-
-def test_a_summary_line_that_is_only_a_rule_becomes_another_rule() -> None:
-    text = _text(_status("a\n---\nb\n\n---\n\nc", "thinking"))
-    assert text == "> *[thinking]* a\n***\nb\n\n***\n\nc\n"
-
-
-@pytest.mark.parametrize("line", ["| --- |", "|---|---|", "----", "a --- b", "- ---", "--"])
-def test_other_dashes_in_a_summary_are_left_alone(line: str) -> None:
-    assert _text(_status(f"a\n{line}\nb")) == f"> **[golem]** a\n{line}\nb\n"
+    assert final_answer_text(_status("Calling LLM...", "thinking") + _status("x")) == ""

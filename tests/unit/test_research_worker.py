@@ -38,7 +38,6 @@ from golem.agent.research.worker import (
     _frame_subtask,
     _nudge_for,
     _parse_worker_result,
-    _trim_transcript,
     build_research_worker,
     call_worker_model,
     run_worker,
@@ -292,9 +291,8 @@ def test_worker_prompt_carries_conclude_when_ready_contract() -> None:
     assert "Conclude and report as soon as you can usefully address" in prompt
     assert "diminishing returns" in prompt
     assert "beats exhaustive coverage" in prompt
-    assert "List anything you did not cover in the `uncovered` field" in prompt
     assert "Your tool and token budget is limited" in prompt
-    assert "favor concluding over marginal additional searches" in prompt
+    assert "Favor concluding over marginal additional searches" in prompt
     # The suppress-conclusion instruction is gone.
     assert "Attempt the subtask fully before reporting" not in prompt
 
@@ -304,13 +302,13 @@ def test_worker_prompt_carries_conclude_when_ready_contract() -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_research_tag_returns_exactly_the_two_research_tools() -> None:
+def test_research_tag_returns_exactly_the_research_tools() -> None:
     registry = ToolRegistry()
     registry.register(CalculatorTool())
     registry.register(WebSearchTool(base_url=None))
     registry.register(FetchWebpageTool(base_url=None))
     names = {schema.function["name"] for schema in registry.to_schemas(tags={"research"})}
-    assert names == {"web_search", "fetch_webpage"}
+    assert names == {"calculator", "web_search", "fetch_webpage"}
 
 
 def test_worker_graph_compiles_without_a_checkpointer() -> None:
@@ -842,22 +840,6 @@ async def test_batch_aware_tool_budget_does_not_overshoot() -> None:
 # ---------------------------------------------------------------------------
 # Finalize call: transcript trim, nudge, status event
 # ---------------------------------------------------------------------------
-
-
-def test_trim_transcript_keeps_seed_and_newest() -> None:
-    seed = [SystemMessage(content="SYSTEM-SEED"), HumanMessage(content="SUBTASK-SEED")]
-    middle = [AIMessage(content="x" * 50) for _ in range(4)]
-    newest = AIMessage(content="NEWEST-RESULT")
-    transcript: list[BaseMessage] = [*seed, *middle, newest]
-
-    trimmed = _trim_transcript(transcript, char_budget=60).messages
-
-    texts = [m.content for m in trimmed]
-    assert "SYSTEM-SEED" in texts and "SUBTASK-SEED" in texts  # seed preserved
-    assert "NEWEST-RESULT" in texts  # newest preserved
-    assert len(trimmed) < len(transcript)  # middle dropped
-    # An under-budget transcript is returned unchanged.
-    assert _trim_transcript(seed, char_budget=10_000).messages == seed
 
 
 def test_nudge_fires_at_headroom_thresholds() -> None:

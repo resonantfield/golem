@@ -16,6 +16,9 @@ The registry lives in a :class:`~contextvars.ContextVar` because
 research round gets an isolated registry with no explicit plumbing, while
 mutations to the registry it holds stay visible throughout that task's subtree,
 including nested tool calls.
+
+A registry can also number the pages read in its run (``number_sources``), so a
+research worker can say which page backs which claim. Quick leaves it off.
 """
 
 import logging
@@ -61,29 +64,39 @@ class UrlRegistry:
         searched: URLs returned by ``web_search`` this run.
         derived: URLs linked from pages successfully fetched this run.
         rejected: URLs already refused this run, so a retry can be damped.
+        number_sources: Whether the pages read in this run get source numbers.
+        numbers: The number of each page read, by normalized final URL.
     """
 
     user: set[str] = field(default_factory=set)
     searched: set[str] = field(default_factory=set)
     derived: set[str] = field(default_factory=set)
     rejected: set[str] = field(default_factory=set)
+    number_sources: bool = False
+    numbers: dict[str, int] = field(default_factory=dict)
 
 
 _REGISTRY: ContextVar[UrlRegistry | None] = ContextVar("golem_url_registry", default=None)
 
 
-def activate(user_urls: Iterable[str]) -> Token[UrlRegistry | None]:
+def activate(
+    user_urls: Iterable[str], *, number_sources: bool = False
+) -> Token[UrlRegistry | None]:
     """Install a fresh registry for the current context.
 
     Args:
         user_urls: URLs taken from the user's own message(s), seeding the
             ``USER`` set.
+        number_sources: Whether to number the pages read in this run (see
+            :func:`source_number`).
 
     Returns:
         The token to hand back to :func:`deactivate`, which the caller must do in
         a ``finally`` so a registry never outlives its run.
     """
-    registry = UrlRegistry(user={normalize_url(url) for url in user_urls})
+    registry = UrlRegistry(
+        user={normalize_url(url) for url in user_urls}, number_sources=number_sources
+    )
     return _REGISTRY.set(registry)
 
 
@@ -114,6 +127,25 @@ def record_derived(urls: Iterable[str]) -> None:
         return
     accepted = list(urls)[:MAX_DERIVED_PER_PAGE]
     registry.derived.update(normalize_url(url) for url in accepted)
+
+
+def source_number(url: str) -> int | None:
+    """Return the source number of a page that was just read, assigning one if new.
+
+    Call it only for a successful read, with the page's final URL. Numbers start
+    at 1 in reading order, and the same page always gets the same number.
+
+    Args:
+        url: The final URL of the page.
+
+    Returns:
+        The page's number, or ``None`` when no registry is active or the active
+        one does not number its sources.
+    """
+    registry = _REGISTRY.get()
+    if registry is None or not registry.number_sources:
+        return None
+    return registry.numbers.setdefault(normalize_url(url), len(registry.numbers) + 1)
 
 
 def record_rejected(url: str) -> None:

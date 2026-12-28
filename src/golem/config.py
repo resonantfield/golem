@@ -58,7 +58,9 @@ class BackendConfig(BaseModel):
         mtp_enabled: Placeholder: meant to record whether multi-token
             prediction is enabled on this backend, but no code reads it; it is
             only shown on the status page.
-        max_context_tokens: Maximum context window in tokens.
+        max_context_tokens: Context window in tokens. Shown on the status page
+            and, on a research worker backend, used to time the worker's
+            wrap-up reminder. Prompts are not truncated by it.
         max_predict_tokens: Placeholder: no code reads it and it is never sent
             with requests; it is only shown on the status page. Generation caps
             come from the research limits (``worker_turn_max_tokens``,
@@ -178,6 +180,12 @@ class FinalizeSettings(BaseModel):
         content_floor_chars: Below this an OK-shaped result is classified STUB.
         salvage_retry: Whether to retry once with thinking off when attempt 1
             classifies REASONING_ONLY or STUB.
+        accept_valid_draft: Whether a complete draft that already follows the
+            schema and clears ``content_floor_chars`` becomes the finding as it
+            is, without a finalize call. Rewriting a valid draft loses detail.
+        transcript_max_chars: Character limit for the transcript a finalize call
+            is given; a longer one loses its oldest turns first. The default
+            suits a 32K-token context window.
     """
 
     model_config = ConfigDict(extra="forbid")
@@ -189,6 +197,8 @@ class FinalizeSettings(BaseModel):
     presence_penalty: float = 1.0
     content_floor_chars: int = 400
     salvage_retry: bool = True
+    accept_valid_draft: bool = True
+    transcript_max_chars: int = Field(default=48000, gt=0)
 
 
 def _check_thinking_budget(thinking_budget_tokens: int | None, max_tokens: int) -> None:
@@ -209,7 +219,7 @@ def _check_thinking_budget(thinking_budget_tokens: int | None, max_tokens: int) 
 
 
 class SynthesisSettings(BaseModel):
-    """Caps and length target for the research synthesis call.
+    """Caps for the research synthesis call.
 
     Args:
         max_tokens: Completion cap for a synthesis call and for the citation
@@ -221,16 +231,12 @@ class SynthesisSettings(BaseModel):
             report. ``None`` sends no separate cap. Sent only to a supervisor
             backend that declares ``supports_thinking_budget``. Must be below
             ``max_tokens``.
-        target_words: The report length the synthesis prompt asks the model to
-            aim for: a target, not a ceiling. The prompt also asks for less when
-            the findings are thin.
     """
 
     model_config = ConfigDict(extra="forbid")
 
     max_tokens: int = Field(default=16384, gt=0)
     thinking_budget_tokens: int | None = Field(default=None, gt=0)
-    target_words: int = Field(default=2000, gt=0)
 
     @model_validator(mode="after")
     def _thinking_budget_below_cap(self) -> Self:
@@ -306,8 +312,14 @@ class ResearchLimits(BaseModel):
             own cap. Sized so the loop's terminal write-up (thinking on) fits:
             the write-up is the finalize call's primary input.
         finalize: The worker finalize call's parameters and salvage switch.
-        synthesis: The synthesis call's caps and report length target.
+        synthesis: The synthesis call's caps.
         decision: The decompose and assess calls' caps.
+        clarify: Whether the supervisor may ask the user one question instead of
+            planning, when the query cannot be planned well without the answer.
+            It never asks on a continuation or twice in a row.
+        interim_report: Whether a streaming run sends a short interim report
+            after the first round, written by the worker model while the
+            supervisor assesses the findings.
     """
 
     model_config = ConfigDict(extra="forbid")
@@ -323,6 +335,8 @@ class ResearchLimits(BaseModel):
     finalize: FinalizeSettings = Field(default_factory=FinalizeSettings)
     synthesis: SynthesisSettings = Field(default_factory=SynthesisSettings)
     decision: DecisionSettings = Field(default_factory=DecisionSettings)
+    clarify: bool = True
+    interim_report: bool = True
 
 
 class TopologyConfig(BaseModel):

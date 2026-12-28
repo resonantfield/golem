@@ -324,7 +324,7 @@ def test_context_block_is_the_only_difference_in_both_messages() -> None:
     def build(**extra: Any) -> list[list[BaseMessage]]:  # noqa: ANN401
         return [
             assess_messages("q", findings, "", max_workers=3, **extra),
-            synthesize_messages("q", findings, [], "", target_words=1200, **extra),
+            synthesize_messages("q", findings, [], "", **extra),
         ]
 
     plain, with_context = build(), build(query_context="It is about Freedonia.")

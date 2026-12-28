@@ -5,7 +5,7 @@ isolated workers, assess the findings over bounded rounds, then synthesize a
 cited report. The structure is::
 
     START -> decompose
-    decompose --answer--> finalize_direct -> END
+    decompose --answer--> finalize_direct -> END   (also a clarifying question)
     decompose --plan----> run_round
     run_round -> assess
     assess --continue---> run_round
@@ -47,7 +47,9 @@ from uuid_utils import uuid7
 from golem import tracing
 from golem.agent.research.citations import (
     NumberedSource,
+    apply_source_numbers,
     build_numbered_sources,
+    cited_numbers,
     find_invalid_citations,
     length_without_citations,
     render_sources_section,
@@ -55,8 +57,13 @@ from golem.agent.research.citations import (
     strip_bare_citations,
     strip_invalid_citations,
 )
+from golem.agent.research.conversation import clarifying_reply, research_query
+from golem.agent.research.interim import clean_interim_text
 from golem.agent.research.models import (
+    CONTENTLESS_STATUSES,
     AssessDecision,
+    ClarifiableDecision,
+    ClarifyingQuestion,
     ContinueResearch,
     DirectAnswer,
     Finding,
@@ -70,6 +77,7 @@ from golem.agent.research.models import (
 from golem.agent.research.prompts import (
     assess_messages,
     decompose_messages,
+    interim_messages,
     synthesize_messages,
     synthesize_repair_messages,
 )
@@ -110,6 +118,9 @@ logger = logging.getLogger(__name__)
 
 # Discriminated-union adapters for the two supervisor decisions.
 _RESEARCH_DECISION: TypeAdapter[DirectAnswer | ResearchPlan] = TypeAdapter(ResearchDecision)
+_CLARIFIABLE_DECISION: TypeAdapter[DirectAnswer | ResearchPlan | ClarifyingQuestion] = TypeAdapter(
+    ClarifiableDecision
+)
 _ASSESS_DECISION: TypeAdapter[ContinueResearch | FinishResearch] = TypeAdapter(AssessDecision)
 
 # Synthesis is the wrap-up, not part of the bounded research iteration. It is
@@ -144,7 +155,7 @@ _RAW_TEXT_LOG_CHARS: int = 500
 _SYNTHESIS_DEGRADED_PREAMBLE = (
     "Note: the report-writing model could not produce a usable report after two "
     "attempts. The findings gathered during this run are compiled below directly, "
-    "without model synthesis or inline citations."
+    "without model synthesis."
 )
 
 # Longest background note a plan may carry. It rides into every worker's first
@@ -179,6 +190,11 @@ _REPAIR_MIN_LENGTH_RATIO: float = 0.8
 # would deadline-stop mid-flight and waste a call); assess routes to synthesize
 # instead.
 _DISPATCH_FLOOR_SECONDS: float = 120.0
+
+# The interim report: its completion cap, thinking included, and how long the run
+# waits for it once assess has finished.
+_INTERIM_MAX_TOKENS: int = 4096
+_INTERIM_WAIT_SECONDS: float = 60.0
 
 # Fed back to the supervisor on a parse failure so it can repair its decision.
 _SUPERVISOR_REPAIR_INSTRUCTION = (
@@ -296,7 +312,8 @@ def research_user_urls(
     cited.
 
     Args:
-        query: The latest human turn.
+        query: What the user wrote (after a clarifying question, the original
+            question and the reply).
         carry_forward: The prior run's report on a continuation, else ``None``.
         previous_question: The previous question on a follow-up, else ``None``.
         previous_answer: The answer it received, else ``None``.
@@ -309,22 +326,6 @@ def research_user_urls(
         if text:
             urls.update(dict.fromkeys(extract_urls(text)))
     return list(urls)
-
-
-def _latest_query(messages: list[BaseMessage]) -> str:
-    """Return the most recent human turn as the research query.
-
-    Args:
-        messages: The run's message log.
-
-    Returns:
-        The latest ``HumanMessage`` content, or the last message's text as a
-        fallback, or ``""`` when there are no messages.
-    """
-    for message in reversed(messages):
-        if isinstance(message, HumanMessage):
-            return _message_text(message)
-    return _message_text(messages[-1]) if messages else ""
 
 
 def _add_supervisor_usage(usage: BudgetUsage, calls: int, tokens: int) -> BudgetUsage:
@@ -576,12 +577,17 @@ async def decompose(
     limits: ResearchLimits,
     emitter: StatusEmitter,
 ) -> dict[str, Any]:  # noqa: ANN401 -- LangGraph partial-state update
-    """Decide whether to answer directly or plan a research round.
+    """Decide whether to answer directly, ask one question or plan a research round.
 
     A :class:`DirectAnswer` stores the answer in ``report`` and leaves ``plan``
     unset so routing goes to ``finalize_direct``; a :class:`ResearchPlan` is
     capped to ``max_workers`` and stored so routing goes to ``run_round``. An
     unparseable decision degrades to a direct fallback answer.
+
+    A :class:`ClarifyingQuestion` is sent to the user the way a direct answer is.
+    It is offered to the planner, and accepted, only when ``limits.clarify`` is
+    on, the run is not a continuation and the user has not just answered one;
+    otherwise such a reply fails validation and goes to the repair call.
 
     On a follow-up the planner also sees the previous question and answer. A
     direct answer then loses any bare ``[n]`` marker, since no source list
@@ -599,7 +605,12 @@ async def decompose(
         and, for a plan, ``query_context``.
     """
     await emitter.emit("thinking", "Deciding whether to answer directly or plan research.")
-    query = _latest_query(state["messages"])
+    asked = research_query(state["messages"])
+    query = asked.text
+    may_clarify = limits.clarify and state["carry_forward"] is None and not asked.clarified
+    validate: Callable[[str], DirectAnswer | ResearchPlan | ClarifyingQuestion] = (
+        _CLARIFIABLE_DECISION.validate_json if may_clarify else _RESEARCH_DECISION.validate_json
+    )
     previous_answer = state["previous_answer"]
     follow_up = previous_answer is not None
     tracing.set_attributes(
@@ -619,11 +630,13 @@ async def decompose(
         previous_question=state["previous_question"],
         previous_answer=previous_answer,
         date_line=state["date_line"],
+        may_clarify=may_clarify,
+        clarified=asked.clarified,
     )
     try:
         decision, calls, tokens = await _run_with_heartbeat(
             _decide(
-                _RESEARCH_DECISION.validate_json,
+                validate,
                 messages,
                 admission=admission,
                 deadline=state["deadline"],
@@ -659,6 +672,11 @@ async def decompose(
             {"golem.decision": "parse_fallback", SpanAttributes.OUTPUT_VALUE: _DECOMPOSE_FALLBACK}
         )
         return {"plan": None, "direct": True, "report": _DECOMPOSE_FALLBACK, "budget_usage": usage}
+    if isinstance(decision, ClarifyingQuestion):
+        await emitter.emit("speaking", "Asking one question before researching.")
+        reply = clarifying_reply(decision.question)
+        tracing.set_attributes({"golem.decision": "clarify", SpanAttributes.OUTPUT_VALUE: reply})
+        return {"plan": None, "direct": True, "report": reply, "budget_usage": usage}
     if isinstance(decision, DirectAnswer):
         await emitter.emit("speaking", "Answering directly; no research needed.")
         # The earlier report's [n] numbers point at nothing here: a direct
@@ -735,7 +753,7 @@ async def run_round(
     # Resolved once per round and handed to every worker, which installs it in
     # its own provenance registry.
     user_urls = research_user_urls(
-        _latest_query(state["messages"]),
+        research_query(state["messages"]).user_text,
         state["carry_forward"],
         previous_question=state["previous_question"],
         previous_answer=state["previous_answer"],
@@ -901,7 +919,7 @@ async def assess(
         return {"plan": None, "stopped_on_limit": True, "stop_reason": _STOP_BUDGET}
 
     await emitter.emit("thinking", "Assessing the findings gathered so far.")
-    query = _latest_query(state["messages"])
+    query = research_query(state["messages"]).text
     messages = assess_messages(
         query,
         state["findings"],
@@ -960,6 +978,111 @@ async def assess(
         }
     )
     return {"plan": None, "budget_usage": usage}
+
+
+async def _write_interim_report(
+    state: ResearchState, *, admission: AdmissionRouter, emitter: StatusEmitter
+) -> str | None:
+    """Have the worker model write the interim report and send it.
+
+    Emits the report itself, as soon as it is written, so it can reach the user
+    while assess is still running. The call is not charged to the supervisor
+    budget.
+
+    Args:
+        state: The state after the first round.
+        admission: The admission router; the call is placed as ``worker``.
+        emitter: The supervisor status emitter.
+
+    Returns:
+        ``None`` when a report was sent, otherwise why there is none.
+    """
+    messages = interim_messages(
+        research_query(state["messages"]).text,
+        state["findings"],
+        query_context=state["query_context"],
+        date_line=state["date_line"],
+    )
+    with tracing.labels(phase="interim"):
+        reply, _usage = await admission.chat(
+            "worker", messages, deadline=state["deadline"], max_tokens=_INTERIM_MAX_TOKENS
+        )
+    if _finish_reason(reply) == "length":
+        return "truncated"
+    text = clean_interim_text(_message_text(reply))
+    if not text:
+        return "empty"
+    await emitter.emit("interim_report", text)
+    return None
+
+
+async def _finish_interim_report(task: asyncio.Task[str | None], emitter: StatusEmitter) -> None:
+    """Wait a limited time for the interim report and log when there is none.
+
+    Never raises for a failed report: the task's exception, whatever it is, is
+    read and logged, because the interim report must not change the run.
+
+    Args:
+        task: The running :func:`_write_interim_report` task.
+        emitter: The supervisor status emitter, for the heartbeat.
+    """
+    if not task.done():
+        await _run_with_heartbeat(
+            asyncio.wait({task}, timeout=_INTERIM_WAIT_SECONDS),
+            emitter,
+            event_type="thinking",
+            summary="Finishing the interim report",
+        )
+    error: BaseException | None = None
+    reason: str | None
+    if not task.done():
+        reason = "timeout"
+    elif task.cancelled():
+        reason = "cancelled"
+    elif (error := task.exception()) is not None:
+        reason = type(error).__name__
+    else:
+        reason = task.result()
+    if reason is not None:
+        logger.info("no interim report", extra={"reason": reason}, exc_info=error)
+
+
+async def assess_with_interim_report(
+    state: ResearchState,
+    *,
+    admission: AdmissionRouter,
+    limits: ResearchLimits,
+    emitter: StatusEmitter,
+) -> dict[str, Any]:  # noqa: ANN401 -- LangGraph partial-state update
+    """Run :func:`assess` and, after the first round, the interim report beside it.
+
+    The worker model normally finishes well before the supervisor, so the report
+    adds no waiting. When it does not, the run waits for it at most
+    :data:`_INTERIM_WAIT_SECONDS` after assess and then drops it.
+
+    Args:
+        state: The current research state.
+        admission: The admission router for both calls.
+        limits: The research topology's nested limits.
+        emitter: The supervisor status emitter.
+
+    Returns:
+        The partial state update from :func:`assess`, unchanged.
+    """
+    wanted = (
+        state["interim_requested"]
+        and state["round"] == 1
+        and any(finding.status not in CONTENTLESS_STATUSES for finding in state["findings"])
+    )
+    if not wanted:
+        return await assess(state, admission=admission, limits=limits, emitter=emitter)
+    task = asyncio.create_task(_write_interim_report(state, admission=admission, emitter=emitter))
+    try:
+        update = await assess(state, admission=admission, limits=limits, emitter=emitter)
+        await _finish_interim_report(task, emitter)
+        return update
+    finally:
+        task.cancel()  # no effect on a finished task
 
 
 async def _run_with_heartbeat[T](
@@ -1170,12 +1293,13 @@ def _build_modelless_report(findings: list[Finding], numbered: list[NumberedSour
 
     Used when both synthesis attempts failed, whether the call failed or the
     reply had no report text. Compiles each finding's content under its subtask
-    heading, surfaces open gaps and empty/errored subtasks, and lists every
-    gathered source via the same :func:`render_sources_section` helper as normal
-    synthesis (all of them, since there is no model text to cite from). Leads with an
-    honest degradation preamble and always appends the continuation offer, since a modelless
-    degradation is itself a reason to continue. The findings carry real content,
-    so this is a genuinely useful document rather than a stub.
+    heading, with the worker's source numbers replaced by the report's, surfaces
+    open gaps and empty/errored subtasks, and lists every gathered source, cited
+    or not, via the same :func:`render_sources_section` helper as normal
+    synthesis. Leads with an honest degradation preamble and always appends the
+    continuation offer, since a modelless degradation is itself a reason to
+    continue. The findings carry real content, so this is a genuinely useful
+    document rather than a stub.
 
     Args:
         findings: The findings accumulated across the run.
@@ -1188,14 +1312,16 @@ def _build_modelless_report(findings: list[Finding], numbered: list[NumberedSour
     for finding in findings:
         heading = f"## {finding.subtask}"
         if finding.content:
-            parts.append(f"{heading}\n\n{finding.content}")
+            content = apply_source_numbers(finding.content, finding, numbered)
+            parts.append(f"{heading}\n\n{content}")
         else:
             parts.append(
                 f"{heading}\n\n(No usable content was gathered for this subtask: "
                 f"{finding.status.value}.)"
             )
         if finding.uncovered:
-            parts.append("Open gaps: " + "; ".join(finding.uncovered))
+            gaps = apply_source_numbers("; ".join(finding.uncovered), finding, numbered)
+            parts.append(f"Open gaps: {gaps}")
     sources_section = render_sources_section(numbered)
     if sources_section:
         parts.append(sources_section)
@@ -1239,7 +1365,7 @@ async def synthesize(
         state: The current research state.
         admission: The admission router for the supervisor call.
         limits: The research topology's nested limits; ``limits.synthesis``
-            carries the call caps and the report length target.
+            carries the call caps.
         emitter: The supervisor status emitter.
 
     Returns:
@@ -1248,7 +1374,7 @@ async def synthesize(
     """
     await emitter.emit("synthesizing", "Writing the research report.")
     settings = limits.synthesis
-    query = _latest_query(state["messages"])
+    query = research_query(state["messages"]).text
     findings = state["findings"]
     numbered = build_numbered_sources(findings)
     valid = {ns.number for ns in numbered}
@@ -1265,7 +1391,6 @@ async def synthesize(
         findings,
         numbered,
         state["golem_md"],
-        target_words=settings.target_words,
         query_context=state["query_context"],
         date_line=state["date_line"],
     )
@@ -1277,13 +1402,18 @@ async def synthesize(
         # call that raised reported no usage.
         report_outcome = "modelless"
         report = _build_modelless_report(findings, numbered)
+        cited = {
+            number
+            for finding in findings
+            for number in cited_numbers(apply_source_numbers(finding.content, finding, numbered))
+        }
         tracing.set_attributes(
             {
                 "golem.synthesis.modelless": True,
                 "golem.synthesis.outcome": report_outcome,
                 "golem.synthesis.attempts": result.attempts,
                 "golem.citations.numbered": len(numbered),
-                "golem.citations.cited": 0,
+                "golem.citations.cited": len(cited),
                 "golem.citations.repaired": False,
                 "golem.citations.stripped": 0,
                 # The modelless report always ends with the offer.
@@ -1434,7 +1564,7 @@ async def finalize_direct(
     *,
     emitter: StatusEmitter,
 ) -> dict[str, Any]:  # noqa: ANN401 -- LangGraph partial-state update
-    """Return the direct answer (stored in ``report``) as the final message."""
+    """Return the text decompose stored in ``report`` as the final message."""
     await emitter.emit("speaking", "Returning the direct answer.")
     tracing.set_attributes({SpanAttributes.OUTPUT_VALUE: state["report"] or ""})
     return {"messages": [AIMessage(content=state["report"] or "")]}
@@ -1489,6 +1619,8 @@ def build_research_graph(
     registry: ToolRegistry,
     admission: AdmissionRouter,
     config: TopologyConfig,
+    *,
+    worker_context_tokens: int | None = None,
 ) -> Any:  # noqa: ANN401 -- CompiledGraph type not exported from langgraph public API
     """Build and compile the supervisor research graph over ``ResearchState``.
 
@@ -1502,6 +1634,8 @@ def build_research_graph(
         registry: The tool registry; ``research``-tagged tools reach the workers.
         admission: The admission router for supervisor and worker LLM calls.
         config: The research topology config (nested limits, stream flag).
+        worker_context_tokens: The smallest context window among the worker
+            backends, for the workers' wrap-up reminder, or ``None``.
 
     Returns:
         A compiled LangGraph ready for ``ainvoke`` / ``astream``.
@@ -1515,7 +1649,9 @@ def build_research_graph(
             "The 'research' builder requires the nested limits shape (ResearchLimits), "
             f"got: {type(limits).__name__}"
         )
-    worker = build_research_worker(registry, admission, config)
+    worker = build_research_worker(
+        registry, admission, config, worker_context_tokens=worker_context_tokens
+    )
 
     async def decompose_node(state: ResearchState, writer: StreamWriter) -> dict[str, Any]:  # noqa: ANN401
         emitter = _supervisor_emitter(writer, state["correlation_id"])
@@ -1531,7 +1667,9 @@ def build_research_graph(
     async def assess_node(state: ResearchState, writer: StreamWriter) -> dict[str, Any]:  # noqa: ANN401
         emitter = _supervisor_emitter(writer, state["correlation_id"])
         with tracing.span("research.assess", kind=tracing.CHAIN):
-            return await assess(state, admission=admission, limits=limits, emitter=emitter)
+            return await assess_with_interim_report(
+                state, admission=admission, limits=limits, emitter=emitter
+            )
 
     async def synthesize_node(state: ResearchState, writer: StreamWriter) -> dict[str, Any]:  # noqa: ANN401
         emitter = _supervisor_emitter(writer, state["correlation_id"])

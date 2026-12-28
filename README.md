@@ -29,19 +29,21 @@ Quick is offered every registered tool and is bounded by an LLM-call, tool-call 
 
 ### Research (bounded supervisor and workers)
 
-A supervisor splits the question into non-overlapping subtasks, dispatches one isolated worker per subtask in parallel, assesses what came back, and either runs another round or writes a cited report. When the question plainly needs no fresh information it answers directly instead.
+A supervisor splits the question into non-overlapping subtasks, dispatches one isolated worker per subtask in parallel, assesses what came back, and either runs another round or writes a cited report. When the question plainly needs no fresh information it answers directly instead, and when it cannot be planned well without knowing more it asks you one question first.
 
 ```
-decompose --answer--> direct answer
+decompose --answer--> direct answer (or one clarifying question)
 decompose --plan----> run_round (one worker per subtask, in parallel)
 run_round -> assess --continue--> run_round
                     --done------> synthesize -> cited report
 ```
 
-- **Workers** are ReAct loops restricted to the `research`-tagged tools (`web_search` and `fetch_webpage`), each with its own LLM-call, tool-call and token budget.
+- **Workers** are ReAct loops restricted to the `research`-tagged tools (`web_search`, `fetch_webpage` and `calculator`), each with its own LLM-call, tool-call and token budget.
 - **Bounds.** A round cap, a supervisor budget and a wall-clock deadline stop the research phase. A stopped run still writes its report (synthesis is exempt from the deadline) and ends it with an offer to continue. A report cut off at its length limit carries a notice instead of that offer. The next message in that conversation starts a fresh bounded run that carries the previous report forward.
 - **Follow-ups.** The planner also sees the previous question and its answer, so "which of these is best?" works. It answers from the earlier report when that already holds the answer, and otherwise plans new research that names everything in full. Workers, the assessment and the report writer never see the earlier report.
-- **Citations.** The report cites sources inline as `[n]`, drawn only from a numbered set built from the pages workers actually fetched. A citation that does not resolve gets one repair attempt and is then stripped, and a `## Sources` list of the cited pages follows the report text (every gathered page when no citation survives). Remaining gaps (angles a worker could not cover, empty or failed subtasks) are handed to synthesis to state in the report.
+- **One question first.** When different likely answers would send the research in different directions (a purchase without a budget, a name with two meanings), the planner may ask one short question instead of guessing. Your reply is read together with the original question; "go ahead" leaves the choice to Golem. It never asks twice in a row, and `limits.clarify: false` turns it off.
+- **Interim report.** In a streamed run, the worker model writes a short interim report after the first round while the supervisor assesses the findings, so there is something to read while the full report is being made. It is not part of the report. `limits.interim_report: false` turns it off.
+- **Citations.** Workers mark each claim with the page it came from, and code turns those marks into the report's source numbers. The report cites sources inline as `[n]`, drawn only from a numbered set built from the pages workers actually fetched. A citation that does not resolve gets one repair attempt and is then stripped, and a `## Sources` list of the cited pages follows the report text (every gathered page when no citation survives). Remaining gaps (angles a worker could not cover, empty or failed subtasks) are handed to synthesis to state in the report.
 - **Placement.** Every Research LLM call goes through the admission layer described below, so workers run concurrently across backends up to their free slots.
 
 ## Architecture
@@ -73,7 +75,7 @@ Tools (ToolRegistry, loaded from tools_manifest):
 - **Admission layer** (`golem/llm/admission.py`): places each Research call on the first healthy backend for its role that has a free slot (a slot is one in-flight call), waits for a slot up to the run deadline, fails over to the next candidate on a transport error, and falls back to the supervisor backend when no worker backend is healthy.
 - **Tools** (`golem/tools/`): the `BaseTool` and `ExternalTool` base classes, the manifest-loaded registry, per-tool concurrency caps and URL provenance tracking.
 - **Health** (`golem/health/`): a background monitor that probes each backend by its `server_type` (liveness, plus Prometheus metrics for llama-server and vLLM to tell idle from busy and detect stalled decoding) and each external tool. It feeds `/health`, the status page and Research placement.
-- **Status streaming** (`golem/status.py`): nodes emit status events that reach the client as markdown blockquote lines, labelled `golem` for Quick and `Supervisor` or `Researcher:<label>` for Research.
+- **Status streaming** (`golem/status.py`): nodes emit status events that reach the client as reasoning text (`delta.reasoning_content`), labelled `golem` for Quick and `Supervisor` or `Researcher:<label>` for Research.
 
 ## Reference deployment
 
@@ -90,7 +92,7 @@ Host-side tooling for the vLLM worker (launch scripts, systemd units, the engine
 
 - Python 3.13+ and [uv](https://docs.astral.sh/uv/).
 - One or more OpenAI-compatible model servers that support tool calling: llama-server (launch it with `--metrics` for occupancy probes), vLLM, or a generic server (probed for liveness only).
-- Optional, for the research tools: [SearXNG](https://github.com/searxng/searxng) with its JSON output format enabled (`web_search` requests `format=json`) and [Browserless](https://github.com/browserless/browserless) (`fetch_webpage`).
+- Optional, for the research tools: [SearXNG](https://github.com/searxng/searxng) with its JSON output format enabled (`web_search` requests `format=json`; its scholarly search also needs a science engine enabled) and [Browserless](https://github.com/browserless/browserless) (`fetch_webpage`).
 - For the container workflow: Docker with the compose plugin, and `zstd` for `make save`.
 
 ## Quickstart (local)
@@ -126,22 +128,23 @@ Golem checks no API key. Each topology appears as one model whose id is its `dis
 
 **Context compaction breaks Research continuation.** Open WebUI's context compaction triggers on that reported figure. On the turn after a limit-stopped research report it can summarize the report away, and with it the continuation marker, so Golem starts a fresh run on the literal follow-up text. Keep compaction off, or leave the Usage capability off for Golem Research. If compaction is on for other models, set its Context Compaction Model to a non-Golem model; otherwise the chat model writes the summary, which on Golem Research is a full research run.
 
-What appears in the chat: status lines while the run works, then a `---` separator and the final answer in one chunk. A Quick turn looks like:
+What appears in the chat: status lines while the run works, in one collapsible block, then the final answer in one chunk. Status travels as `delta.reasoning_content` and the answer as `delta.content`. A client that ignores `reasoning_content` shows nothing until the answer starts. The status text of a Quick turn looks like:
 
 ```
-> *[thinking]* Calling LLM...
-> **[golem]** calculator({"expression": "sqrt(144)"})
-> **[golem]** calculator -> success
-> *[thinking]* Calling LLM...
+*[thinking]* Calling LLM...
 
----
+**[golem]** calculator({"expression": "sqrt(144)"})
 
-The square root of 144 is 12.
+**[golem]** calculator -> success
+
+*[thinking]* Calling LLM...
 ```
 
 In Quick, each LLM call adds a `Calling LLM...` line. `[thinking]` lines carry no agent label; in Research the other lines carry `Supervisor` or `Researcher:<label>`. A status line identical to the previous one is sent as an SSE keepalive comment instead of being repeated.
 
-Open WebUI stores that whole text and sends it back on the next turn. Golem removes its own status lines from earlier assistant turns before any model reads them, and drops a turn whose run never answered.
+A streamed Research run also sends its interim report as `delta.content`, between a line that says what it is and an end line, with the full report below it.
+
+Open WebUI sends the answer text back on the next turn, and with a connection's Provider on Default not the reasoning text. Golem removes an interim report from earlier assistant turns before any model reads them, and also the status lines that older chats still hold in their answers, and drops a turn whose run never answered.
 
 | Endpoint | Description |
 |---|---|
@@ -265,6 +268,7 @@ backends:
     model_name: "your-worker-model"
     capabilities: [text, vision, reasoning]
     server_type: vllm
+    max_context_tokens: 32768   # research workers wrap up when their context nears it
     slots: 4                    # concurrent calls the research admission layer places here
 
 topologies:
@@ -334,7 +338,7 @@ class ReverseTextTool(BaseTool[ReverseArgs]):
         return ToolResult(success=True, data=args.text[::-1])
 ```
 
-Use `ExternalTool[ArgsT]` for a tool backed by an HTTP service. Set `health_path`, resolve connection config from the environment in `__init__`, and implement `_execute()` (not `execute()`), which returns the text for the agent and the citable sources it read. The base class adds a health check that feeds the monitor and `/health`, an invoke-time availability gate with readable "currently unavailable" messages, and a concurrency cap (`max_concurrency`, default 64; `web_search` and `fetch_webpage` use 3).
+Use `ExternalTool[ArgsT]` for a tool backed by an HTTP service. Set `health_path`, resolve connection config from the environment in `__init__`, and implement `_execute()` (not `execute()`), which returns the text for the agent and the citable sources it read. The base class adds a health check that feeds the monitor and `/health`, an invoke-time availability gate with readable "currently unavailable" messages, and a concurrency cap (`max_concurrency`, default 64; `web_search` and `fetch_webpage` use 3, and scholarly searches run one at a time).
 
 ```python
 import os

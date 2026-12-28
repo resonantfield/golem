@@ -584,17 +584,15 @@ class TestSynthesisAndDecisionSettings:
         limits = self._limits()
         assert limits.synthesis.max_tokens == 16384
         assert limits.synthesis.thinking_budget_tokens is None
-        assert limits.synthesis.target_words == 2000
         assert limits.decision.max_tokens == 8192
         assert limits.decision.thinking_budget_tokens is None
 
     def test_configured_values_parse(self) -> None:
         limits = self._limits(
-            synthesis={"max_tokens": 32768, "thinking_budget_tokens": 16384, "target_words": 900},
+            synthesis={"max_tokens": 32768, "thinking_budget_tokens": 16384},
             decision={"max_tokens": 4096, "thinking_budget_tokens": 1024},
         )
         assert limits.synthesis.thinking_budget_tokens == 16384
-        assert limits.synthesis.target_words == 900
         assert limits.decision.thinking_budget_tokens == 1024
 
     @pytest.mark.parametrize(
@@ -603,14 +601,13 @@ class TestSynthesisAndDecisionSettings:
             ("synthesis", {"max_tokens": 0}),
             ("synthesis", {"max_tokens": -1}),
             ("synthesis", {"thinking_budget_tokens": 0}),
-            ("synthesis", {"target_words": 0}),
             ("synthesis", {"max_tokens": 1000, "thinking_budget_tokens": 1000}),
             ("synthesis", {"max_tokens": 1000, "thinking_budget_tokens": 2000}),
             ("synthesis", {"unknown_key": 1}),
             ("decision", {"max_tokens": 0}),
             ("decision", {"thinking_budget_tokens": -5}),
             ("decision", {"max_tokens": 100, "thinking_budget_tokens": 100}),
-            ("decision", {"target_words": 5}),
+            ("decision", {"unknown_key": 1}),
         ],
     )
     def test_bad_values_are_rejected(self, section: str, values: dict[str, int]) -> None:

@@ -1,0 +1,126 @@
+"""What a research run reads from the conversation the client resends.
+
+Golem keeps no state between requests, so the research query, a clarifying
+question the user has just answered, and the previous exchange are all derived
+from the message history. Every step of a run reads the query through
+:func:`research_query`, so they all see the same text.
+"""
+
+from collections.abc import Sequence
+from dataclasses import dataclass
+
+from langchain_core.messages import AIMessage, BaseMessage, HumanMessage
+
+from golem.agent.research.worker import _message_text
+
+# Ends every clarifying question. Written by code, shown to the user, and found
+# again on the next turn, so changing it orphans questions already asked.
+CLARIFY_MARKER = '*Reply with your answer, or say "go ahead" to let me choose.*'
+
+
+@dataclass(frozen=True)
+class ResearchQuery:
+    """The query of a research run.
+
+    Args:
+        text: The query as every model call sees it. After a clarifying
+            question, the original question and the reply together.
+        user_text: Only what the user wrote, for the links that count as the
+            user's own. Golem's clarifying question is not part of it.
+        clarified: Whether the user has just answered a clarifying question.
+    """
+
+    text: str
+    user_text: str
+    clarified: bool = False
+
+
+def clarifying_reply(question: str) -> str:
+    """Return the reply that asks the user ``question``, ending with the marker."""
+    return f"{question.strip()}\n\n{CLARIFY_MARKER}"
+
+
+def _split_at_query(
+    messages: Sequence[BaseMessage],
+) -> tuple[ResearchQuery, Sequence[BaseMessage]]:
+    """Return the latest query and the messages that came before it.
+
+    Args:
+        messages: The conversation, or the part of it to read.
+
+    Returns:
+        The query, and the messages before the question that opened it. After a
+        clarifying question that is the original question, not the reply.
+    """
+    humans = [i for i, message in enumerate(messages) if isinstance(message, HumanMessage)]
+    if not humans:
+        text = _message_text(messages[-1]) if messages else ""
+        return ResearchQuery(text=text, user_text=text), []
+    latest = humans[-1]
+    asked = next(
+        (i for i in range(latest - 1, -1, -1) if isinstance(messages[i], AIMessage)), None
+    )
+    if asked is not None:
+        question = str(messages[asked].text).rstrip()
+        original = next((i for i in reversed(humans) if i < asked), None)
+        if question.endswith(CLARIFY_MARKER) and original is not None:
+            # ``.text`` reads only the text parts of a turn that carries images.
+            first, reply = str(messages[original].text), str(messages[latest].text)
+            question = question.removesuffix(CLARIFY_MARKER).strip()
+            query = ResearchQuery(
+                text=f"{first}\n\nGolem asked: {question}\nThe user replied: {reply}",
+                user_text=f"{first}\n\n{reply}",
+                clarified=True,
+            )
+            return query, messages[:original]
+    text = _message_text(messages[latest])
+    return ResearchQuery(text=text, user_text=text), messages[:latest]
+
+
+def research_query(messages: Sequence[BaseMessage]) -> ResearchQuery:
+    """Return the query a research run works on.
+
+    Args:
+        messages: The run's messages (the conversation history).
+
+    Returns:
+        The latest user turn. When the assistant turn before it is a clarifying
+        question, the original question and the reply together. Without a user
+        turn, the last message's text, or ``""``.
+    """
+    query, _earlier = _split_at_query(messages)
+    return query
+
+
+def previous_exchange(messages: Sequence[BaseMessage]) -> tuple[str, str] | None:
+    """Return the question and answer that came before the research query.
+
+    The answer is the latest assistant turn before the query, and the question
+    is the user turn before that. A run that never answered left no assistant
+    turn, so the exchange before it is found instead. A clarifying question is
+    not an answer: the exchange before the original question is used, and an
+    earlier question that was itself clarified is returned with its reply.
+
+    Args:
+        messages: The conversation history.
+
+    Returns:
+        The question and the answer, or ``None`` when there is no such pair or
+        one of the two has no text.
+    """
+    _query, earlier = _split_at_query(messages)
+    turns = [m for m in earlier if isinstance(m, HumanMessage | AIMessage)]
+    while turns and not isinstance(turns[-1], AIMessage):
+        turns.pop()
+    if not turns:
+        return None
+    answer = str(turns.pop().text)
+    while turns and not isinstance(turns[-1], HumanMessage):
+        turns.pop()
+    if not turns:
+        return None
+    asked, _before = _split_at_query(turns)
+    question = asked.text if asked.clarified else str(turns[-1].text)
+    if not question.strip() or not answer.strip():
+        return None
+    return question, answer

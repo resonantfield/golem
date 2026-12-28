@@ -186,14 +186,23 @@ async def setup_dependencies(
                     f"not the nested research shape (ResearchLimits)."
                 )
             _warn_unsupported_thinking_budget(name, topology, config)
+            role_backends = _resolve_role_backends(topology.role_backends)
             admission = AdmissionRouter(
                 router,
                 monitor,
-                _resolve_role_backends(topology.role_backends),
+                role_backends,
                 max_call_retries=topology.limits.max_call_retries,
                 supervisor_stall_timeout_seconds=topology.limits.supervisor_stall_timeout_seconds,
             )
-            graphs[name] = build_research_graph(registry, admission, topology)
+            graphs[name] = build_research_graph(
+                registry,
+                admission,
+                topology,
+                worker_context_tokens=min(
+                    config.backends[backend].max_context_tokens
+                    for backend in role_backends["worker"]
+                ),
+            )
             logger.info("Built graph", extra={"topology": name, "builder": "research"})
         else:
             logger.info(

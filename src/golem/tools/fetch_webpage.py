@@ -21,6 +21,7 @@ from golem.tools.provenance import (
     classify,
     record_derived,
     record_rejected,
+    source_number,
     was_rejected,
 )
 from golem.urls import extract_links, normalize_url
@@ -41,6 +42,16 @@ _LAUNCH = urllib.parse.quote(json.dumps({"stealth": True}))
 # HTTP status codes used for classification (named to satisfy ruff's magic-value rule).
 _UNAUTHORIZED = 401
 _FORBIDDEN = 403
+_NOT_FOUND = 404
+_GONE = 410
+_FIRST_ERROR_STATUS = 400
+
+# Browserless reports the target page's own status in this /content header.
+_PAGE_STATUS_HEADER = "X-Response-Code"
+
+# A page whose site answered with an error status is kept only from this many
+# extracted characters on: some sites answer 403 first and then load.
+_ERROR_PAGE_MIN_CHARS: int = 1500
 
 # Below this many extracted chars from a non-empty page, treat the result as an
 # interstitial rather than content. A secondary net only: the Wikipedia
@@ -84,8 +95,7 @@ PROVENANCE_REJECTION = (
 # PROVENANCE_REJECTION so the tool node bills the repeat.
 PROVENANCE_REPEAT_REJECTION = (
     "you already tried this URL in this run and it was refused. Do not retry it or "
-    "variants of it. Use a URL from your search results, or record this angle in "
-    "`uncovered`."
+    "variants of it. Use a URL from your search results, or move on."
 )
 
 _REJECT_MESSAGES: dict[RejectReason, str] = {
@@ -111,9 +121,20 @@ _TITLE_PATTERNS: tuple[tuple[re.Pattern[str], RejectReason], ...] = (
     ),
 )
 
+# Titles of block pages that answer 200, checked against the first heading as
+# well: such a page often carries its message only there. Observed in the runs
+# of 2026-12-27.
+_BLOCK_NAME_RE = re.compile(
+    r"^\s*(are you a robot\?|making sure you['\u2019]re not a bot!|client challenge"
+    r"|service unavailable|403 error)\s*(\|.*)?$",
+    re.IGNORECASE,
+)
+_FIRST_HEADING_RE = re.compile(r"^#{1,6}[ \t]+(.+?)[ \t]*$", re.MULTILINE)
+
 # Verbatim content markers, checked against the first _SIGNATURE_SCAN_CHARS of
 # extracted markdown. The first four entries are the pre-existing anti-bot
-# markers; the rest are the cases observed in the 2026-08-26 run.
+# markers; the last two are from the runs of 2026-12-27 and the rest from the
+# 2026-08-26 run.
 _CONTENT_MARKERS: tuple[tuple[str, RejectReason], ...] = (
     ("Verification successful", RejectReason.BOT_BLOCK),
     ("Enable JavaScript and cookies to continue", RejectReason.BOT_BLOCK),
@@ -125,6 +146,8 @@ _CONTENT_MARKERS: tuple[tuple[str, RejectReason], ...] = (
     ("There was a problem providing the content you requested", RejectReason.BOT_BLOCK),
     ("Wikipedia does not have an article with this exact name", RejectReason.NOT_FOUND),
     ("The page you were looking for has been moved or no longer exists", RejectReason.NOT_FOUND),
+    ("Performing security verification", RejectReason.BOT_BLOCK),
+    ("Please confirm you are a human by completing the captcha", RejectReason.BOT_BLOCK),
 )
 
 # Trailing junk to strip from a URL argument: HTML entities (named or
@@ -213,7 +236,8 @@ class FetchWebpageTool(ExternalTool[FetchWebpageArgs]):
 
         Returns:
             A ``(text, sources)`` pair. ``text`` is extracted markdown (possibly
-            truncated with a marker), an informational no-extraction message, or
+            truncated with a marker, and headed by the page's source number when
+            the run numbers its sources), an informational no-extraction message, or
             a soft failure message on a known network or HTTP error. ``sources``
             holds the read page only on a successful extraction.
         """
@@ -280,21 +304,26 @@ class FetchWebpageTool(ExternalTool[FetchWebpageArgs]):
 
         # Run lxml parsing off the event loop so it does not block other tasks.
         markdown, title, canonical = await asyncio.to_thread(self._extract, resp.text)
-        if not markdown:
-            return f"Could not extract readable content from {target_url}", []
-        rejection = self._reject_reason(markdown, title)
+        rejection = self._status_reject_reason(
+            resp.headers.get(_PAGE_STATUS_HEADER), len(markdown or "")
+        )
+        if rejection is None:
+            if not markdown:
+                return f"Could not extract readable content from {target_url}", []
+            rejection = self._reject_reason(markdown, title)
         if rejection is not None:
             reason, detail = rejection
             logger.warning(
                 "fetch_webpage: rejected page",
                 extra={
                     "url": target_url,
-                    "extracted_chars": len(markdown),
+                    "extracted_chars": len(markdown or ""),
                     "reason": reason.value,
                     "signature": detail,
                 },
             )
             raise ToolError(_REJECT_MESSAGES[reason])
+        assert markdown is not None  # an empty page was returned or refused above
         # Attribute the citation to the page that was actually served. Many sites
         # soft-redirect an unknown path to a section landing page and return 200
         # with genuine content, so three guessed addresses can be one document.
@@ -309,8 +338,13 @@ class FetchWebpageTool(ExternalTool[FetchWebpageArgs]):
         # must not license a later fetch) and resolved against the URL the content
         # actually came from.
         record_derived(extract_links(markdown, final_url))
-        source = Source(url=final_url, title=title, origin=origin)
-        return self._truncate(markdown, args.max_chars), [source]
+        ref = source_number(final_url)
+        source = Source(url=final_url, title=title, origin=origin, ref=ref)
+        text = self._truncate(markdown, args.max_chars)
+        if ref is not None:
+            # Added after the truncation, so it does not use up max_chars.
+            text = f"Source S{ref}: {title or 'untitled'}\n{final_url}\n\n{text}"
+        return text, [source]
 
     @staticmethod
     def _accept_canonical(canonical: str | None, requested: str) -> str | None:
@@ -369,11 +403,33 @@ class FetchWebpageTool(ExternalTool[FetchWebpageArgs]):
         return cleaned
 
     @staticmethod
+    def _status_reject_reason(code: str | None, chars: int) -> tuple[RejectReason, str] | None:
+        """Return why the target site's status refuses this page, or ``None``.
+
+        Args:
+            code: The page status Browserless reported, or ``None``. A value
+                that is not a number is ignored.
+            chars: How many characters were extracted from the page.
+
+        Returns:
+            A ``(reason, signature)`` pair for an error status on a page with
+            little text, else ``None``.
+        """
+        if code is None or not code.strip().isdecimal():
+            return None
+        status = int(code)
+        if status < _FIRST_ERROR_STATUS or chars >= _ERROR_PAGE_MIN_CHARS:
+            return None
+        gone = status in (_NOT_FOUND, _GONE)
+        return RejectReason.NOT_FOUND if gone else RejectReason.BOT_BLOCK, f"status: {status}"
+
+    @staticmethod
     def _reject_reason(markdown: str, title: str | None) -> tuple[RejectReason, str] | None:
         """Return why this page must be refused, or ``None`` to accept it.
 
-        Three checks in order: anchored title patterns, verbatim content markers
-        over the first :data:`_SIGNATURE_SCAN_CHARS`, then the length floor. The
+        Checks in order: anchored title patterns (the block page names also
+        against the first heading), verbatim content markers over the first
+        :data:`_SIGNATURE_SCAN_CHARS`, then the length floor. The
         title and marker families do the real work; the floor is a secondary net,
         since a not-found page can be enormous (Wikipedia's sister-project
         boilerplate ran to 13,128 characters).
@@ -394,6 +450,10 @@ class FetchWebpageTool(ExternalTool[FetchWebpageArgs]):
                 if pattern.match(title):
                     return reason, f"title: {title}"
         head = markdown[:_SIGNATURE_SCAN_CHARS]
+        heading = _FIRST_HEADING_RE.search(head)
+        for name in (title, heading.group(1) if heading else None):
+            if name and _BLOCK_NAME_RE.match(name):
+                return RejectReason.BOT_BLOCK, f"block page: {name}"
         for marker, reason in _CONTENT_MARKERS:
             if marker in head:
                 return reason, marker

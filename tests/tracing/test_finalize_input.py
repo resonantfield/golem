@@ -1,8 +1,7 @@
 """The ``worker.finalize`` span records what the finalize call was given.
 
 The finalize call reads a cleaned, trimmed copy of the worker transcript. These
-attributes make the trim, and a transcript that ends on an unexecuted tool
-call, visible in a trace.
+attributes make the trim visible in a trace.
 """
 
 from collections.abc import Iterator, Mapping
@@ -20,7 +19,6 @@ from langchain_core.messages import (
 from golem import tracing
 from golem.agent.research.models import DraftState
 from golem.agent.research.worker import (
-    _FINALIZE_TRANSCRIPT_CHAR_BUDGET,
     _finalize,
     _trim_transcript,
 )
@@ -83,14 +81,13 @@ class TestTrimResult:
     def test_over_budget_reports_what_was_removed(self) -> None:
         transcript: list[BaseMessage] = [
             HumanMessage(content="s" * 10),
-            AIMessage(content="a" * 10),
             *[AIMessage(content="m" * 50) for _ in range(4)],
             AIMessage(content="n" * 20),
         ]
         trimmed = _trim_transcript(transcript, char_budget=60)
-        assert [len(str(m.content)) for m in trimmed.messages] == [10, 10, 20]
-        assert (trimmed.messages_total, trimmed.messages_dropped) == (7, 4)
-        assert (trimmed.chars_total, trimmed.chars_dropped, trimmed.chars_limit) == (240, 200, 60)
+        assert [len(str(m.content)) for m in trimmed.messages] == [10, 20]
+        assert (trimmed.messages_total, trimmed.messages_dropped) == (6, 4)
+        assert (trimmed.chars_total, trimmed.chars_dropped, trimmed.chars_limit) == (230, 200, 60)
 
 
 class TestFinalizeSpanAttributes:
@@ -109,7 +106,7 @@ class TestFinalizeSpanAttributes:
         assert got[PREFIX + "messages_dropped"] == 0
         assert got[PREFIX + "chars_total"] == len("the subtask") + len("draft findings")
         assert got[PREFIX + "chars_dropped"] == 0
-        assert got[PREFIX + "chars_limit"] == _FINALIZE_TRANSCRIPT_CHAR_BUDGET
+        assert got[PREFIX + "chars_limit"] == FinalizeSettings().transcript_max_chars
         assert got[PREFIX + "ends_on_tool_call"] is False
 
     async def test_transcript_over_the_budget(self, mem: MemoryTracing) -> None:
@@ -132,11 +129,11 @@ class TestFinalizeSpanAttributes:
         assert got[PREFIX + "chars_total"] == chars(clean)
         assert got[PREFIX + "chars_dropped"] == chars(clean) - chars(sent)
         assert got[PREFIX + "chars_dropped"] > 0
-        assert got[PREFIX + "chars_limit"] == _FINALIZE_TRANSCRIPT_CHAR_BUDGET
-        assert chars(sent) <= _FINALIZE_TRANSCRIPT_CHAR_BUDGET
+        assert got[PREFIX + "chars_limit"] == FinalizeSettings().transcript_max_chars
+        assert chars(sent) <= FinalizeSettings().transcript_max_chars
         assert got[PREFIX + "ends_on_tool_call"] is False
 
-    async def test_transcript_ending_on_an_assistant_tool_call(self, mem: MemoryTracing) -> None:
+    async def test_unanswered_tool_call_at_the_end_is_not_sent(self, mem: MemoryTracing) -> None:
         transcript: list[BaseMessage] = [
             SystemMessage(content="worker system prompt"),
             HumanMessage(content="the subtask"),
@@ -146,9 +143,10 @@ class TestFinalizeSpanAttributes:
             HumanMessage(content="[budget reminder] wrap up now"),
         ]
         got, sent = await _finalize_traced(mem, transcript)
-        assert isinstance(sent[-1], AIMessage) and sent[-1].tool_calls
-        assert got[PREFIX + "ends_on_tool_call"] is True
-        assert got[PREFIX + "messages_dropped"] == 0
+        assert isinstance(sent[-1], ToolMessage)
+        assert got[PREFIX + "ends_on_tool_call"] is False
+        assert got[PREFIX + "messages_total"] == 4
+        assert got[PREFIX + "messages_dropped"] == 1
 
     async def test_untraced_finalize_sends_the_same_messages(self, mem: MemoryTracing) -> None:
         transcript: list[BaseMessage] = [

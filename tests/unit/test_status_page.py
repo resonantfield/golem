@@ -635,7 +635,7 @@ def test_research_limits_are_grouped_by_section() -> None:
         "limits.supervisor.max_total_tokens: 120000",
     ]
     finalize = _group_with(groups, "limits.finalize.max_tokens: 8192")
-    assert len(finalize) == 7
+    assert len(finalize) == 9
     assert all(line.startswith("limits.finalize.") for line in finalize)
     run_caps = _group_with(groups, "limits.max_workers: 9")
     assert "limits.max_rounds: 4" in run_caps
