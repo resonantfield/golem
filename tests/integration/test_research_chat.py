@@ -103,11 +103,12 @@ def _reads_a_page(label: str) -> list[httpx.Response]:
 
 
 INTERIM_PROMPT = (
-    "Write a short interim report for a user who is waiting for the full one. Use only the "
-    "findings below. Start with one short paragraph that gives the most likely answer so far. "
-    "Then list up to five of the most useful facts as plain bullet points. If something "
-    "important is still open, say so in one sentence. No headings, no bold labels, no source "
-    "numbers. Write in the language of the question. In English, use American spelling."
+    "Write a short interim report for a reader who is waiting for the full one. Address the "
+    'reader as "you". Use only the findings below. Start with one short paragraph that gives '
+    "the most likely answer so far. Then list up to five of the most useful facts as plain "
+    "bullet points. If something important is still open, say so in one sentence. No headings, "
+    "no bold labels, no source numbers. Write in the language of the question. In English, use "
+    "American spelling."
 )
 
 
@@ -367,7 +368,7 @@ FIRST_LINE = (
     "> **Interim report.** Early findings, not yet compared with each other. "
     "The full report follows below."
 )
-END_LINE = "*End of the interim report.*"
+END_LINE = "*End of the interim report. Golem is now writing the full report.*"
 EARLY = "Probably alpha."
 FRAME = f"{FIRST_LINE}\n\n{EARLY}\n\n{END_LINE}\n\n---\n\n"
 TWO_ROUNDS = [_plan("alpha", "beta"), _continue("gamma"), DONE, "The report [1]."]

@@ -51,6 +51,8 @@ class BackendConfig(BaseModel):
             trailing ``/v1`` removed.
         model_name: Model identifier as reported by the server.
         capabilities: Set of capability tags (e.g. ``{"text", "vision", "reasoning"}``).
+            Only ``vision`` changes behavior: images are sent to a backend only
+            when it is listed (see :attr:`vision`).
         server_type: The backend's server implementation, which selects the
             health-probe strategy: ``"llama-server"`` (launch with ``--metrics``
             for rich probing), ``"vllm"``, or ``"openai-generic"`` (liveness
@@ -99,6 +101,10 @@ class BackendConfig(BaseModel):
             ``reasoning_budget_message``). Only then are the research
             supervisor's configured thinking budgets sent. Allowed only with
             ``server_type: llama-server``; ``load_config`` rejects it elsewhere.
+        max_images_per_request: How many images one request to this backend may
+            carry, at least 1. The newest are kept and each older one is
+            replaced by a short text. Set it to the server's own limit when
+            that is lower.
     """
 
     url: str
@@ -116,6 +122,12 @@ class BackendConfig(BaseModel):
         default_factory=_default_thinking_off_kwargs
     )
     supports_thinking_budget: bool = False
+    max_images_per_request: int = Field(default=4, ge=1)
+
+    @property
+    def vision(self) -> bool:
+        """Whether this backend is declared to accept images."""
+        return "vision" in self.capabilities
 
 
 class TopologyLimits(BaseModel):

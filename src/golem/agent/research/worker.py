@@ -38,7 +38,7 @@ from langgraph.types import StreamWriter
 from pydantic import ValidationError
 
 from golem import tracing
-from golem.agent.nodes import execute_tools
+from golem.agent.nodes import TOOL_IMAGE_MARKER, execute_tools, offered_tool_schemas
 from golem.agent.prompts import (
     FINALIZE_DRAFT_GUIDANCE,
     FINALIZE_SYSTEM_PROMPT,
@@ -123,6 +123,31 @@ WORKER_SYSTEM_PROMPT = (
     "Emit that JSON object as your final answer, once, with no surrounding prose "
     "and no tool call."
 )
+
+# Added below the calculator line when the worker is offered the tool.
+_VIEW_IMAGE_LINE = (
+    "- view_image: look at one picture listed on a page you read. Use it when a "
+    "chart, diagram, label or photo holds information the text does not. Say in your "
+    "answer what you saw and cite the page it came from. Give exact values only when "
+    "they are printed in the image; otherwise call them estimates."
+)
+
+
+def worker_system_prompt(*, view_image: bool) -> str:
+    """Return the static worker instructions.
+
+    Args:
+        view_image: Whether the worker is offered ``view_image``.
+
+    Returns:
+        :data:`WORKER_SYSTEM_PROMPT`, with the tool's line below the calculator's
+        when it is offered.
+    """
+    if not view_image:
+        return WORKER_SYSTEM_PROMPT
+    tools, rest = WORKER_SYSTEM_PROMPT.split("\n\nEach page you read has", 1)
+    return f"{tools}\n{_VIEW_IMAGE_LINE}\n\nEach page you read has{rest}"
+
 
 # Fallback worker call budget used to size a worker's recursion_limit when the
 # caller does not pass its own. Mirrors the shipped research worker role budget
@@ -498,6 +523,7 @@ def build_research_worker(
     config: TopologyConfig,
     *,
     worker_context_tokens: int | None = None,
+    worker_vision: bool = False,
 ) -> Any:  # noqa: ANN401 -- CompiledGraph type not exported from langgraph public API
     """Build the reusable research-worker loop graph.
 
@@ -524,6 +550,8 @@ def build_research_worker(
         worker_context_tokens: The smallest context window among the worker
             backends, which sizes the wrap-up reminder, or ``None`` to leave the
             window out of it.
+        worker_vision: Whether a configured worker backend can see images. If
+            not, ``view_image`` is not offered.
 
     Returns:
         A compiled LangGraph ready for ``ainvoke``/``astream``.
@@ -539,7 +567,9 @@ def build_research_worker(
         )
     worker_limits = _worker_limits(limits)
     worker_turn_max_tokens = limits.worker_turn_max_tokens
-    tool_schemas = registry.to_schemas(tags={RESEARCH_TAG}) or None
+    tool_schemas = (
+        offered_tool_schemas(registry, vision=worker_vision, tags={RESEARCH_TAG}) or None
+    )
     offered_tools = [str(schema.function["name"]) for schema in tool_schemas or []]
     stream_thinking = config.stream_thinking
 
@@ -861,9 +891,31 @@ def _parse_worker_result(content: str) -> WorkerResult:
 
 
 def _message_text(message: BaseMessage) -> str:
-    """Return a message's content as a plain string."""
+    """Return a message's text: its text parts, joined with a blank line.
+
+    Image data never comes out of here, so the text is safe to use as a query, to
+    count and to log.
+    """
     content = message.content
-    return content if isinstance(content, str) else str(content)
+    if isinstance(content, str):
+        return content
+    texts = [
+        part if isinstance(part, str) else str(part.get("text") or "")
+        for part in content
+        if isinstance(part, str) or part.get("type") == "text"
+    ]
+    return "\n\n".join(text for text in texts if text)
+
+
+def _message_images(message: BaseMessage) -> list[dict[str, Any]]:
+    """Return a message's ``image_url`` parts, unchanged and in order."""
+    if isinstance(message.content, str):
+        return []
+    return [
+        part
+        for part in message.content
+        if isinstance(part, dict) and part.get("type") == "image_url"
+    ]
 
 
 def _is_nudge(message: BaseMessage) -> bool:
@@ -873,6 +925,13 @@ def _is_nudge(message: BaseMessage) -> bool:
     builder strips nudge turns regardless of how a future nudge is shaped.
     """
     return _message_text(message).startswith(_NUDGE_PREFIX)
+
+
+def _is_tool_images(message: BaseMessage) -> bool:
+    """Return whether a message carries the pictures of the tool turn before it."""
+    return isinstance(message, HumanMessage) and _message_text(message).startswith(
+        TOOL_IMAGE_MARKER
+    )
 
 
 def _noop_writer(_event: object) -> None:
@@ -926,10 +985,13 @@ def _drop_unanswered_call(messages: list[BaseMessage]) -> list[BaseMessage]:
 
 
 def _split_turns(messages: list[BaseMessage]) -> list[list[BaseMessage]]:
-    """Group messages into turns: each message with the tool results after it."""
+    """Group messages into turns: each message with the tool results after it.
+
+    The message with a turn's pictures belongs to that turn as well.
+    """
     turns: list[list[BaseMessage]] = []
     for message in messages:
-        if isinstance(message, ToolMessage) and turns:
+        if (isinstance(message, ToolMessage) or _is_tool_images(message)) and turns:
             turns[-1].append(message)
         else:
             turns.append([message])
@@ -1038,8 +1100,8 @@ def _terminal_turn_state(message: AIMessage) -> DraftState:
 def _draft_state(transcript: Sequence[BaseMessage]) -> DraftState:
     """Derive the draft state from a worker transcript.
 
-    Scans back to the last assistant turn, skipping tool results and wrap-up
-    nudge turns, and classifies it with :func:`_terminal_turn_state`. A
+    Scans back to the last assistant turn, skipping tool results, their pictures
+    and wrap-up nudge turns, and classifies it with :func:`_terminal_turn_state`. A
     transcript with no assistant turn after the seed (a loop whose first call
     failed) is ABSENT.
 
@@ -1052,7 +1114,7 @@ def _draft_state(transcript: Sequence[BaseMessage]) -> DraftState:
     for message in reversed(transcript):
         if isinstance(message, AIMessage):
             return _terminal_turn_state(message)
-        if isinstance(message, ToolMessage) or _is_nudge(message):
+        if isinstance(message, ToolMessage) or _is_tool_images(message) or _is_nudge(message):
             continue
         break  # a seed turn: nothing after it was an assistant turn
     return DraftState.ABSENT
@@ -1122,9 +1184,10 @@ async def _finalize(
     schema = WorkerResult.model_json_schema()
     # Drop wrap-up nudge turns and any SystemMessage (the worker's own seed
     # prompt): finalize supplies its own system prompt at position 0, and vLLM
-    # rejects a second, mid-conversation system message with HTTP 400.
+    # rejects a second, mid-conversation system message with HTTP 400. Pictures
+    # are left out: the worker has already written down what it saw.
     clean = [
-        message
+        HumanMessage(content=_message_text(message)) if _is_tool_images(message) else message
         for message in transcript
         if not _is_nudge(message) and not isinstance(message, SystemMessage)
     ]
@@ -1472,6 +1535,7 @@ async def run_worker(
     worker_max_llm_calls: int = _DEFAULT_WORKER_MAX_LLM_CALLS,
     user_urls: Sequence[str] = (),
     finalize_settings: FinalizeSettings | None = None,
+    view_image: bool = False,
 ) -> Finding:
     """Drive one worker end to end and assemble its Finding.
 
@@ -1514,6 +1578,8 @@ async def run_worker(
         finalize_settings: The finalize call's parameters and salvage switch
             (``limits.finalize`` in the research config). ``None`` uses the
             config defaults.
+        view_image: Whether the worker graph offers ``view_image``, which adds
+            its line to the worker's instructions.
 
     Returns:
         The assembled :class:`Finding`.
@@ -1550,6 +1616,7 @@ async def run_worker(
                 status_writer=status_writer,
                 worker_max_llm_calls=worker_max_llm_calls,
                 finalize_settings=finalize_settings or FinalizeSettings(),
+                view_image=view_image,
             )
         finally:
             deactivate(token)
@@ -1582,6 +1649,7 @@ async def _run_worker_inner(
     status_writer: StreamWriter | None,
     worker_max_llm_calls: int,
     finalize_settings: FinalizeSettings,
+    view_image: bool,
 ) -> Finding:
     """Drive the worker loop and finalize, inside an active provenance registry.
 
@@ -1602,11 +1670,14 @@ async def _run_worker_inner(
         status_writer: The research graph's status writer, or ``None``.
         worker_max_llm_calls: The worker's own LLM-call budget.
         finalize_settings: The finalize call's parameters and salvage switch.
+        view_image: Whether the worker graph offers ``view_image``.
 
     Returns:
         The assembled :class:`Finding`.
     """
-    system_prompt = assemble_system_prompt(WORKER_SYSTEM_PROMPT, project_context, date_line)
+    system_prompt = assemble_system_prompt(
+        worker_system_prompt(view_image=view_image), project_context, date_line
+    )
     messages: list[BaseMessage] = [
         SystemMessage(content=system_prompt),
         HumanMessage(content=_frame_subtask(subtask, background)),

@@ -13,7 +13,7 @@ INTERIM_FIRST_LINE = (
     "> **Interim report.** Early findings, not yet compared with each other. "
     "The full report follows below."
 )
-INTERIM_END_LINE = "*End of the interim report.*"
+INTERIM_END_LINE = "*End of the interim report. Golem is now writing the full report.*"
 
 # The end line with the rule under it. The rule is optional because a client may
 # trim the text it stores.
@@ -21,7 +21,7 @@ _INTERIM_END_RE = re.compile(rf"^{re.escape(INTERIM_END_LINE)}[ \t]*$(?:\s*^---[
 
 
 def clean_interim_text(text: str) -> str:
-    """Return a model's interim report without ``[n]`` markers and end lines.
+    """Return a model's interim report without ``[n]`` markers and end line.
 
     Args:
         text: The model's reply.

@@ -3,8 +3,8 @@
 import asyncio
 import logging
 import time
-from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
-from contextlib import asynccontextmanager
+from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Sequence
+from contextlib import aclosing, asynccontextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -15,11 +15,13 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import HTMLResponse, PlainTextResponse, RedirectResponse, StreamingResponse
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, SystemMessage
 from pydantic import ValidationError
+from starlette.types import Send
 
 from golem import tracing
 from golem.agent.prompts import current_date_line, resolve_golem_md
 from golem.agent.research.conversation import previous_exchange
 from golem.agent.research.graph import parse_continuation, research_recursion_limit
+from golem.agent.research.worker import _message_text
 from golem.agent.state import BudgetUsage
 from golem.api.dependencies import get_graph, setup_dependencies, teardown_dependencies
 from golem.api.error_reply import (
@@ -37,6 +39,7 @@ from golem.api.failures import (
     log_run_failed,
     mark_failure_on_root,
 )
+from golem.api.graph_run import GraphRun
 from golem.api.models import (
     ChatCompletionChoice,
     ChatCompletionRequest,
@@ -596,7 +599,7 @@ def create_app(config: GolemConfig | None = None) -> FastAPI:
                 if include_usage
                 else None
             )
-            return StreamingResponse(
+            return _GraphStreamingResponse(
                 _stream_graph(
                     graph,
                     initial_state,
@@ -623,8 +626,9 @@ def create_app(config: GolemConfig | None = None) -> FastAPI:
         # topologies: every LLM call of the run, research workers included,
         # records into it.
         usage_tally, usage_token = activate_usage_tally()
+        run = GraphRun(graph, config, thread_id=thread_id, correlation_id=correlation_id)
         try:
-            result = await graph.ainvoke(initial_state, config=config)
+            result = await run.invoke(initial_state)
         except RUN_FAILURE_TYPES as exc:
             # An expected way for a run to end: a backend refused, failed, timed
             # out or could not be reached. Nothing has been sent yet, so the
@@ -636,6 +640,7 @@ def create_app(config: GolemConfig | None = None) -> FastAPI:
             mark_failure_on_root(failure)
             return failure_response(failure)
         finally:
+            run.close()
             _log_request_usage(usage_tally, correlation_id=correlation_id, thread_id=thread_id)
             if tracing.is_active():
                 tracing.annotate(tracing.REQUEST_SCOPE, usage_attributes(usage_tally))
@@ -792,7 +797,8 @@ def react_user_urls(messages: Sequence[BaseMessage]) -> list[str]:
     pasted in turn 1 and followed up on in turn 4 must still classify as ``USER``
     when it is fetched. This deliberately differs from the research topology,
     which seeds from what its planner reads: the latest query plus the previous
-    exchange or the carried-forward report.
+    exchange or the carried-forward report. Only the text of a turn is read: an
+    attached image's address or data is not a link the user gave.
 
     Args:
         messages: The converted request messages (full conversation history).
@@ -805,9 +811,7 @@ def react_user_urls(messages: Sequence[BaseMessage]) -> list[str]:
     for message in messages:
         if not isinstance(message, HumanMessage):
             continue
-        content = message.content
-        text = content if isinstance(content, str) else str(content)
-        for url in extract_urls(text):
+        for url in extract_urls(_message_text(message)):
             if url not in seen:
                 seen.add(url)
                 urls.append(url)
@@ -835,6 +839,25 @@ def _resolve_topology(config: GolemConfig, model_name: str) -> str:
         if topology.display_name == model_name:
             return key
     raise ModelNotFoundError(f"Model '{model_name}' not found.")
+
+
+class _GraphStreamingResponse(StreamingResponse):
+    """A streaming response that closes its body when it ends, however it ends.
+
+    Starlette leaves the body generator of a client that went away to the garbage
+    collector, so the graph behind it would run on until then.
+    """
+
+    async def stream_response(self, send: Send) -> None:
+        """Send the body, then close it.
+
+        Args:
+            send: The ASGI send callable.
+        """
+        body = self.body_iterator
+        assert isinstance(body, AsyncGenerator)  # _stream_graph is the only caller's body
+        async with aclosing(body):
+            await super().stream_response(send)
 
 
 async def _stream_graph(
@@ -891,8 +914,9 @@ async def _stream_graph(
     # in the endpoint would not reach the graph. Held locally so the usage chunk
     # after the finally can still read it once it is deactivated.
     usage_tally, usage_token = activate_usage_tally()
+    run = GraphRun(graph, config, thread_id=thread_id, correlation_id=correlation_id)
     try:
-        async for event in graph.astream(initial_state, config, stream_mode="custom"):
+        async for event in run.events(initial_state):
             if isinstance(event, StatusEvent):
                 # One visible line per phase. A status identical to the last
                 # visible one (a heartbeat re-emitting the same line) becomes an
@@ -937,6 +961,8 @@ async def _stream_graph(
         # A fixed text in place of the answer, sent the way an answer is.
         yield format_token(failure_chat_text(failure, correlation_id))
     finally:
+        # The final state has been read, or never will be.
+        run.close()
         # Logged here, not after the finally: a client disconnect cancels this
         # generator, skipping everything below, so the log is the only record of
         # what a cancelled run consumed.

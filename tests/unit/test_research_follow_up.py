@@ -138,7 +138,10 @@ async def test_only_the_text_of_a_question_with_an_image_is_used() -> None:
         "what is this?",
         "a mat",
     )
-    assert _exchange(_seed([("user", [image]), answer, ("user", "q")])) == (None, None)
+    assert _exchange(_seed([("user", [image]), answer, ("user", "q")])) == (
+        "Explain what the attached image shows.",
+        "a mat",
+    )
 
 
 async def test_both_texts_are_limited_and_cut_at_a_line_break() -> None:

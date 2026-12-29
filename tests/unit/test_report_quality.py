@@ -87,10 +87,64 @@ def _synthesis_system() -> str:
     return str(synthesize_messages("q", [], [], "")[0].content)
 
 
-def test_report_prompt_ends_with_the_exact_writing_rules() -> None:
-    system = _synthesis_system()
-    assert system.endswith("do not fill them from your own knowledge.\n\n" + _WRITING_RULES)
-    assert "Aim for about" not in system
+def test_writing_brief_comes_after_the_findings() -> None:
+    system, human = (str(m.content) for m in synthesize_messages("q", [], [], ""))
+    assert system.endswith("do not fill them from your own knowledge.")
+    assert human.endswith(
+        "Gaps to surface:\n\n(no gaps flagged)\n\nYour writing brief:\n\n" + _WRITING_RULES
+    )
+    assert "Aim for about" not in system + human
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("Unknown [Gaps]. Also [gaps], [GAPS].", "Unknown. Also,."),
+        ("[Gaps] first", " first"),
+        (
+            "A [3], a [link](https://x.test/), [Gaps](https://x.test/), [gap] and [the gaps].",
+            "A [3], a [link](https://x.test/), [Gaps](https://x.test/), [gap] and [the gaps].",
+        ),
+        ("No marker.\n\n  Spaces  stay.", "No marker.\n\n  Spaces  stay."),
+    ],
+)
+def test_gaps_markers_are_removed(text: str, expected: str) -> None:
+    assert citations.strip_gaps_markers(text) == expected
+
+
+class _ReportAdmission:
+    """Answers the synthesis calls from a list."""
+
+    def __init__(self, *replies: str) -> None:
+        self.replies = list(replies)
+        self.messages: list[list[BaseMessage]] = []
+
+    async def chat(
+        self, role: str, messages: list[BaseMessage], **kwargs: object
+    ) -> tuple[AIMessage, TokenUsage]:
+        self.messages.append(messages)
+        message = AIMessage(
+            content=self.replies.pop(0), response_metadata={"finish_reason": "stop"}
+        )
+        return message, TokenUsage()
+
+
+async def test_gaps_markers_are_removed_from_the_report_and_from_a_repair() -> None:
+    admission = _ReportAdmission(
+        "One [1]. Unknown [Gaps]. Two [9].", "One [1]. Unknown [gaps]. Two."
+    )
+    finding = _finding("One [S1].", (1, "one"))
+    update = await synthesize(
+        _state(findings=[finding]),
+        admission=admission,  # type: ignore[arg-type]  # structural stand-in
+        limits=_limits(),
+        emitter=CollectingStatusEmitter(),
+    )
+    # The repair call sees the cleaned report on top of the same messages.
+    first, repair = admission.messages
+    assert repair[: len(first)] == first
+    assert repair[len(first)].content == "One [1]. Unknown. Two [9]."
+    assert update["report"].startswith("One [1]. Unknown. Two.\n\n## Sources")
 
 
 def test_report_prompt_explains_the_numbers_on_claims() -> None:

@@ -121,7 +121,7 @@ Each key under `backends` is a free label that topologies use to refer to the ba
 | `url` | string | required | The server's OpenAI-compatible base URL, normally ending in `/v1`. Chat calls go to `{url}/chat/completions`; health probes use the same URL with a trailing `/v1` removed. |
 | `model_name` | string | required | Sent as `model` in every chat request. The status page flags a mismatch with the model the server reports. |
 | `server_type` | `llama-server`, `vllm` or `openai-generic` | required | Selects the health-probe strategy (below). It does not change the request format. |
-| `capabilities` | list of strings | required | Display only. The status page reads whether `vision` is listed and shows it beside the vision support a llama-server reports. No other tag has any effect, and no request routing uses them. |
+| `capabilities` | list of strings | required | Only `vision` has an effect. Images are sent to a backend only when it is listed; otherwise each one is replaced by `[image not shown: this model cannot see images]`. It also decides who is offered `view_image` (see [Tools](#tools)), and the status page shows it beside the vision support a llama-server reports. Request routing does not use the tags. |
 | `slots` | int | `1` | Concurrent research LLM calls Golem places on this backend (below). |
 | `llm_request_timeout_seconds` | float | `900.0` | HTTP timeout for chat calls (below). |
 | `reasoning_format` | string or `null` | `null` | `deepseek` moves inline `<think>...</think>` text out of the message content into the reasoning. Any other value, or `null`, leaves content as the server returned it. Reasoning the server returns in a separate field (`reasoning` or `reasoning_content`) is read either way. |
@@ -129,6 +129,7 @@ Each key under `backends` is a free label that topologies use to refer to the ba
 | `thinking_off_kwargs` | map | `{enable_thinking: false}` | Sent as `chat_template_kwargs` only on the research worker's finalize salvage retry, using the values of whichever backend serves that call. `{}` sends nothing, so the retry runs with the backend's default thinking behavior. |
 | `supports_thinking_budget` | bool | `false` | When true, a research supervisor call that has a thinking budget configured (`limits.synthesis.thinking_budget_tokens`, `limits.decision.thinking_budget_tokens`) sends it as llama.cpp's `reasoning_budget_tokens` and `reasoning_budget_message` request fields. Thinking stays on; the cap only bounds it. Allowed only with `server_type: llama-server`. When false the budget is not sent, and startup logs one warning if a budget is configured for a topology whose supervisor backend lacks the flag. |
 | `max_context_tokens` | int | `8192` | The status page compares it with the context size the server reports. On a research `worker` backend it also decides when a worker is reminded to wrap up: after a call whose prompt filled more than 75 percent of the smallest value among the worker backends. Set it on every worker backend, or the low default makes that reminder come early. Golem does not truncate prompts by it. |
+| `max_images_per_request` | int | `4` | Most images one request to this backend carries, at least 1. The newest are kept and each older one is replaced by `[image no longer shown]`. Set it to the server's own limit if that is lower. No effect without `vision`. |
 | `mtp_enabled` | bool | `false` | Placeholder with no function. |
 | `max_predict_tokens` | int | `4096` | Placeholder with no function; never sent. |
 
@@ -328,6 +329,9 @@ curl -s http://localhost:8100/v1/chat/completions \
 | `golem.tools.calculator.CalculatorTool` | `utility`, `research` | nothing |
 | `golem.tools.web_search.WebSearchTool` | `research` | `SEARXNG_URL` |
 | `golem.tools.fetch_webpage.FetchWebpageTool` | `research` | `BROWSERLESS_URL`, `BROWSERLESS_TOKEN` |
+| `golem.tools.view_image.ViewImageTool` | `research` | nothing |
+
+`view_image` shows the model one picture from a web page. Quick is offered it only when its backend lists `vision`, and research workers only when at least one configured `worker` backend does. It downloads the picture itself, not through Browserless, so the Golem host needs outbound HTTP and HTTPS access. It connects directly and ignores proxy environment variables.
 
 `web_search` requests results with `format=json`, so the SearXNG instance must allow JSON output. A search with `category: science` also sends `categories=science`, which needs at least one science engine enabled in SearXNG. Golem runs one such search at a time, because SearXNG suspends the science engines quickly under load. To write your own tool, see "Adding tools" in the [README](../README.md).
 
@@ -358,7 +362,7 @@ These settings load, and the status page lists them with their values (defaults 
 | `topologies.<name>.limits.max_wall_clock_seconds` (Quick) | the topology's settings line | Placeholder; Quick sets no deadline. Research enforces its own `max_wall_clock_seconds`. |
 | `topologies.<name>.limits.supervisor.max_tool_calls` (research) | the topology's settings line | Required by the schema but not read, because the supervisor has no tools. |
 
-One backend field is display only: `capabilities`, of which the status page reads only whether `vision` is listed.
+Of a backend's `capabilities`, only `vision` has an effect; every other tag is ignored.
 
 ## Values that are not configurable
 
@@ -374,7 +378,8 @@ These values are fixed in code; no setting changes them.
 | Worker wrap-up reminder | when one LLM call remains, or fewer tokens than the larger of 12000 and twice what the previous turn used, or after a prompt over 75 percent of the smallest worker `max_context_tokens` |
 | Transport attempts per finalize call | 2 |
 | Backend stall detection | busy with no token progress for 60 seconds |
-| Tool request timeouts | `web_search` 15 seconds, `fetch_webpage` 30 seconds |
+| Tool request timeouts | `web_search` 15 seconds, `fetch_webpage` 30 seconds, `view_image` 20 seconds in total |
+| `view_image` limits | 5 redirects, 10 MB, 50 million pixels, at least 100 pixels on each side; the picture is sent with its longer side at most 1536 pixels |
 | Concurrent calls per tool, per process | 3 for `web_search`, 3 for `fetch_webpage` |
 | Wait for a tool concurrency permit | 60 seconds |
 | Texts of the error replies and of a failed stream | constants in `golem/api/failures.py` |
@@ -437,6 +442,7 @@ tools_manifest:
   - "golem.tools.calculator.CalculatorTool"
   - "golem.tools.web_search.WebSearchTool"
   - "golem.tools.fetch_webpage.FetchWebpageTool"
+  - "golem.tools.view_image.ViewImageTool"
 ```
 
 ### Example 2: Quick and Research (reference layout)
@@ -520,6 +526,7 @@ tools_manifest:
   - "golem.tools.calculator.CalculatorTool"
   - "golem.tools.web_search.WebSearchTool"
   - "golem.tools.fetch_webpage.FetchWebpageTool"
+  - "golem.tools.view_image.ViewImageTool"
 
 project_context_file: "golem.md"
 timezone: "UTC"

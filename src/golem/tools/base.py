@@ -3,7 +3,7 @@
 from abc import ABC, abstractmethod
 from typing import Any, TypeVar, cast
 
-from pydantic import BaseModel, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from golem.agent.research.models import Source
 from golem.status import StatusEmitter
@@ -31,6 +31,25 @@ class ToolError(Exception):
         self.message = message
 
 
+class ToolImage(BaseModel):
+    """A picture a tool hands to the model.
+
+    Args:
+        url: The address the model asked for.
+        data_uri: The picture as sent to the model, as a ``data:`` URI. Left out
+            of ``repr`` so it cannot reach a log line by accident.
+        width: Width of the picture as sent, in pixels.
+        height: Height of the picture as sent, in pixels.
+    """
+
+    model_config = ConfigDict(frozen=True)
+
+    url: str
+    data_uri: str = Field(repr=False)
+    width: int
+    height: int
+
+
 class ToolResult(BaseModel):
     """Standardized tool output returned by every tool.
 
@@ -42,12 +61,16 @@ class ToolResult(BaseModel):
         sources: Citable pages the tool read while producing this result.
             Empty for tools that read no URLs (the common case); ``fetch_webpage``
             populates it so ``execute_tools`` can accumulate it into agent state.
+        images: Pictures for the model to look at, which ``execute_tools`` puts
+            in a message after the turn's tool results. Empty for every tool
+            but ``view_image``.
     """
 
     success: bool
     data: str
     error: str | None = None
     sources: list[Source] = Field(default_factory=list)
+    images: list[ToolImage] = Field(default_factory=list)
 
 
 class ToolMetadata(BaseModel):

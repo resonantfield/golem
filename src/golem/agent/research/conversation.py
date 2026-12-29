@@ -8,14 +8,18 @@ from the message history. Every step of a run reads the query through
 
 from collections.abc import Sequence
 from dataclasses import dataclass
+from typing import Any
 
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage
 
-from golem.agent.research.worker import _message_text
+from golem.agent.research.worker import _message_images, _message_text
 
 # Ends every clarifying question. Written by code, shown to the user, and found
 # again on the next turn, so changing it orphans questions already asked.
 CLARIFY_MARKER = '*Reply with your answer, or say "go ahead" to let me choose.*'
+
+# The query of a turn that holds only images.
+IMAGE_ONLY_QUERY = "Explain what the attached image shows."
 
 
 @dataclass(frozen=True)
@@ -28,16 +32,24 @@ class ResearchQuery:
         user_text: Only what the user wrote, for the links that count as the
             user's own. Golem's clarifying question is not part of it.
         clarified: Whether the user has just answered a clarifying question.
+        images: The ``image_url`` parts of the turns the query is made of.
     """
 
     text: str
     user_text: str
     clarified: bool = False
+    images: tuple[dict[str, Any], ...] = ()
 
 
 def clarifying_reply(question: str) -> str:
     """Return the reply that asks the user ``question``, ending with the marker."""
     return f"{question.strip()}\n\n{CLARIFY_MARKER}"
+
+
+def _turn_text(message: BaseMessage) -> str:
+    """Return what a user turn asks, also when it holds only images."""
+    text = _message_text(message)
+    return IMAGE_ONLY_QUERY if not text.strip() and _message_images(message) else text
 
 
 def _split_at_query(
@@ -61,20 +73,22 @@ def _split_at_query(
         (i for i in range(latest - 1, -1, -1) if isinstance(messages[i], AIMessage)), None
     )
     if asked is not None:
-        question = str(messages[asked].text).rstrip()
+        question = _message_text(messages[asked]).rstrip()
         original = next((i for i in reversed(humans) if i < asked), None)
         if question.endswith(CLARIFY_MARKER) and original is not None:
-            # ``.text`` reads only the text parts of a turn that carries images.
-            first, reply = str(messages[original].text), str(messages[latest].text)
+            first, reply = _turn_text(messages[original]), _message_text(messages[latest])
+            images = _message_images(messages[original]) + _message_images(messages[latest])
             question = question.removesuffix(CLARIFY_MARKER).strip()
             query = ResearchQuery(
                 text=f"{first}\n\nGolem asked: {question}\nThe user replied: {reply}",
                 user_text=f"{first}\n\n{reply}",
                 clarified=True,
+                images=tuple(images),
             )
             return query, messages[:original]
-    text = _message_text(messages[latest])
-    return ResearchQuery(text=text, user_text=text), messages[:latest]
+    text = _turn_text(messages[latest])
+    images = _message_images(messages[latest])
+    return ResearchQuery(text=text, user_text=text, images=tuple(images)), messages[:latest]
 
 
 def research_query(messages: Sequence[BaseMessage]) -> ResearchQuery:
@@ -85,8 +99,9 @@ def research_query(messages: Sequence[BaseMessage]) -> ResearchQuery:
 
     Returns:
         The latest user turn. When the assistant turn before it is a clarifying
-        question, the original question and the reply together. Without a user
-        turn, the last message's text, or ``""``.
+        question, the original question and the reply together. The images of
+        those turns come with it, and a turn that holds only images asks what
+        they show. Without a user turn, the last message's text, or ``""``.
     """
     query, _earlier = _split_at_query(messages)
     return query
@@ -114,13 +129,13 @@ def previous_exchange(messages: Sequence[BaseMessage]) -> tuple[str, str] | None
         turns.pop()
     if not turns:
         return None
-    answer = str(turns.pop().text)
+    answer = _message_text(turns.pop())
     while turns and not isinstance(turns[-1], HumanMessage):
         turns.pop()
     if not turns:
         return None
     asked, _before = _split_at_query(turns)
-    question = asked.text if asked.clarified else str(turns[-1].text)
+    question = asked.text
     if not question.strip() or not answer.strip():
         return None
     return question, answer

@@ -20,6 +20,8 @@ graph so they can be unit-tested in isolation:
   points nowhere.
 - :func:`strip_bare_citations` removes every marker from a text that has no
   numbered source list, leaving links whose text is a number alone.
+- :func:`strip_gaps_markers` removes ``[Gaps]``, the gaps list cited as if it were
+  a source.
 - :func:`length_without_citations` measures a report's text without its markers, so
   a repaired report can be compared with the original.
 - :func:`render_sources_section` renders the appended sources section.
@@ -44,6 +46,10 @@ _DANGLING_RE = re.compile(r" ?\[(\d+)\]")
 # A numbered link, ``[1](`` or ``[[1]](`` (group 1, kept), or a bare marker with
 # one optional leading space. The link alternative comes first so it wins.
 _LINK_OR_MARKER_RE = re.compile(r"( ?\[(?:\d+|\[\d+\])\]\()| ?\[(?:\d+|\[\d+\])\]")
+
+# The gaps list cited like a source, with one optional leading space. A link with
+# that text is not a marker.
+_GAPS_RE = re.compile(r" ?\[gaps\](?!\()", re.IGNORECASE)
 
 # A worker's source marker with one optional leading space. Group 1 is a clean
 # one, ``[S3]`` or a list such as ``[S1, S3]``. Group 2 is any other bracket of at
@@ -257,6 +263,21 @@ def strip_bare_citations(text: str) -> str:
         leading space.
     """
     return _LINK_OR_MARKER_RE.sub(lambda match: match.group(1) or "", text)
+
+
+def strip_gaps_markers(report: str) -> str:
+    """Remove every ``[Gaps]`` marker, in any letter case.
+
+    The model sometimes cites the gaps list of its prompt as if it were a source.
+
+    Args:
+        report: The report text to clean.
+
+    Returns:
+        The report without those markers, each removed together with one optional
+        leading space.
+    """
+    return _GAPS_RE.sub("", report)
 
 
 def length_without_citations(report: str) -> int:

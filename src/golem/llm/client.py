@@ -43,6 +43,10 @@ _ERROR_BODY_CHARS: int = 500
 
 logger = logging.getLogger(__name__)
 
+# What stands in a request in place of an image that is not sent.
+_OLDER_IMAGE = "[image no longer shown]"
+_UNSEEN_IMAGE = "[image not shown: this model cannot see images]"
+
 # Matches <think>...</think> blocks produced by deepseek reasoning format.
 _THINK_RE = re.compile(r"<think>(.*?)</think>", re.DOTALL)
 
@@ -129,7 +133,8 @@ class LLMClient:
 
         langchain-core content format is compatible with the OpenAI wire format
         (both accept ``str`` or a list of content blocks), so it is passed through
-        unchanged for text and vision messages.
+        unchanged for text and vision messages. :meth:`_limit_images` then
+        applies the backend's image limit.
 
         Args:
             msg: A langchain-core BaseMessage subclass.
@@ -173,6 +178,36 @@ class LLMClient:
         # Fallback for any other BaseMessage subtype.
         return {"role": "user", "content": str(msg.content)}
 
+    def _limit_images(self, messages: list[_JsonDict]) -> list[_JsonDict]:
+        """Keep the images this backend accepts and replace the others by a text.
+
+        Args:
+            messages: The converted messages. They are not modified: their
+                content lists are the conversation's own.
+
+        Returns:
+            The messages with at most ``max_images_per_request`` images, the
+            newest ones, or with none when the backend has no ``vision``.
+        """
+        vision = self._config.vision
+        room = self._config.max_images_per_request if vision else 0
+        replacement = {"type": "text", "text": _OLDER_IMAGE if vision else _UNSEEN_IMAGE}
+        newest_first: list[_JsonDict] = []
+        for message in reversed(messages):
+            content = message["content"]
+            if isinstance(content, list):
+                parts: list[Any] = []
+                for part in reversed(content):
+                    if isinstance(part, dict) and part.get("type") == "image_url":
+                        if room == 0:
+                            part = replacement
+                        else:
+                            room -= 1
+                    parts.append(part)
+                message = {**message, "content": parts[::-1]}
+            newest_first.append(message)
+        return newest_first[::-1]
+
     def _build_payload(
         self,
         messages: list[BaseMessage],
@@ -214,7 +249,7 @@ class LLMClient:
         """
         payload: _JsonDict = {
             "model": self._config.model_name,
-            "messages": [self._message_to_dict(m) for m in messages],
+            "messages": self._limit_images([self._message_to_dict(m) for m in messages]),
             "temperature": temperature,
             "stream": stream,
         }

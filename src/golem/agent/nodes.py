@@ -11,7 +11,13 @@ import logging
 from collections.abc import Sequence
 from typing import Any
 
-from langchain_core.messages import AIMessage, BaseMessage, SystemMessage, ToolMessage
+from langchain_core.messages import (
+    AIMessage,
+    BaseMessage,
+    HumanMessage,
+    SystemMessage,
+    ToolMessage,
+)
 from langchain_core.messages.tool import ToolCall
 
 from golem import tracing
@@ -23,9 +29,10 @@ from golem.exceptions import ToolNotFoundError
 from golem.llm.client import LLMClient
 from golem.llm.models import ToolSchema
 from golem.status import StatusEmitter
-from golem.tools.base import ToolResult
+from golem.tools.base import ToolImage, ToolResult
 from golem.tools.fetch_webpage import PROVENANCE_REJECTION
 from golem.tools.registry import ToolRegistry
+from golem.tools.view_image import VIEW_IMAGE_TOOL
 from golem.tracing import SpanAttributes
 
 logger = logging.getLogger(__name__)
@@ -33,6 +40,10 @@ logger = logging.getLogger(__name__)
 # Sentinel stored in AIMessage.additional_kwargs when call_model hits a budget
 # limit so that should_continue can distinguish a budget stop from a normal end.
 _BUDGET_EXHAUSTED_KEY = "budget_exhausted"
+
+# Opens the text in front of every picture a tool returned. The worker's transcript
+# code recognizes the message that carries them by it.
+TOOL_IMAGE_MARKER = "[tool image]"
 
 # A tool name the model invented can be arbitrarily long; this much of it is
 # quoted back to the model and shown in the status lines.
@@ -240,6 +251,44 @@ async def call_model(
     }
 
 
+def offered_tool_schemas(
+    registry: ToolRegistry, *, vision: bool, tags: set[str] | None = None
+) -> list[ToolSchema]:
+    """Return the schemas of the tools to offer a model.
+
+    Args:
+        registry: The tool registry.
+        vision: Whether a backend that serves the model can see images. If not,
+            ``view_image`` is left out.
+        tags: Only tools with one of these tags, or ``None`` for all.
+
+    Returns:
+        The schemas, in registration order.
+    """
+    return [
+        schema
+        for schema in registry.to_schemas(tags=tags)
+        if vision or schema.function["name"] != VIEW_IMAGE_TOOL
+    ]
+
+
+def _image_message(images: Sequence[ToolImage]) -> HumanMessage:
+    """Return the message that shows a turn's pictures to the model.
+
+    Args:
+        images: The pictures, in the order of the tool calls.
+
+    Returns:
+        One user message with, for each picture, a text part naming its address
+        and the picture itself.
+    """
+    parts: list[str | dict[str, Any]] = []
+    for image in images:
+        parts.append({"type": "text", "text": f"{TOOL_IMAGE_MARKER} {image.url}"})
+        parts.append({"type": "image_url", "image_url": {"url": image.data_uri}})
+    return HumanMessage(content=parts)
+
+
 async def execute_tools(
     state: AgentState,
     *,
@@ -258,7 +307,9 @@ async def execute_tools(
        b. Invoke the tool via ``registry.invoke``.
        c. Emit a ``"tool_result"`` status event.
        d. Build a ``ToolMessage`` with the result.
-    4. Update ``budget_usage`` (every call is charged except a first-time
+    4. Append one ``HumanMessage`` with every picture the tools returned, if any
+       (see :data:`TOOL_IMAGE_MARKER`). A tool message cannot carry one.
+    5. Update ``budget_usage`` (every call is charged except a first-time
        provenance rejection, ``PROVENANCE_REJECTION``, which is refused before
        any network call, and a call to a tool that does not exist; a repeat
        rejection, an unconfigured-service message, and argument validation
@@ -318,7 +369,7 @@ async def execute_tools(
             "status_updates": [],
         }
 
-    async def _invoke_one(tc: ToolCall) -> tuple[ToolMessage, list[Source], bool]:
+    async def _invoke_one(tc: ToolCall) -> tuple[ToolMessage, ToolResult, bool]:
         name: str = tc["name"]
         args: dict[str, Any] = tc["args"]  # noqa: ANN401
         call_id: str = tc["id"] or ""
@@ -370,17 +421,20 @@ async def execute_tools(
 
         return (
             ToolMessage(content=content, tool_call_id=call_id, name=name),
-            list(result.sources),
+            result,
             billable,
         )
 
     results = await asyncio.gather(*[_invoke_one(tc) for tc in tool_calls])
-    tool_messages = [message for message, _, _ in results]
+    messages: list[BaseMessage] = [message for message, _, _ in results]
+    images = [image for _, result, _ in results for image in result.images]
+    if images:
+        messages.append(_image_message(images))
     # Accumulate citable sources read by the tools this round. Only fetch_webpage
     # returns any; golem-quick binds every registered tool, so it accumulates
     # them too when fetch_webpage is registered, but nothing in the react path
     # reads them.
-    sources = [source for _, tool_sources, _ in results for source in tool_sources]
+    sources: list[Source] = [source for _, result, _ in results for source in result.sources]
     billable_calls = sum(1 for _, _, billable in results if billable)
 
     updated_usage: BudgetUsage = {
@@ -390,7 +444,7 @@ async def execute_tools(
     }
 
     return {
-        "messages": tool_messages,
+        "messages": messages,
         "budget_usage": updated_usage,
         "status_updates": [],
         "sources": sources,

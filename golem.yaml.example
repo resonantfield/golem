@@ -16,8 +16,9 @@ backends:
     # Sent as each request's `model` field and compared on the status page
     # with the model the server reports.
     model_name: "your-supervisor-model-id"
-    # Required. Only `vision` is read: the status page compares it with what
-    # the server reports.
+    # Required. Only `vision` has an effect: images are sent to a backend only
+    # when it is listed. The status page compares it with what the server
+    # reports.
     capabilities: [text, vision, reasoning]
     # server_type selects the health-probe strategy. llama-server must be
     # launched with --metrics for rich probing (occupancy, token progress);
@@ -42,13 +43,17 @@ backends:
     # Only then are limits.synthesis / limits.decision thinking_budget_tokens
     # sent. Allowed only with server_type llama-server.
     supports_thinking_budget: false
+    # Most images one request may carry. The newest are kept; each older one is
+    # replaced by a short text. Lower it if the server allows fewer.
+    max_images_per_request: 4
 
   worker-llm:
     # Quick and the research workers: a batching server (vLLM) that serves
     # several calls at once.
     url: "http://worker-host:8000/v1"
     model_name: "your-worker-model-id"
-    # List `vision` only if the server accepts images.
+    # List `vision` only if the server accepts images. Without it Quick drops
+    # attached images, and neither Quick nor the workers get view_image.
     capabilities: [text, vision, reasoning]
     server_type: vllm
     # On a worker backend this also times the reminder to wrap up: it comes once
@@ -70,6 +75,8 @@ backends:
     # backend cannot disable thinking per request; the retry then runs
     # without the field.
     thinking_off_kwargs: {enable_thinking: false}
+    # As above. Keep it at or below vLLM's own image limit per prompt.
+    max_images_per_request: 4
 
 topologies:
   quick:
@@ -158,12 +165,14 @@ topologies:
 
 # Tool classes to register, by dotted path. Quick offers every registered tool;
 # research workers get the research-tagged ones (calculator, web_search,
-# fetch_webpage).
+# fetch_webpage, view_image). view_image is offered only to a model whose
+# backend lists `vision`.
 tools_manifest:
   - "golem.tools.datetime_tool.DatetimeTool"
   - "golem.tools.calculator.CalculatorTool"
   - "golem.tools.web_search.WebSearchTool"
   - "golem.tools.fetch_webpage.FetchWebpageTool"
+  - "golem.tools.view_image.ViewImageTool"
 
 # Optional project context added to the system prompts, relative to the working
 # directory; a missing file means no extra context. Research picks up edits on

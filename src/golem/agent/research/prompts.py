@@ -16,6 +16,9 @@ deterministically). The deduping, the used/referenced split, and the integrity
 guard live in :mod:`golem.agent.research.citations`.
 """
 
+from collections.abc import Sequence
+from typing import Any
+
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, SystemMessage
 
 from golem.agent.prompts import assemble_system_prompt
@@ -125,6 +128,25 @@ _DECOMPOSE_FOLLOW_UP_NOTE = (
     "background as checked facts."
 )
 
+# Appended to the decompose system prompt when the supervisor is shown images the
+# user attached.
+_DECOMPOSE_IMAGES_NOTE = (
+    "\n\nThe user attached {n} image(s). Workers cannot see them. Write what matters "
+    "for the research into background and the subtasks in words: what the image shows, "
+    "any names, model numbers or text you can read in it, and what you are unsure about."
+)
+
+# Appended to the synthesize system prompt in the same case.
+_SYNTHESIZE_IMAGES_NOTE = (
+    "\n\nThe user attached the image(s) shown with the query. Refer to them where that "
+    "helps the answer."
+)
+
+# Follows the query when the supervisor backend cannot see the attached images.
+_UNSEEN_IMAGES_NOTE = (
+    "\n\nThe user attached {n} image(s) that you cannot see. Say so in your answer."
+)
+
 _ASSESS_PROMPT = (
     "You are the supervisor reviewing the findings gathered so far for the "
     "research query. Decide whether another round of research is warranted or the "
@@ -180,7 +202,12 @@ _SYNTHESIZE_PROMPT = (
     "A finding marked ok is complete. A finding marked partial is usable but "
     "incomplete, and its Uncovered line names what is missing. The subtasks "
     "listed under Gaps to surface returned nothing usable; state those gaps "
-    "plainly and do not fill them from your own knowledge.\n\n"
+    "plainly and do not fill them from your own knowledge."
+)
+
+# Ends the synthesize human message. The findings are tens of thousands of tokens,
+# so instructions in front of them are far away when the model starts to write.
+_WRITING_BRIEF = (
     "Write an in-depth report for a curious, intelligent reader who is new to this "
     "subject.\n\n"
     "You are the editor, not a transcriber. The findings hold several times more "
@@ -213,12 +240,12 @@ _SYNTHESIZE_PROMPT = (
 )
 
 _INTERIM_PROMPT = (
-    "Write a short interim report for a user who is waiting for the full one. Use "
-    "only the findings below. Start with one short paragraph that gives the most "
-    "likely answer so far. Then list up to five of the most useful facts as plain "
-    "bullet points. If something important is still open, say so in one sentence. "
-    "No headings, no bold labels, no source numbers. Write in the language of the "
-    "question. In English, use American spelling."
+    "Write a short interim report for a reader who is waiting for the full one. "
+    'Address the reader as "you". Use only the findings below. Start with one short '
+    "paragraph that gives the most likely answer so far. Then list up to five of the "
+    "most useful facts as plain bullet points. If something important is still open, "
+    "say so in one sentence. No headings, no bold labels, no source numbers. Write in "
+    "the language of the question. In English, use American spelling."
 )
 
 # Fed back to the supervisor when the integrity guard finds citations that do not
@@ -261,12 +288,34 @@ def _format_findings(findings: list[Finding], numbered: list[NumberedSource]) ->
     return "\n\n".join(blocks)
 
 
+def _unseen_note(images: Sequence[dict[str, Any]], vision: bool) -> str:
+    """Return the sentence on images the supervisor cannot see, or ``""``."""
+    return _UNSEEN_IMAGES_NOTE.format(n=len(images)) if images and not vision else ""
+
+
+def _human_message(text: str, images: Sequence[dict[str, Any]], vision: bool) -> HumanMessage:
+    """Return the human message: the text, followed by the images when they can be seen.
+
+    Args:
+        text: The message text.
+        images: The query's ``image_url`` parts.
+        vision: Whether the supervisor backend can see images.
+
+    Returns:
+        A message whose content is the plain string without images to show.
+    """
+    if not images or not vision:
+        return HumanMessage(content=text)
+    return HumanMessage(content=[{"type": "text", "text": text}, *images])
+
+
 def _format_query(query: str, query_context: str | None) -> str:
     """Render the query block that opens the assess and synthesize messages.
 
     Args:
         query: The user's research query, as written.
-        query_context: What the query refers to on a follow-up, or ``None``.
+        query_context: What the query refers to on a follow-up or with images
+            attached, or ``None``.
 
     Returns:
         The query under its heading, followed by the context when there is one.
@@ -290,6 +339,8 @@ def decompose_messages(
     date_line: str = "",
     may_clarify: bool = False,
     clarified: bool = False,
+    images: Sequence[dict[str, Any]] = (),
+    vision: bool = False,
 ) -> list[BaseMessage]:
     """Build the decompose call's messages.
 
@@ -313,6 +364,9 @@ def decompose_messages(
         date_line: The run's date line, or ``""`` for none.
         may_clarify: Whether to offer the planner the clarifying question.
         clarified: Whether the query includes the user's answer to one.
+        images: The ``image_url`` parts the user attached to the query.
+        vision: Whether the supervisor backend can see images. If not, the
+            images are left out and the message says so.
 
     Returns:
         A system message (golem.md plus the decompose instructions) and a human
@@ -330,6 +384,8 @@ def decompose_messages(
         prompt += _DECOMPOSE_FOLLOW_UP_NOTE
     if clarified:
         prompt += _DECOMPOSE_CLARIFIED_NOTE
+    if images and vision:
+        prompt += _DECOMPOSE_IMAGES_NOTE.format(n=len(images))
     system = assemble_system_prompt(prompt, golem_md or None, date_line)
     if carry_forward:
         human = (
@@ -344,7 +400,8 @@ def decompose_messages(
         )
     else:
         human = f"Research query:\n\n{query}"
-    return [SystemMessage(content=system), HumanMessage(content=human)]
+    human += _unseen_note(images, vision)
+    return [SystemMessage(content=system), _human_message(human, images, vision)]
 
 
 def assess_messages(
@@ -355,6 +412,8 @@ def assess_messages(
     max_workers: int,
     query_context: str | None = None,
     date_line: str = "",
+    images: Sequence[dict[str, Any]] = (),
+    vision: bool = False,
 ) -> list[BaseMessage]:
     """Build the assess call's messages.
 
@@ -365,6 +424,8 @@ def assess_messages(
         max_workers: The breadth cap to bind into the prompt.
         query_context: On a follow-up, what the query refers to, else ``None``.
         date_line: The run's date line, or ``""`` for none.
+        images: The ``image_url`` parts the user attached to the query.
+        vision: Whether the supervisor backend can see images.
 
     Returns:
         A system message (golem.md plus the assess instructions) and a human
@@ -374,11 +435,11 @@ def assess_messages(
         _ASSESS_PROMPT.format(max_workers=max_workers), golem_md or None, date_line
     )
     human = (
-        f"{_format_query(query, query_context)}\n\n"
+        f"{_format_query(query, query_context)}{_unseen_note(images, vision)}\n\n"
         f"Findings so far:\n\n"
         f"{_format_findings(findings, build_numbered_sources(findings))}"
     )
-    return [SystemMessage(content=system), HumanMessage(content=human)]
+    return [SystemMessage(content=system), _human_message(human, images, vision)]
 
 
 def interim_messages(
@@ -464,6 +525,8 @@ def synthesize_messages(
     *,
     query_context: str | None = None,
     date_line: str = "",
+    images: Sequence[dict[str, Any]] = (),
+    vision: bool = False,
 ) -> list[BaseMessage]:
     """Build the synthesize call's messages with the numbered citable set.
 
@@ -479,22 +542,26 @@ def synthesize_messages(
         golem_md: The per-run golem.md snapshot, or ``""`` when absent.
         query_context: On a follow-up, what the query refers to, else ``None``.
         date_line: The run's date line, or ``""`` for none.
+        images: The ``image_url`` parts the user attached to the query.
+        vision: Whether the supervisor backend can see images.
 
     Returns:
         A system message (golem.md plus the synthesize instructions) and a human
         message carrying the query, the usable findings digest, the numbered
-        sources, and the gaps to surface.
+        sources, the gaps to surface and, last, the writing brief.
     """
-    system = assemble_system_prompt(_SYNTHESIZE_PROMPT, golem_md or None, date_line)
+    prompt = _SYNTHESIZE_PROMPT + (_SYNTHESIZE_IMAGES_NOTE if images and vision else "")
+    system = assemble_system_prompt(prompt, golem_md or None, date_line)
     usable = [finding for finding in findings if finding.status not in CONTENTLESS_STATUSES]
     findings_block = _format_findings(usable, numbered) if usable else "(none)"
     human = (
-        f"{_format_query(query, query_context)}\n\n"
+        f"{_format_query(query, query_context)}{_unseen_note(images, vision)}\n\n"
         f"Findings:\n\n{findings_block}\n\n"
         f"Numbered sources (cite only these, as [n]):\n\n{_format_numbered_sources(numbered)}\n\n"
-        f"Gaps to surface:\n\n{_format_gaps(findings, numbered)}"
+        f"Gaps to surface:\n\n{_format_gaps(findings, numbered)}\n\n"
+        f"Your writing brief:\n\n{_WRITING_BRIEF}"
     )
-    return [SystemMessage(content=system), HumanMessage(content=human)]
+    return [SystemMessage(content=system), _human_message(human, images, vision)]
 
 
 def synthesize_repair_messages(

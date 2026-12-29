@@ -202,6 +202,12 @@ async def setup_dependencies(
                     config.backends[backend].max_context_tokens
                     for backend in role_backends["worker"]
                 ),
+                supervisor_vision=any(
+                    config.backends[backend].vision for backend in role_backends["supervisor"]
+                ),
+                worker_vision=any(
+                    config.backends[backend].vision for backend in role_backends["worker"]
+                ),
             )
             logger.info("Built graph", extra={"topology": name, "builder": "research"})
         else:

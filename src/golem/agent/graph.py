@@ -8,7 +8,12 @@ from langgraph.graph import END, StateGraph
 from langgraph.types import StreamWriter
 
 from golem import tracing
-from golem.agent.nodes import call_model, execute_tools, should_continue
+from golem.agent.nodes import (
+    call_model,
+    execute_tools,
+    offered_tool_schemas,
+    should_continue,
+)
 from golem.agent.prompts import assemble_system_prompt
 from golem.agent.state import AgentState
 from golem.config import GolemConfig, TopologyConfig, TopologyLimits
@@ -81,7 +86,8 @@ def build_react_graph(
             extra={"path": str(golem_config.project_context_file)},
         )
 
-    tool_schemas = registry.to_schemas() or None
+    vision = "vision" in client.capabilities
+    tool_schemas = offered_tool_schemas(registry, vision=vision) or None
     offered_tools = [str(schema.function["name"]) for schema in tool_schemas or []]
     # limits widened to a union for the research builder; react uses the flat shape.
     limits = config.limits

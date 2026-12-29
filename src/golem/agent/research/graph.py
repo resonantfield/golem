@@ -45,6 +45,7 @@ from pydantic import TypeAdapter, ValidationError
 from uuid_utils import uuid7
 
 from golem import tracing
+from golem.agent.nodes import offered_tool_schemas
 from golem.agent.research.citations import (
     NumberedSource,
     apply_source_numbers,
@@ -55,6 +56,7 @@ from golem.agent.research.citations import (
     render_sources_section,
     split_used_referenced,
     strip_bare_citations,
+    strip_gaps_markers,
     strip_invalid_citations,
 )
 from golem.agent.research.conversation import clarifying_reply, research_query
@@ -93,6 +95,7 @@ from golem.agent.research.state import ResearchState
 # These two parsers are shared with the worker boundary; reuse them so the
 # supervisor and the workers tolerate fenced or prose-wrapped JSON identically.
 from golem.agent.research.worker import (
+    RESEARCH_TAG,
     _extract_json_object,
     _message_text,
     build_research_worker,
@@ -111,6 +114,7 @@ from golem.llm.models import ThinkingBudget, TokenUsage
 from golem.status import StatusEmitter, StreamingStatusEmitter
 from golem.tools.provenance import SourceOrigin
 from golem.tools.registry import ToolRegistry
+from golem.tools.view_image import VIEW_IMAGE_TOOL
 from golem.tracing import SpanAttributes
 from golem.urls import extract_urls
 
@@ -576,6 +580,7 @@ async def decompose(
     admission: AdmissionRouter,
     limits: ResearchLimits,
     emitter: StatusEmitter,
+    supervisor_vision: bool = False,
 ) -> dict[str, Any]:  # noqa: ANN401 -- LangGraph partial-state update
     """Decide whether to answer directly, ask one question or plan a research round.
 
@@ -591,14 +596,17 @@ async def decompose(
 
     On a follow-up the planner also sees the previous question and answer. A
     direct answer then loses any bare ``[n]`` marker, since no source list
-    follows it, and a plan's background is kept as ``query_context``, which tells
-    assess and synthesize what the query refers to.
+    follows it. On a follow-up, and when the user attached images, a plan's
+    background is kept as ``query_context``, which tells assess and synthesize what
+    the query refers to.
 
     Args:
         state: The current research state.
         admission: The admission router for the supervisor call.
         limits: The research topology's nested limits.
         emitter: The supervisor status emitter.
+        supervisor_vision: Whether the supervisor backend can see the images the
+            user attached.
 
     Returns:
         A partial state update setting ``plan``/``report``, ``budget_usage``
@@ -632,6 +640,8 @@ async def decompose(
         date_line=state["date_line"],
         may_clarify=may_clarify,
         clarified=asked.clarified,
+        images=asked.images,
+        vision=supervisor_vision,
     )
     try:
         decision, calls, tokens = await _run_with_heartbeat(
@@ -704,7 +714,7 @@ async def decompose(
         )
     return {
         "plan": plan,
-        "query_context": (plan.background or None) if follow_up else None,
+        "query_context": (plan.background or None) if follow_up or asked.images else None,
         "budget_usage": usage,
     }
 
@@ -716,6 +726,7 @@ async def run_round(
     admission: AdmissionRouter,
     writer: StreamWriter,
     limits: ResearchLimits,
+    view_image: bool = False,
 ) -> dict[str, Any]:  # noqa: ANN401 -- LangGraph partial-state update
     """Dispatch one round of workers and barrier on their findings.
 
@@ -734,6 +745,7 @@ async def run_round(
         writer: The run's status writer, threaded to each worker.
         limits: The research topology's nested limits; the worker call budget
             sizes each worker's recursion_limit.
+        view_image: Whether the worker graph offers ``view_image``.
 
     Returns:
         A partial state update appending ``findings`` and incrementing ``round``.
@@ -774,6 +786,7 @@ async def run_round(
             worker_max_llm_calls=limits.worker.max_llm_calls,
             user_urls=user_urls,
             finalize_settings=limits.finalize,
+            view_image=view_image,
         )
         for subtask, subtask_id in dispatched
     ]
@@ -862,6 +875,7 @@ async def assess(
     admission: AdmissionRouter,
     limits: ResearchLimits,
     emitter: StatusEmitter,
+    supervisor_vision: bool = False,
 ) -> dict[str, Any]:  # noqa: ANN401 -- LangGraph partial-state update
     """Decide whether to run another round or synthesize, behind hard guards.
 
@@ -880,6 +894,8 @@ async def assess(
         admission: The admission router for the supervisor call.
         limits: The research topology's nested limits.
         emitter: The supervisor status emitter.
+        supervisor_vision: Whether the supervisor backend can see the images the
+            user attached.
 
     Returns:
         A partial state update setting ``plan`` (and ``stopped_on_limit`` /
@@ -919,14 +935,16 @@ async def assess(
         return {"plan": None, "stopped_on_limit": True, "stop_reason": _STOP_BUDGET}
 
     await emitter.emit("thinking", "Assessing the findings gathered so far.")
-    query = research_query(state["messages"]).text
+    asked = research_query(state["messages"])
     messages = assess_messages(
-        query,
+        asked.text,
         state["findings"],
         state["golem_md"],
         max_workers=limits.max_workers,
         query_context=state["query_context"],
         date_line=state["date_line"],
+        images=asked.images,
+        vision=supervisor_vision,
     )
     try:
         decision, calls, tokens = await _run_with_heartbeat(
@@ -1053,6 +1071,7 @@ async def assess_with_interim_report(
     admission: AdmissionRouter,
     limits: ResearchLimits,
     emitter: StatusEmitter,
+    supervisor_vision: bool = False,
 ) -> dict[str, Any]:  # noqa: ANN401 -- LangGraph partial-state update
     """Run :func:`assess` and, after the first round, the interim report beside it.
 
@@ -1065,6 +1084,8 @@ async def assess_with_interim_report(
         admission: The admission router for both calls.
         limits: The research topology's nested limits.
         emitter: The supervisor status emitter.
+        supervisor_vision: Whether the supervisor backend can see the images the
+            user attached.
 
     Returns:
         The partial state update from :func:`assess`, unchanged.
@@ -1074,11 +1095,18 @@ async def assess_with_interim_report(
         and state["round"] == 1
         and any(finding.status not in CONTENTLESS_STATUSES for finding in state["findings"])
     )
+    assessing = assess(
+        state,
+        admission=admission,
+        limits=limits,
+        emitter=emitter,
+        supervisor_vision=supervisor_vision,
+    )
     if not wanted:
-        return await assess(state, admission=admission, limits=limits, emitter=emitter)
+        return await assessing
     task = asyncio.create_task(_write_interim_report(state, admission=admission, emitter=emitter))
     try:
-        update = await assess(state, admission=admission, limits=limits, emitter=emitter)
+        update = await assessing
         await _finish_interim_report(task, emitter)
         return update
     finally:
@@ -1336,6 +1364,7 @@ async def synthesize(
     admission: AdmissionRouter,
     limits: ResearchLimits,
     emitter: StatusEmitter,
+    supervisor_vision: bool = False,
 ) -> dict[str, Any]:  # noqa: ANN401 -- LangGraph partial-state update
     """Write the cited report from the findings and return it as the answer.
 
@@ -1347,7 +1376,8 @@ async def synthesize(
     report built directly from the findings. Synthesize never raises out of the
     node.
 
-    A complete report goes through the integrity guard: an unresolved ``[n]``
+    ``[Gaps]`` markers are removed from the report and from a repaired one. A
+    complete report goes through the integrity guard: an unresolved ``[n]``
     gets one repair retry (itself contained, and discarded if its reply is empty,
     cut off or much shorter than the report), and any marker still dangling is
     stripped so the report never ships a citation that points nowhere. A
@@ -1367,6 +1397,8 @@ async def synthesize(
         limits: The research topology's nested limits; ``limits.synthesis``
             carries the call caps.
         emitter: The supervisor status emitter.
+        supervisor_vision: Whether the supervisor backend can see the images the
+            user attached.
 
     Returns:
         A partial state update setting ``report``, ``report_outcome``, the
@@ -1374,7 +1406,7 @@ async def synthesize(
     """
     await emitter.emit("synthesizing", "Writing the research report.")
     settings = limits.synthesis
-    query = research_query(state["messages"]).text
+    asked = research_query(state["messages"])
     findings = state["findings"]
     numbered = build_numbered_sources(findings)
     valid = {ns.number for ns in numbered}
@@ -1387,12 +1419,14 @@ async def synthesize(
     )
 
     messages = synthesize_messages(
-        query,
+        asked.text,
         findings,
         numbered,
         state["golem_md"],
         query_context=state["query_context"],
         date_line=state["date_line"],
+        images=asked.images,
+        vision=supervisor_vision,
     )
     result = await _synthesize_with_retry(admission, emitter, messages, settings)
     report_outcome: ReportOutcome
@@ -1430,7 +1464,7 @@ async def synthesize(
             ),
         }
 
-    report = _message_text(result.message)
+    report = strip_gaps_markers(_message_text(result.message))
     # Replies the backend served, not attempts: a call that raised reported no
     # usage and is not charged to the supervisor budget.
     calls = result.replies
@@ -1485,7 +1519,7 @@ async def synthesize(
             else:
                 calls += 1
                 tokens += repair_usage.total_tokens
-                repair_text = _message_text(repair_message)
+                repair_text = strip_gaps_markers(_message_text(repair_message))
                 repair_finish = _finish_reason(repair_message)
                 repair_outcome = classify_synthesis_reply(repair_text, repair_finish)
                 original_chars = length_without_citations(report)
@@ -1621,6 +1655,8 @@ def build_research_graph(
     config: TopologyConfig,
     *,
     worker_context_tokens: int | None = None,
+    supervisor_vision: bool = False,
+    worker_vision: bool = False,
 ) -> Any:  # noqa: ANN401 -- CompiledGraph type not exported from langgraph public API
     """Build and compile the supervisor research graph over ``ResearchState``.
 
@@ -1636,6 +1672,10 @@ def build_research_graph(
         config: The research topology config (nested limits, stream flag).
         worker_context_tokens: The smallest context window among the worker
             backends, for the workers' wrap-up reminder, or ``None``.
+        supervisor_vision: Whether the supervisor backend can see images. If not,
+            it is told that the user attached some.
+        worker_vision: Whether at least one configured worker backend can. Only
+            then are workers offered ``view_image``.
 
     Returns:
         A compiled LangGraph ready for ``ainvoke`` / ``astream``.
@@ -1650,31 +1690,60 @@ def build_research_graph(
             f"got: {type(limits).__name__}"
         )
     worker = build_research_worker(
-        registry, admission, config, worker_context_tokens=worker_context_tokens
+        registry,
+        admission,
+        config,
+        worker_context_tokens=worker_context_tokens,
+        worker_vision=worker_vision,
     )
+    view_image = VIEW_IMAGE_TOOL in {
+        schema.function["name"]
+        for schema in offered_tool_schemas(registry, vision=worker_vision, tags={RESEARCH_TAG})
+    }
 
     async def decompose_node(state: ResearchState, writer: StreamWriter) -> dict[str, Any]:  # noqa: ANN401
         emitter = _supervisor_emitter(writer, state["correlation_id"])
         with tracing.span("research.decompose", kind=tracing.CHAIN):
-            return await decompose(state, admission=admission, limits=limits, emitter=emitter)
+            return await decompose(
+                state,
+                admission=admission,
+                limits=limits,
+                emitter=emitter,
+                supervisor_vision=supervisor_vision,
+            )
 
     async def run_round_node(state: ResearchState, writer: StreamWriter) -> dict[str, Any]:  # noqa: ANN401
         with tracing.span("research.run_round", kind=tracing.CHAIN):
             return await run_round(
-                state, worker=worker, admission=admission, writer=writer, limits=limits
+                state,
+                worker=worker,
+                admission=admission,
+                writer=writer,
+                limits=limits,
+                view_image=view_image,
             )
 
     async def assess_node(state: ResearchState, writer: StreamWriter) -> dict[str, Any]:  # noqa: ANN401
         emitter = _supervisor_emitter(writer, state["correlation_id"])
         with tracing.span("research.assess", kind=tracing.CHAIN):
             return await assess_with_interim_report(
-                state, admission=admission, limits=limits, emitter=emitter
+                state,
+                admission=admission,
+                limits=limits,
+                emitter=emitter,
+                supervisor_vision=supervisor_vision,
             )
 
     async def synthesize_node(state: ResearchState, writer: StreamWriter) -> dict[str, Any]:  # noqa: ANN401
         emitter = _supervisor_emitter(writer, state["correlation_id"])
         with tracing.span("research.synthesize", kind=tracing.CHAIN):
-            return await synthesize(state, admission=admission, limits=limits, emitter=emitter)
+            return await synthesize(
+                state,
+                admission=admission,
+                limits=limits,
+                emitter=emitter,
+                supervisor_vision=supervisor_vision,
+            )
 
     async def finalize_direct_node(state: ResearchState, writer: StreamWriter) -> dict[str, Any]:  # noqa: ANN401
         emitter = _supervisor_emitter(writer, state["correlation_id"])

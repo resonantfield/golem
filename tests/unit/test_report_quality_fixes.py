@@ -259,7 +259,9 @@ async def test_loop_reminds_a_worker_whose_context_fills_up() -> None:
 async def test_startup_passes_the_smallest_worker_window(monkeypatch: pytest.MonkeyPatch) -> None:
     seen: list[object] = []
 
-    def _record(*_args: object, worker_context_tokens: int | None = None) -> object:
+    def _record(
+        *_args: object, worker_context_tokens: int | None = None, **_kwargs: object
+    ) -> object:
         seen.append(worker_context_tokens)
         return object()
 
