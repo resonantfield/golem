@@ -274,7 +274,9 @@ LINE = (
     "- view_image: look at one picture listed on a page you read. Use it when a chart, diagram, "
     "label or photo holds information the text does not. Say in your answer what you saw and cite "
     "the page it came from. Give exact values only when they are printed in the image; otherwise "
-    "call them estimates."
+    "call them estimates. If you could not open the picture you were asked about, say so in the "
+    "first sentence of your answer. Do not describe how it looks from data, code or other pages. "
+    "You may describe an older version you did see, if you say how old it is."
 )
 
 

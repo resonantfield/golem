@@ -46,6 +46,7 @@ from golem.agent.prompts import (
 )
 from golem.agent.research.citations import count_source_refs
 from golem.agent.research.models import (
+    AttemptedAddress,
     DraftState,
     Finding,
     FindingStatus,
@@ -64,7 +65,7 @@ from golem.exceptions import (
 from golem.llm.admission import AdmissionRouter
 from golem.llm.models import TokenUsage, ToolSchema
 from golem.status import StatusEmitter, StreamingStatusEmitter
-from golem.tools.provenance import activate, deactivate
+from golem.tools.provenance import AttemptKind, activate, attempted, deactivate
 from golem.tools.registry import ToolRegistry
 from golem.tracing import SpanAttributes
 
@@ -129,7 +130,10 @@ _VIEW_IMAGE_LINE = (
     "- view_image: look at one picture listed on a page you read. Use it when a "
     "chart, diagram, label or photo holds information the text does not. Say in your "
     "answer what you saw and cite the page it came from. Give exact values only when "
-    "they are printed in the image; otherwise call them estimates."
+    "they are printed in the image; otherwise call them estimates. If you could not "
+    "open the picture you were asked about, say so in the first sentence of your answer. "
+    "Do not describe how it looks from data, code or other pages. You may describe an "
+    "older version you did see, if you say how old it is."
 )
 
 
@@ -1579,7 +1583,8 @@ async def run_worker(
             (``limits.finalize`` in the research config). ``None`` uses the
             config defaults.
         view_image: Whether the worker graph offers ``view_image``, which adds
-            its line to the worker's instructions.
+            its line to the worker's instructions and the list of pictures to the
+            pages it reads.
 
     Returns:
         The assembled :class:`Finding`.
@@ -1601,7 +1606,7 @@ async def run_worker(
                     SpanAttributes.INPUT_MIME_TYPE: tracing.JSON_MIME_TYPE,
                 }
             )
-        token = activate(user_urls, number_sources=True)
+        token = activate(user_urls, number_sources=True, view_image=view_image)
         try:
             finding = await _run_worker_inner(
                 subtask,
@@ -1618,14 +1623,22 @@ async def run_worker(
                 finalize_settings=finalize_settings or FinalizeSettings(),
                 view_image=view_image,
             )
+            # Here rather than where a finding is built, so that every way a
+            # worker can end carries what it tried.
+            finding = finding.model_copy(
+                update={"pages": _attempts("page"), "pictures": _attempts("picture")}
+            )
         finally:
             deactivate(token)
         if sp is not None:
             refs, refs_unknown = count_source_refs(finding)
+            pictures_opened = sum(picture.opened for picture in finding.pictures)
             tracing.set_attributes(
                 {
                     "golem.finding.refs": refs,
                     "golem.finding.refs_unknown": refs_unknown,
+                    "golem.finding.pictures.opened": pictures_opened,
+                    "golem.finding.pictures.failed": len(finding.pictures) - pictures_opened,
                     SpanAttributes.OUTPUT_VALUE: finding.content,
                     "golem.finding.status": finding.status.value,
                     "golem.finding.sources": len(finding.sources),
@@ -1633,6 +1646,14 @@ async def run_worker(
                 }
             )
         return finding
+
+
+def _attempts(kind: AttemptKind) -> list[AttemptedAddress]:
+    """Return what the current run tried to open, as a finding carries it."""
+    return [
+        AttemptedAddress(url=attempt.url, opened=attempt.opened, final_url=attempt.final_url)
+        for attempt in attempted(kind)
+    ]
 
 
 async def _run_worker_inner(

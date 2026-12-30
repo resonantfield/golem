@@ -2,6 +2,7 @@
 
 import asyncio
 import logging
+import re
 import time
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Sequence
 from contextlib import aclosing, asynccontextmanager
@@ -18,6 +19,7 @@ from pydantic import ValidationError
 from starlette.types import Send
 
 from golem import tracing
+from golem.agent.nodes import offers_view_image
 from golem.agent.prompts import current_date_line, resolve_golem_md
 from golem.agent.research.conversation import previous_exchange
 from golem.agent.research.graph import parse_continuation, research_recursion_limit
@@ -73,6 +75,7 @@ from golem.config import (
     ConfigSource,
     GolemConfig,
     ResearchLimits,
+    TopologyConfig,
     describe_config_source,
     load_config,
 )
@@ -83,7 +86,7 @@ from golem.logging_config import configure_logging
 from golem.status import StatusEvent, current_correlation_id, new_correlation_id
 from golem.tools.provenance import activate, deactivate
 from golem.tracing import TraceMode, TracingRuntime
-from golem.urls import extract_urls
+from golem.urls import extract_user_urls
 
 logger = logging.getLogger(__name__)
 
@@ -93,7 +96,8 @@ logger = logging.getLogger(__name__)
 _SSE_KEEPALIVE = ": keepalive\n\n"
 # How much of the previous exchange a research follow-up shows the planner.
 _PREVIOUS_QUESTION_MAX_CHARS = 4_000
-_PREVIOUS_ANSWER_MAX_CHARS = 40_000
+_PREVIOUS_ANSWER_MAX_CHARS = 120_000
+_SOURCES_HEADING_RE = re.compile(r"^## Sources[ \t]*$", re.MULTILINE)
 
 # Minimal ASGI type aliases. Pure ASGI (not BaseHTTPMiddleware) so the bound
 # correlation ID propagates into the endpoint, graph nodes, and SSE generator,
@@ -524,6 +528,10 @@ def create_app(config: GolemConfig | None = None) -> FastAPI:
         if not messages:
             raise InvalidRequestError("No messages provided.", param="messages")
         user_urls = react_user_urls(messages)
+        # Research decides this per worker, like its registry.
+        view_image = topology.builder != "research" and _quick_offers_view_image(
+            request.app, cfg, topology
+        )
         # Once per request, carried in state: every call of a run states the
         # same date, even when the run crosses midnight.
         date_line = current_date_line(cfg.timezone)
@@ -607,6 +615,7 @@ def create_app(config: GolemConfig | None = None) -> FastAPI:
                     correlation_id,
                     recursion_limit=recursion_limit,
                     user_urls=None if topology.builder == "research" else user_urls,
+                    view_image=view_image,
                     usage_envelope=usage_envelope,
                 ),
                 media_type="text/event-stream",
@@ -621,7 +630,9 @@ def create_app(config: GolemConfig | None = None) -> FastAPI:
         # installed here. A ContextVar set inside a graph node would not survive
         # to the next node, and ReAct records a search in one tools turn and
         # fetches in a later one.
-        react_token = None if topology.builder == "research" else activate(user_urls)
+        react_token = (
+            None if topology.builder == "research" else activate(user_urls, view_image=view_image)
+        )
         # The usage tally, unlike the registry, is one per request for both
         # topologies: every LLM call of the run, research workers included,
         # records into it.
@@ -715,6 +726,31 @@ def _limit_text(text: str, max_chars: int) -> str:
     return text[: cut if cut > 0 else max_chars]
 
 
+def _limit_answer(text: str) -> str:
+    """Return an earlier answer limited in length, with its source list whole.
+
+    A follow-up may ask about any of the sources, so the text before the last
+    ``## Sources`` heading gives way first.
+
+    Args:
+        text: The earlier answer.
+
+    Returns:
+        ``text`` unchanged when it fits. Otherwise its beginning, cut at a line
+        break, and everything from that heading on. Without such a heading, or
+        when that part alone is over the limit, ``text`` cut from the end.
+    """
+    if len(text) <= _PREVIOUS_ANSWER_MAX_CHARS:
+        return text
+    headings = list(_SOURCES_HEADING_RE.finditer(text))
+    if headings:
+        start = headings[-1].start()
+        room = _PREVIOUS_ANSWER_MAX_CHARS - (len(text) - start) - len("\n\n")
+        if room >= 0:
+            return f"{_limit_text(text[:start], room).rstrip()}\n\n{text[start:]}"
+    return _limit_text(text, _PREVIOUS_ANSWER_MAX_CHARS)
+
+
 def _seed_research_state(
     messages: list[BaseMessage],
     limits: ResearchLimits,
@@ -765,7 +801,7 @@ def _seed_research_state(
     previous_answer: str | None = None
     if exchange is not None:
         previous_question = _limit_text(exchange[0], _PREVIOUS_QUESTION_MAX_CHARS)
-        previous_answer = _limit_text(exchange[1], _PREVIOUS_ANSWER_MAX_CHARS)
+        previous_answer = _limit_answer(exchange[1])
     return {
         "messages": seeded_messages,
         "findings": [],
@@ -811,11 +847,31 @@ def react_user_urls(messages: Sequence[BaseMessage]) -> list[str]:
     for message in messages:
         if not isinstance(message, HumanMessage):
             continue
-        for url in extract_urls(_message_text(message)):
+        for url in extract_user_urls(_message_text(message)):
             if url not in seen:
                 seen.add(url)
                 urls.append(url)
     return urls
+
+
+def _quick_offers_view_image(app: FastAPI, config: GolemConfig, topology: TopologyConfig) -> bool:
+    """Return whether a ReAct topology's model is offered ``view_image``.
+
+    Args:
+        app: The application, which holds the tool registry.
+        config: The loaded Golem config.
+        topology: The ReAct topology.
+
+    Returns:
+        The same answer the graph builder reached at startup.
+    """
+    backend = topology.role_backends["default"]
+    # The builder has refused a list already; this narrows the type.
+    if not isinstance(backend, str):
+        return False
+    return offers_view_image(
+        app.state.registry, vision="vision" in config.backends[backend].capabilities
+    )
 
 
 def _resolve_topology(config: GolemConfig, model_name: str) -> str:
@@ -868,6 +924,7 @@ async def _stream_graph(
     *,
     recursion_limit: int | None = None,
     user_urls: Sequence[str] | None = None,
+    view_image: bool = False,
     usage_envelope: CompletionEnvelope | None = None,
 ) -> AsyncIterator[str]:
     """Drive the graph and yield SSE chunks in real time.
@@ -889,6 +946,7 @@ async def _stream_graph(
             the default (the research topology sets one sized to its round cap).
         user_urls: URLs from the user's own turns, seeding a provenance registry
             for the whole run. ``None`` for research, which seeds per worker.
+        view_image: Whether that registry says the model is offered ``view_image``.
         usage_envelope: The completion's id, created timestamp and model when
             the client asked for ``stream_options.include_usage``; the stream
             then ends with one usage chunk before ``[DONE]``. ``None`` sends no
@@ -908,7 +966,7 @@ async def _stream_graph(
     # Torn down in a finally rather than after the loop, so an early client
     # disconnect (which closes this generator with GeneratorExit, not an
     # Exception) cannot leave a registry installed to misattribute a later request.
-    token = None if user_urls is None else activate(user_urls)
+    token = None if user_urls is None else activate(user_urls, view_image=view_image)
     # Installed here, in the generator body, because this body runs in the
     # response's stream task after chat_completions has returned; installing it
     # in the endpoint would not reach the graph. Held locally so the usage chunk

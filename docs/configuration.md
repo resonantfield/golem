@@ -380,6 +380,9 @@ These values are fixed in code; no setting changes them.
 | Backend stall detection | busy with no token progress for 60 seconds |
 | Tool request timeouts | `web_search` 15 seconds, `fetch_webpage` 30 seconds, `view_image` 20 seconds in total |
 | `view_image` limits | 5 redirects, 10 MB, 50 million pixels, at least 100 pixels on each side; the picture is sent with its longer side at most 1536 pixels |
+| Pictures `fetch_webpage` lists below a page | 20, where `view_image` is offered |
+| Addresses one fetched page allows `fetch_webpage` and `view_image` to open | 2000, pictures first |
+| Previous exchange shown to the Research planner | 4000 characters of the question, 120000 of the answer |
 | Concurrent calls per tool, per process | 3 for `web_search`, 3 for `fetch_webpage` |
 | Wait for a tool concurrency permit | 60 seconds |
 | Texts of the error replies and of a failed stream | constants in `golem/api/failures.py` |

@@ -45,7 +45,12 @@ from pydantic import TypeAdapter, ValidationError
 from uuid_utils import uuid7
 
 from golem import tracing
-from golem.agent.nodes import offered_tool_schemas
+from golem.agent.nodes import offers_view_image
+from golem.agent.research.attempts import (
+    named_but_unopened,
+    render_pictures_section,
+    render_unopened_note,
+)
 from golem.agent.research.citations import (
     NumberedSource,
     apply_source_numbers,
@@ -114,9 +119,8 @@ from golem.llm.models import ThinkingBudget, TokenUsage
 from golem.status import StatusEmitter, StreamingStatusEmitter
 from golem.tools.provenance import SourceOrigin
 from golem.tools.registry import ToolRegistry
-from golem.tools.view_image import VIEW_IMAGE_TOOL
 from golem.tracing import SpanAttributes
-from golem.urls import extract_urls
+from golem.urls import extract_urls, extract_user_urls
 
 logger = logging.getLogger(__name__)
 
@@ -326,9 +330,16 @@ def research_user_urls(
         The URLs to seed the provenance registry with, deduplicated in order.
     """
     urls: dict[str, None] = {}  # insertion-ordered set
-    for text in (query, carry_forward, previous_question, previous_answer):
+    # An address without https:// counts only in the user's own words: in a report,
+    # a name such as Node.js is not a page to open.
+    for text, extract in (
+        (query, extract_user_urls),
+        (carry_forward, extract_urls),
+        (previous_question, extract_user_urls),
+        (previous_answer, extract_urls),
+    ):
         if text:
-            urls.update(dict.fromkeys(extract_urls(text)))
+            urls.update(dict.fromkeys(extract(text)))
     return list(urls)
 
 
@@ -1323,11 +1334,11 @@ def _build_modelless_report(findings: list[Finding], numbered: list[NumberedSour
     reply had no report text. Compiles each finding's content under its subtask
     heading, with the worker's source numbers replaced by the report's, surfaces
     open gaps and empty/errored subtasks, and lists every gathered source, cited
-    or not, via the same :func:`render_sources_section` helper as normal
-    synthesis. Leads with an honest degradation preamble and always appends the
-    continuation offer, since a modelless degradation is itself a reason to
-    continue. The findings carry real content, so this is a genuinely useful
-    document rather than a stub.
+    or not, and the pictures looked at, via the same helpers as normal synthesis.
+    Leads with an honest degradation preamble and always appends the continuation
+    offer, since a modelless degradation is itself a reason to continue. The
+    findings carry real content, so this is a genuinely useful document rather
+    than a stub.
 
     Args:
         findings: The findings accumulated across the run.
@@ -1350,9 +1361,7 @@ def _build_modelless_report(findings: list[Finding], numbered: list[NumberedSour
         if finding.uncovered:
             gaps = apply_source_numbers("; ".join(finding.uncovered), finding, numbered)
             parts.append(f"Open gaps: {gaps}")
-    sources_section = render_sources_section(numbered)
-    if sources_section:
-        parts.append(sources_section)
+    parts += filter(None, (render_sources_section(numbered), render_pictures_section(findings)))
     # The footer names the same cause as the preamble, not whatever limit may
     # also have been in play.
     return "\n\n".join(parts) + f"\n\n{_continuation_offer(_STOP_SYNTHESIS_FAILED)}"
@@ -1386,10 +1395,12 @@ async def synthesize(
     code-written notice is put above it.
 
     The used/referenced split is then computed from the report text and the
-    sources section is appended. On a hard-limit stop the deterministic
-    continuation offer is appended last, except on a truncated report: a
-    continued run would restart from the cut report, because the findings are
-    not kept across runs.
+    sources section is appended, followed by the pictures the workers looked at.
+    A note above the report names the pages the user asked for that nobody could
+    open. Code writes both, whatever the model wrote, on every report. On a
+    hard-limit stop the deterministic continuation offer is appended last, except
+    on a truncated report: a continued run would restart from the cut report,
+    because the findings are not kept across runs.
 
     Args:
         state: The current research state.
@@ -1410,6 +1421,9 @@ async def synthesize(
     findings = state["findings"]
     numbered = build_numbered_sources(findings)
     valid = {ns.number for ns in numbered}
+    unopened = named_but_unopened(asked.user_text, findings)
+    unopened_note = render_unopened_note(unopened)
+    tracing.set_attributes({"golem.report.named_unopened": len(unopened)})
     logger.info(
         "citable source provenance",
         extra={
@@ -1436,6 +1450,8 @@ async def synthesize(
         # call that raised reported no usage.
         report_outcome = "modelless"
         report = _build_modelless_report(findings, numbered)
+        if unopened_note:
+            report = f"{unopened_note}\n\n{report}"
         cited = {
             number
             for finding in findings
@@ -1562,8 +1578,8 @@ async def synthesize(
     sources_section = render_sources_section(used or numbered)
     if truncated:
         report = f"{TRUNCATION_NOTICE}\n\n{report}"
-    if sources_section:
-        report = f"{report}\n\n{sources_section}"
+    pictures_section = render_pictures_section(findings)
+    report = "\n\n".join(filter(None, (unopened_note, report, sources_section, pictures_section)))
     # No offer on a truncated report: the findings are not kept across runs, so
     # a continuation would plan from the cut report instead of the research.
     offer_continuation = bool(state["stopped_on_limit"]) and not truncated
@@ -1696,10 +1712,7 @@ def build_research_graph(
         worker_context_tokens=worker_context_tokens,
         worker_vision=worker_vision,
     )
-    view_image = VIEW_IMAGE_TOOL in {
-        schema.function["name"]
-        for schema in offered_tool_schemas(registry, vision=worker_vision, tags={RESEARCH_TAG})
-    }
+    view_image = offers_view_image(registry, vision=worker_vision, tags={RESEARCH_TAG})
 
     async def decompose_node(state: ResearchState, writer: StreamWriter) -> dict[str, Any]:  # noqa: ANN401
         emitter = _supervisor_emitter(writer, state["correlation_id"])

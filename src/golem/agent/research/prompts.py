@@ -22,6 +22,7 @@ from typing import Any
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, SystemMessage
 
 from golem.agent.prompts import assemble_system_prompt
+from golem.agent.research.attempts import picture_lines
 from golem.agent.research.citations import (
     NumberedSource,
     apply_source_numbers,
@@ -196,8 +197,9 @@ _SYNTHESIZE_PROMPT = (
     "workers could not cover and the subtasks that came back empty or errored. "
     "State in the report what remains unknown about the subject, rather than "
     "papering over it. Do not list pages, outlets or official sites that were "
-    "not read. If no sources were gathered, say so and write the best "
-    "report you can from the findings without inline citations.\n\n"
+    "not read, unless your writing brief says otherwise. If no sources were "
+    "gathered, say so and write the best report you can from the findings without "
+    "inline citations.\n\n"
     "How to read the findings: every finding listed under Findings is usable. "
     "A finding marked ok is complete. A finding marked partial is usable but "
     "incomplete, and its Uncovered line names what is missing. The subtasks "
@@ -232,7 +234,11 @@ _WRITING_BRIEF = (
     "or better sourced one, and mention the disagreement if it matters to the "
     "reader. Cite each claim once, with the source that supports it best.\n\n"
     "End with what is still unknown about the subject itself. Leave out how the "
-    "research was done, including pages or files that could not be read. Write in "
+    "research was done, including pages or files that could not be read. One "
+    "exception: if the question asks about a specific page, file or picture and it "
+    'was not opened, say that in the Summary. The lines "Pictures opened" and '
+    '"Pictures that could not be opened" under a finding are exact. Describe how a '
+    "picture looks only if it is listed as opened or the user attached it. Write in "
     "the language of the question. In English, use American spelling, also where "
     "the findings do not.\n\n"
     "Plan briefly, then write. Do not draft the report in your reasoning.\n\n"
@@ -244,8 +250,9 @@ _INTERIM_PROMPT = (
     'Address the reader as "you". Use only the findings below. Start with one short '
     "paragraph that gives the most likely answer so far. Then list up to five of the "
     "most useful facts as plain bullet points. If something important is still open, "
-    "say so in one sentence. No headings, no bold labels, no source numbers. Write in "
-    "the language of the question. In English, use American spelling."
+    "say so in one sentence. If the question asks about a specific page, file or "
+    "picture that could not be opened, say that first. No headings, no bold labels, "
+    "no source numbers. Write in the language of the question. In English, use American spelling."
 )
 
 # Fed back to the supervisor when the integrity guard finds citations that do not
@@ -271,7 +278,8 @@ def _format_findings(findings: list[Finding], numbered: list[NumberedSource]) ->
         A plain-text block, one entry per finding, carrying its status, the
         subtask objective, the content (``(no content)`` for a contentless
         finding, which the :class:`Finding` invariant guarantees for EMPTY and
-        ERRORED), and any uncovered gaps.
+        ERRORED), any uncovered gaps, and the pictures the worker opened or could
+        not open.
     """
     if not findings:
         return "(no findings gathered yet)"
@@ -284,6 +292,7 @@ def _format_findings(findings: list[Finding], numbered: list[NumberedSource]) ->
         if finding.uncovered:
             gaps = "; ".join(finding.uncovered)
             lines.append("Uncovered: " + apply_source_numbers(gaps, finding, numbered))
+        lines += picture_lines(finding)
         blocks.append("\n".join(lines))
     return "\n\n".join(blocks)
 
@@ -496,7 +505,8 @@ def _format_gaps(findings: list[Finding], numbered: list[NumberedSource]) -> str
 
     Collects every finding's uncovered angles and the subtasks that came back
     empty or errored, so the synthesis prompt can state plainly what was not
-    covered.
+    covered. Such a subtask is not among the findings, so its pictures are named
+    here.
 
     Args:
         findings: The findings to read gaps from.
@@ -509,6 +519,7 @@ def _format_gaps(findings: list[Finding], numbered: list[NumberedSource]) -> str
     for finding in findings:
         if finding.status in (FindingStatus.EMPTY, FindingStatus.ERRORED):
             lines.append(f"- Subtask came back {finding.status.value}: {finding.subtask}")
+            lines += [f"  {line}" for line in picture_lines(finding)]
         for angle in finding.uncovered:
             gap = apply_source_numbers(angle, finding, numbered)
             lines.append(f"- Uncovered for '{finding.subtask}': {gap}")

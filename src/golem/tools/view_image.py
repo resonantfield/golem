@@ -21,7 +21,14 @@ from pydantic import BaseModel, Field, HttpUrl
 from golem.status import StatusEmitter
 from golem.tools.base import BaseTool, ToolError, ToolImage, ToolMetadata, ToolResult
 from golem.tools.fetch_webpage import PROVENANCE_REJECTION, PROVENANCE_REPEAT_REJECTION
-from golem.tools.provenance import SourceOrigin, classify, record_rejected, was_rejected
+from golem.tools.provenance import (
+    SourceOrigin,
+    classify,
+    record_attempt,
+    record_opened,
+    record_rejected,
+    was_rejected,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -149,7 +156,7 @@ async def _read_body(response: httpx.Response) -> bytes:
     return bytes(body)
 
 
-async def _follow(client: httpx.AsyncClient, url: httpx.URL) -> bytes:
+async def _follow(client: httpx.AsyncClient, url: httpx.URL) -> tuple[bytes, str]:
     """Request ``url``, following redirects by hand so each target is checked.
 
     Args:
@@ -157,7 +164,7 @@ async def _follow(client: httpx.AsyncClient, url: httpx.URL) -> bytes:
         url: The address to start from.
 
     Returns:
-        The body of the first response that is not a redirect.
+        The body of the first response that is not a redirect, and its address.
 
     Raises:
         ToolError: If an address is refused, the site answers with an error, there
@@ -174,18 +181,18 @@ async def _follow(client: httpx.AsyncClient, url: httpx.URL) -> bytes:
                     f"The image could not be downloaded (HTTP {response.status_code}). "
                     "Do not retry it."
                 )
-            return await _read_body(response)
+            return await _read_body(response), str(url)
     raise ToolError("The image address has too many redirects. Do not retry it.")
 
 
-async def _download(url: str) -> bytes:
+async def _download(url: str) -> tuple[bytes, str]:
     """Download a picture within the time and size limits.
 
     Args:
         url: The address of the picture.
 
     Returns:
-        The file's bytes.
+        The file's bytes and the address they came from after any redirects.
 
     Raises:
         ToolError: If anything on the way is refused or fails.
@@ -306,14 +313,16 @@ class ViewImageTool(BaseTool[ViewImageArgs]):
             A result with one image, or a failed result.
         """
         url = str(args.url)
+        record_attempt("picture", url)
         try:
             self._check_provenance(url)
-            data = await _download(url)
+            data, final_url = await _download(url)
             jpeg, width, height = await asyncio.to_thread(_prepare, data)
         except ToolError as exc:
             # Returned rather than raised: the tool node recognizes a free first
             # refusal by its exact text.
             return ToolResult(success=False, data="", error=exc.message)
+        record_opened("picture", url, final_url)
         logger.debug(
             "view_image: image ready",
             extra={"url": url, "bytes_in": len(data), "width": width, "height": height},

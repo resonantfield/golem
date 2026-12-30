@@ -387,3 +387,102 @@ async def test_an_image_question_to_quick(vision: bool) -> None:
             _part("What is this?"),
             _part("[image not shown: this model cannot see images]"),
         ]
+
+
+# ---------------------------------------------------------------------------
+# 6.5 A picture the page's text does not mention, end to end
+# ---------------------------------------------------------------------------
+
+SITE = "https://curve.test/"
+CHART = "https://curve.test/two_years.png"
+CHART_LIST = (
+    "\n\nPictures on this page that are not in the text above:\n"
+    "- Two years: https://curve.test/two_years.png"
+)
+NAMED = "Open curve.test, look at the two-year chart and describe it."
+
+
+def _chart_page() -> str:
+    text = "A long and readable paragraph about carbon dioxide in the air. " * 8
+    panel = '<div role="tabpanel" hidden><img src="/two_years.png" alt="Two years"></div>'
+    return f"<html><body><article><p>{text}</p></article>{panel}</body></html>"
+
+
+def _real_tools(config: GolemConfig, monkeypatch: pytest.MonkeyPatch) -> GolemConfig:
+    monkeypatch.setenv("BROWSERLESS_URL", "http://browserless.test")
+    config.tools_manifest[:] = [
+        "golem.tools.fetch_webpage.FetchWebpageTool",
+        "golem.tools.view_image.ViewImageTool",
+    ]
+    return config
+
+
+def _opens(name: str, url: str) -> httpx.Response:
+    return _reply(tool_calls=[_call(name, {"url": url}, name)])
+
+
+@pytest.mark.parametrize("stream", [True, False])
+@pytest.mark.parametrize("found", [True, False])
+async def test_a_named_site_and_its_unlisted_chart(
+    picture: bytes, monkeypatch: pytest.MonkeyPatch, stream: bool, found: bool
+) -> None:
+    config = _real_tools(_vision_config("wrk", interim_report=False), monkeypatch)
+    finding = _reply(_finalize_json("The chart rises [S1]."))
+    turns = [_opens("fetch_webpage", SITE)]
+    turns += [_opens("view_image", CHART), finding] if found else [_reply("Nothing to read.")]
+    backends = _Backends(
+        [_plan("alpha"), DONE, "The report [1]." if found else "Nothing was found."],
+        workers={"find alpha": turns},
+    )
+    async with _open_app(config) as app:
+        with respx.mock(assert_all_called=False) as mock:
+            mock.get("http://browserless.test/active").respond(200)
+            page = mock.post("http://browserless.test/content")
+            page.respond(200 if found else 503, text=_chart_page())
+            mock.get(CHART).respond(200, content=picture)
+            response = await backends.ask(app, [_user(NAMED)], stream=stream)
+    if stream:
+        report = _content(_chunks(response))
+    else:
+        report = response.json()["choices"][0]["message"]["content"]
+    human = str(backends.to_supervisor[-1][1]["content"])
+    if found:
+        assert str(backends.to_workers[1][-1]["content"]).endswith(CHART_LIST)
+        assert f"Pictures opened: {CHART}" in human
+        assert report == (
+            f"The report [1].\n\n## Sources\n[1] {SITE}\n\n## Pictures Golem looked at\n- {CHART}"
+        )
+    else:
+        assert report == (
+            "> **Note:** Golem could not open https://curve.test, which you named in your "
+            "question.\n\nNothing was found."
+        )
+
+
+@pytest.mark.parametrize("vision", [True, False])
+async def test_quick_gets_the_picture_list_only_with_vision(
+    monkeypatch: pytest.MonkeyPatch, vision: bool
+) -> None:
+    for stream in (False, True):
+        config = _real_tools(_vision_config(*(["wrk"] if vision else [])), monkeypatch)
+        sent: list[dict[str, Any]] = []
+        replies = [_opens("fetch_webpage", SITE), _reply("Done.")]
+
+        def server(
+            request: httpx.Request,
+            sent: list[dict[str, Any]] = sent,
+            replies: list[httpx.Response] = replies,
+        ) -> httpx.Response:
+            sent.append(json.loads(request.content))
+            return replies[len(sent) - 1]
+
+        async with _open_app(config) as app:
+            with respx.mock(assert_all_called=False) as mock:
+                mock.get("http://browserless.test/active").respond(200)
+                mock.post("http://browserless.test/content").respond(200, text=_chart_page())
+                mock.post(WRK_URL).mock(side_effect=server)
+                body = {"model": "quick", "stream": stream, "messages": [_user(NAMED)]}
+                await app.client.post(CHAT, json=body)
+        result = str(sent[1]["messages"][-1]["content"])
+        assert "carbon dioxide" in result
+        assert result.endswith(CHART_LIST) is vision

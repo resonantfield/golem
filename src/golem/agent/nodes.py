@@ -272,6 +272,14 @@ def offered_tool_schemas(
     ]
 
 
+def offers_view_image(
+    registry: ToolRegistry, *, vision: bool, tags: set[str] | None = None
+) -> bool:
+    """Return whether :func:`offered_tool_schemas` offers ``view_image``."""
+    schemas = offered_tool_schemas(registry, vision=vision, tags=tags)
+    return any(schema.function["name"] == VIEW_IMAGE_TOOL for schema in schemas)
+
+
 def _image_message(images: Sequence[ToolImage]) -> HumanMessage:
     """Return the message that shows a turn's pictures to the model.
 

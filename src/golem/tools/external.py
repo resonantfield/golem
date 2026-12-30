@@ -145,6 +145,7 @@ class ExternalTool[ArgsT: BaseModel](BaseTool[ArgsT], ABC):
             sources, the soft unavailable message, a typed failure, or the
             at-capacity failure when no permit became available in time.
         """
+        self._on_call(args)
         # Acquire sits outside the try/finally on purpose: a timed-out acquire
         # took no permit, so releasing it would corrupt the count. Timing out the
         # wait alone (rather than `async with self._gate` inside the timeout)
@@ -220,6 +221,16 @@ class ExternalTool[ArgsT: BaseModel](BaseTool[ArgsT], ABC):
     def _unavailable_message(self) -> str:
         """Return the soft message shown when the service is unavailable."""
         return f"{self.name} is currently unavailable ({self._reason_phrase()})."
+
+    def _on_call(self, args: ArgsT) -> None:  # noqa: B027 -- an optional hook, not abstract
+        """Note a call before its permit and the availability gate.
+
+        For a tool that must know of every call, also one that never reaches
+        :meth:`_execute`. Does nothing by default.
+
+        Args:
+            args: Validated tool arguments.
+        """
 
     def _permits(self, args: ArgsT) -> tuple[asyncio.Semaphore, int]:
         """Return the permits a call must take from, and how many there are.

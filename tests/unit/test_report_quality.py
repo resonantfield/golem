@@ -76,7 +76,7 @@ Explain causes and consequences, not only facts, in the order a newcomer needs t
 
 Compare the findings before you write. Where two disagree, use the more recent or better sourced one, and mention the disagreement if it matters to the reader. Cite each claim once, with the source that supports it best.
 
-End with what is still unknown about the subject itself. Leave out how the research was done, including pages or files that could not be read. Write in the language of the question. In English, use American spelling, also where the findings do not.
+End with what is still unknown about the subject itself. Leave out how the research was done, including pages or files that could not be read. One exception: if the question asks about a specific page, file or picture and it was not opened, say that in the Summary. The lines "Pictures opened" and "Pictures that could not be opened" under a finding are exact. Describe how a picture looks only if it is listed as opened or the user attached it. Write in the language of the question. In English, use American spelling, also where the findings do not.
 
 Plan briefly, then write. Do not draft the report in your reasoning.
 
@@ -158,7 +158,9 @@ def test_report_prompt_explains_the_numbers_on_claims() -> None:
 def test_report_prompt_asks_for_unknowns_about_the_subject() -> None:
     system = _synthesis_system()
     assert (
-        "State in the report what remains unknown about the subject, rather than papering over it."
+        "State in the report what remains unknown about the subject, rather than papering over "
+        "it. Do not list pages, outlets or official sites that were not read, unless your writing "
+        "brief says otherwise."
     ) in system
     assert "what the reader still cannot know" not in system
 

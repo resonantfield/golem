@@ -106,9 +106,10 @@ INTERIM_PROMPT = (
     "Write a short interim report for a reader who is waiting for the full one. Address the "
     'reader as "you". Use only the findings below. Start with one short paragraph that gives '
     "the most likely answer so far. Then list up to five of the most useful facts as plain "
-    "bullet points. If something important is still open, say so in one sentence. No headings, "
-    "no bold labels, no source numbers. Write in the language of the question. In English, use "
-    "American spelling."
+    "bullet points. If something important is still open, say so in one sentence. If the question "
+    "asks about a specific page, file or picture that could not be opened, say that first. No "
+    "headings, no bold labels, no source numbers. Write in the language of the question. In "
+    "English, use American spelling."
 )
 
 

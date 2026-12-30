@@ -146,13 +146,13 @@ async def test_only_the_text_of_a_question_with_an_image_is_used() -> None:
 
 async def test_both_texts_are_limited_and_cut_at_a_line_break() -> None:
     line = "x" * 99 + "\n"
-    state = _seed([("user", line * 50), ("assistant", line * 500), ("user", "q")])
-    assert _exchange(state) == ((line * 40).rstrip("\n"), (line * 400).rstrip("\n"))
+    state = _seed([("user", line * 50), ("assistant", line * 1_300), ("user", "q")])
+    assert _exchange(state) == ((line * 40).rstrip("\n"), (line * 1_200).rstrip("\n"))
 
 
 async def test_a_text_without_a_line_break_is_still_limited() -> None:
-    state = _seed([("user", "x" * 5_000), ("assistant", "y" * 50_000), ("user", "q")])
-    assert _exchange(state) == ("x" * 4_000, "y" * 40_000)
+    state = _seed([("user", "x" * 5_000), ("assistant", "y" * 130_000), ("user", "q")])
+    assert _exchange(state) == ("x" * 4_000, "y" * 120_000)
 
 
 async def test_continuation_carries_a_clean_report_and_no_exchange() -> None:

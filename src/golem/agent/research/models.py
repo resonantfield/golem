@@ -71,6 +71,23 @@ class Source(BaseModel):
         return str(_HTTP_URL_ADAPTER.validate_python(value))
 
 
+class AttemptedAddress(BaseModel):
+    """A page or picture a worker tried to open, recorded by code.
+
+    Args:
+        url: The address as first requested.
+        opened: Whether it was opened at least once.
+        final_url: The address that was read in the end, after a redirect or
+            under the page's canonical address; ``None`` when none was.
+    """
+
+    model_config = ConfigDict(frozen=True)
+
+    url: str
+    opened: bool = False
+    final_url: str | None = None
+
+
 class DraftState(StrEnum):
     """What the worker loop left as its draft, derived from the transcript.
 
@@ -137,6 +154,8 @@ class Finding(BaseModel):
         sources: The pages the worker fetched and may be cited from.
         status: How completely the subtask was covered.
         uncovered: Angles the worker could not close, fuel for a next round.
+        pages: The pages the worker tried to read, in order of the first attempt.
+        pictures: The pictures it tried to look at, likewise.
     """
 
     model_config = ConfigDict(frozen=True)
@@ -147,6 +166,8 @@ class Finding(BaseModel):
     sources: list[Source] = Field(default_factory=list)
     status: FindingStatus = FindingStatus.OK
     uncovered: list[str] = Field(default_factory=list)
+    pages: list[AttemptedAddress] = Field(default_factory=list)
+    pictures: list[AttemptedAddress] = Field(default_factory=list)
 
     @model_validator(mode="after")
     def _contentless_statuses_carry_no_content(self) -> Self:

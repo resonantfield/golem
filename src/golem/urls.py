@@ -4,11 +4,19 @@ Normalization exists so two spellings of the same resource compare equal: for
 citation dedup, and for provenance membership tests. It is deliberately
 conservative. Extraction pulls URLs out of user text and out of the markdown a
 fetched page rendered to, which is how a URL earns a provenance other than
-``model``.
+``model``. It also reads the raw HTML of a page, because the markdown drops many
+of the links and pictures that stand on it.
 """
 
 import re
-from urllib.parse import parse_qsl, urlencode, urljoin, urlsplit, urlunsplit
+from collections import deque
+from dataclasses import dataclass, field
+from html.parser import HTMLParser
+from urllib.parse import parse_qsl, urldefrag, urlencode, urljoin, urlsplit, urlunsplit
+
+from pydantic import HttpUrl, TypeAdapter, ValidationError
+
+_HTTP_URL: TypeAdapter[HttpUrl] = TypeAdapter(HttpUrl)
 
 # Analytics parameters that identify a referral, never a resource. ``ref`` is
 # deliberately absent: it is meaningful on some sites (e.g. it selects content).
@@ -39,6 +47,25 @@ _URL_RE = re.compile(r"""https?://[^\s<>"'`\[\]]+""", re.IGNORECASE)
 # target and an optional quoted title.
 _MARKDOWN_LINK_RE = re.compile(r"""\[[^\]]*\]\(\s*<?([^)\s>]+)>?(?:\s+["'][^"']*["'])?\s*\)""")
 
+# A host name written without a scheme, with an optional port, path and query. The
+# lookbehind keeps it from starting inside a word, a path or another address.
+_BARE_HOST_RE = re.compile(
+    r"""(?<![\w@./:\-\u00c0-\u024f])
+    (?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}(?![\w@-])
+    (?::\d{1,5})?
+    (?:[/?][^\s<>"'`\[\]]*)?""",
+    re.IGNORECASE | re.ASCII | re.VERBOSE,
+)
+# The lookbehind lets a match start only at the start of a word. Without it a long
+# text without spaces takes quadratic time.
+_MAIL_RE = re.compile(r"""(?<![^\s<>"'(),;:])[^\s<>"'(),;:]+@[^\s<>"'(),;:]+""")
+
+# Regions of a page whose pictures are logos and icons rather than content.
+_CHROME_TAGS = frozenset({"nav", "header", "footer"})
+_MIN_DECLARED_SIDE = 100
+_PIXELS_RE = re.compile(r"\s*(\d{1,9})(?:\.\d+)?\s*(?:px)?\s*")
+_SRCSET_SIZE_RE = re.compile(r"(\d{1,9}(?:\.\d+)?)[wx]")
+
 # Punctuation that commonly abuts a URL in prose and is not part of it.
 _TRAILING_PUNCTUATION = ".,;:!?"
 
@@ -48,7 +75,8 @@ def normalize_url(url: str) -> str:
 
     Normalizes only what is safe: lowercases the scheme and host, drops a default
     port, removes the fragment and any userinfo, strips known tracking
-    parameters, and removes a trailing slash from a non-root path. Deliberately
+    parameters, removes a trailing slash from a non-root path, and writes an
+    empty path as ``/``, which is the same resource. Deliberately
     does NOT touch path case, file extensions, or query parameter order, because
     ``/a.htm`` and ``/a.html`` are different resources and merging them would be
     wrong.
@@ -77,7 +105,7 @@ def normalize_url(url: str) -> str:
     scheme = parts.scheme.lower()
     netloc = host if port is None or _DEFAULT_PORTS.get(scheme) == port else f"{host}:{port}"
 
-    path = parts.path
+    path = parts.path or "/"
     while len(path) > 1 and path.endswith("/"):
         path = path[:-1]
 
@@ -89,6 +117,26 @@ def normalize_url(url: str) -> str:
         ]
     )
     return urlunsplit((scheme, netloc, path, query, ""))
+
+
+def comparison_key(url: str) -> str:
+    """Return a looser form of ``url``, to match an address a person wrote.
+
+    Args:
+        url: The address.
+
+    Returns:
+        The normalized form without the scheme, a leading ``www.`` and a trailing
+        slash.
+    """
+    _scheme, _, rest = normalize_url(url).partition("://")
+    return rest.removeprefix("www.").rstrip("/")
+
+
+def has_path(url: str) -> bool:
+    """Return whether an absolute URL names more than a host."""
+    parts = urlsplit(url)
+    return parts.path not in ("", "/") or bool(parts.query)
 
 
 def _trim(raw: str) -> str:
@@ -119,6 +167,27 @@ def extract_urls(text: str) -> list[str]:
             seen.add(candidate)
             found.append(candidate)
     return found
+
+
+def extract_user_urls(text: str) -> list[str]:
+    """Return the addresses in a user's own words, also those without a scheme.
+
+    For what the user wrote only. In a page or an earlier answer a bare name is
+    far more often a product or a file than an address to open.
+
+    Args:
+        text: What the user wrote.
+
+    Returns:
+        What :func:`extract_urls` finds, then every host name written without a
+        scheme, with its path if it has one, as an ``https://`` address. Mail
+        addresses and parts of full addresses are left out. A file name such as
+        ``report.pdf`` can be among them, which only allows an address the user
+        wrote.
+    """
+    rest = _MAIL_RE.sub(" ", _URL_RE.sub(" ", text))
+    bare = (f"https://{_trim(match.group())}" for match in _BARE_HOST_RE.finditer(rest))
+    return list(dict.fromkeys([*extract_urls(text), *bare]))
 
 
 def extract_links(markdown: str, base_url: str) -> list[str]:
@@ -155,3 +224,155 @@ def extract_links(markdown: str, base_url: str) -> list[str]:
     for url in extract_urls(markdown):
         _add(url)
     return found
+
+
+@dataclass(frozen=True)
+class PageImage:
+    """One picture on a page.
+
+    Args:
+        urls: Its absolute addresses, the one to open first. Lazy loading and
+            ``srcset`` give one picture several.
+        alt: Its alt text as written, or ``""``.
+        minor: Whether it is unlikely to be content: it stands in a navigation,
+            header or footer region, is an SVG, or is declared to be small.
+    """
+
+    urls: tuple[str, ...]
+    alt: str = ""
+    minor: bool = False
+
+
+@dataclass(frozen=True)
+class PageReferences:
+    """What a page's HTML links to and shows, in page order without duplicates.
+
+    Args:
+        links: The targets of its links, absolute and without fragments.
+        images: Its pictures.
+    """
+
+    links: list[str] = field(default_factory=list)
+    images: list[PageImage] = field(default_factory=list)
+
+
+def _largest_in_srcset(srcset: str) -> str:
+    """Return the address of the largest entry of a ``srcset``, or ``""``."""
+    best, best_size = "", 0.0
+    # Split on whitespace, not commas: an address may contain commas.
+    tokens = deque(srcset.split())
+    while tokens:
+        url = tokens.popleft()
+        size = 1.0
+        if url.endswith(","):
+            url = url.rstrip(",")
+        elif tokens:
+            descriptor, _, following = tokens.popleft().partition(",")
+            if following:
+                tokens.appendleft(following)
+            match = _SRCSET_SIZE_RE.fullmatch(descriptor)
+            size = float(match.group(1)) if match else 1.0
+        if url and size > best_size:
+            best, best_size = url, size
+    return best
+
+
+def _declared_small(attrs: dict[str, str]) -> bool:
+    """Return whether an image tag declares a side under the minimum."""
+    sides = (_PIXELS_RE.fullmatch(attrs.get(name, "")) for name in ("width", "height"))
+    return any(side is not None and int(side.group(1)) < _MIN_DECLARED_SIDE for side in sides)
+
+
+class _ReferenceParser(HTMLParser):
+    """Collects the raw addresses of a page's links and pictures."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.base: str | None = None
+        self.links: list[str] = []
+        self.images: list[PageImage] = []
+        self._chrome: dict[str, int] = dict.fromkeys(_CHROME_TAGS, 0)
+        # The entries of an open <picture>, which belong to the <img> inside it.
+        self._sources: list[str] | None = None
+
+    def _add_image(self, urls: list[str], attrs: dict[str, str]) -> None:
+        minor = any(self._chrome.values()) or _declared_small(attrs)
+        self.images.append(PageImage(urls=tuple(urls), alt=attrs.get("alt", ""), minor=minor))
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        """Read one opening tag."""
+        values = {name: value or "" for name, value in attrs}
+        if tag in self._chrome:
+            self._chrome[tag] += 1
+        elif tag == "base" and self.base is None:
+            self.base = values.get("href")
+        elif tag == "a":
+            self.links.append(values.get("href", ""))
+        elif tag == "picture":
+            self._sources = []
+        elif tag == "source" and self._sources is not None:
+            self._sources.append(_largest_in_srcset(values.get("srcset", "")))
+        elif tag == "img":
+            # The lazy addresses first: next to one, src is a placeholder.
+            own = [values.get(name, "") for name in ("data-src", "data-lazy-src", "src")]
+            own.append(_largest_in_srcset(values.get("srcset", "")))
+            self._add_image([*own, *(self._sources or [])], values)
+            if self._sources is not None:
+                self._sources = []
+
+    def handle_endtag(self, tag: str) -> None:
+        """Read one closing tag."""
+        if self._chrome.get(tag):
+            self._chrome[tag] -= 1
+        elif tag == "picture":
+            if self._sources:
+                self._add_image(self._sources, {})
+            self._sources = None
+
+
+def _resolve(raw: str, base_url: str) -> str | None:
+    """Return an address from a page as an absolute http(s) URL, or ``None``.
+
+    Validated the way the tools validate their argument, so a space, say, is
+    written as the tools will receive it.
+    """
+    stripped = raw.strip()
+    # The data: test only avoids resolving a whole embedded picture.
+    if not stripped or stripped.startswith("#") or stripped[:5].lower() == "data:":
+        return None
+    try:
+        absolute = urldefrag(urljoin(base_url, stripped)).url
+        return str(_HTTP_URL.validate_python(absolute))
+    except (ValidationError, ValueError):
+        return None
+
+
+def html_references(html: str, base_url: str) -> PageReferences:
+    """Return what the raw HTML of a page links to and shows.
+
+    Reads ``a[href]``, ``img`` (``src``, ``data-src`` and ``data-lazy-src``) and
+    the largest entry of each ``srcset``, including ``source`` in a ``picture``.
+    A ``<base href>`` is respected.
+
+    Args:
+        html: The page's HTML.
+        base_url: The URL the page was read from, used to resolve relatives.
+
+    Returns:
+        The http(s) links and pictures.
+    """
+    parser = _ReferenceParser()
+    parser.feed(html)
+    parser.close()
+    base = _resolve(parser.base or "", base_url) or base_url
+    links = dict.fromkeys(url for raw in parser.links if (url := _resolve(raw, base)))
+    images: dict[str, PageImage] = {}
+    for image in parser.images:
+        urls = tuple(dict.fromkeys(url for raw in image.urls if (url := _resolve(raw, base))))
+        if not urls:
+            continue
+        minor = image.minor or urlsplit(urls[0]).path.lower().endswith((".svg", ".svgz"))
+        # A logo in the header may stand in the content as well.
+        if urls[0] not in images or (images[urls[0]].minor and not minor):
+            images[urls[0]] = PageImage(urls=urls, alt=image.alt, minor=minor)
+    return PageReferences(links=list(links), images=list(images.values()))
