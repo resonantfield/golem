@@ -20,10 +20,13 @@ including nested tool calls.
 A registry can also number the pages read in its run (``number_sources``), so a
 research worker can say which page backs which claim. Quick leaves it off. It
 also keeps the pages and pictures the run tried to open, and which of them it did.
+
+A research run's registry holds the pictures the user attached as well, by name
+(``attachment:1``), so ``view_image`` can open one.
 """
 
 import logging
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from contextvars import ContextVar, Token
 from dataclasses import dataclass, field, replace
 from enum import StrEnum
@@ -37,6 +40,9 @@ logger = logging.getLogger(__name__)
 # page (a site index, a search results page) cannot grow the registry without
 # bound over a long run.
 MAX_DERIVED_PER_PAGE: int = 2_000
+
+ATTACHMENT_PREFIX = "attachment:"
+"""Opens the name of a picture the user attached, such as ``attachment:1``."""
 
 type AttemptKind = Literal["page", "picture"]
 """What a run tried to open: a page to read or a picture to look at."""
@@ -94,6 +100,8 @@ class UrlRegistry:
         view_image: Whether the run's model is offered ``view_image``.
         attempts: The pages and pictures the run tried to open, by normalized
             requested URL, in order of the first attempt.
+        attachments: The address of each picture the user attached, by name.
+            Left out of ``repr``: most are ``data:`` addresses, the picture itself.
     """
 
     user: set[str] = field(default_factory=set)
@@ -104,13 +112,19 @@ class UrlRegistry:
     numbers: dict[str, int] = field(default_factory=dict)
     view_image: bool = False
     attempts: dict[AttemptKind, dict[str, Attempt]] = field(default_factory=_no_attempts)
+    attachments: dict[str, str] = field(default_factory=dict, repr=False)
 
 
 _REGISTRY: ContextVar[UrlRegistry | None] = ContextVar("golem_url_registry", default=None)
 
 
 def activate(
-    user_urls: Iterable[str], *, number_sources: bool = False, view_image: bool = False
+    user_urls: Iterable[str],
+    *,
+    number_sources: bool = False,
+    view_image: bool = False,
+    attachments: Mapping[str, str] | None = None,
+    opened: Iterable[str] = (),
 ) -> Token[UrlRegistry | None]:
     """Install a fresh registry for the current context.
 
@@ -121,6 +135,10 @@ def activate(
             :func:`source_number`).
         view_image: Whether the run's model is offered ``view_image``. One
             ``fetch_webpage`` serves every topology, so it learns this per run.
+        attachments: The address of each picture the user attached, by name, for
+            a run that may open them (see :func:`attachment`).
+        opened: Addresses opened earlier in the same request, by another worker.
+            They count as ``DERIVED``.
 
     Returns:
         The token to hand back to :func:`deactivate`, which the caller must do in
@@ -128,8 +146,10 @@ def activate(
     """
     registry = UrlRegistry(
         user={normalize_url(url) for url in user_urls},
+        derived={normalize_url(url) for url in opened},
         number_sources=number_sources,
         view_image=view_image,
+        attachments=dict(attachments or {}),
     )
     return _REGISTRY.set(registry)
 
@@ -167,6 +187,25 @@ def view_image_offered() -> bool:
     """Return whether the current run's model is offered ``view_image``."""
     registry = _REGISTRY.get()
     return registry is not None and registry.view_image
+
+
+def is_attachment(name: str) -> bool:
+    """Return whether ``name`` has the form of an attached picture's name."""
+    return name.startswith(ATTACHMENT_PREFIX)
+
+
+def attachment(name: str) -> str | None:
+    """Return the address of a picture the user attached.
+
+    Args:
+        name: Its name, such as ``attachment:1``.
+
+    Returns:
+        A ``data:`` or web address, or ``None`` when the current run has no
+        picture of that name.
+    """
+    registry = _REGISTRY.get()
+    return None if registry is None else registry.attachments.get(name)
 
 
 def record_attempt(kind: AttemptKind, url: str) -> None:

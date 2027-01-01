@@ -1,8 +1,8 @@
 """What a research run reads from the conversation the client resends.
 
 Golem keeps no state between requests, so the research query, a clarifying
-question the user has just answered, and the previous exchange are all derived
-from the message history. Every step of a run reads the query through
+question the user has just answered, the previous exchange and the attached
+pictures are all derived from the message history. Every step of a run reads the query through
 :func:`research_query`, so they all see the same text.
 """
 
@@ -12,6 +12,7 @@ from typing import Any
 
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage
 
+from golem.agent.research.pictures import AttachedPicture, attachment_name
 from golem.agent.research.worker import _message_images, _message_text
 
 # Ends every clarifying question. Written by code, shown to the user, and found
@@ -123,6 +124,36 @@ def previous_exchange(messages: Sequence[BaseMessage]) -> tuple[str, str] | None
         The question and the answer, or ``None`` when there is no such pair or
         one of the two has no text.
     """
+    previous = _previous(messages)
+    return None if previous is None else (previous[0].text, previous[1])
+
+
+def run_pictures(messages: Sequence[BaseMessage]) -> list[AttachedPicture]:
+    """Return the pictures of a research run, each with its name.
+
+    Args:
+        messages: The run's messages (the conversation history).
+
+    Returns:
+        The pictures of the previous question, when there is one, followed by
+        those of the research query. A clarified question has those of both its
+        turns. A continuation keeps only its own turn in the messages, so it has
+        no earlier ones.
+    """
+    previous = _previous(messages)
+    earlier = previous[0].images if previous is not None else ()
+    parts = [*earlier, *research_query(messages).images]
+    return [
+        AttachedPicture(name=attachment_name(n), part=part, earlier=n <= len(earlier))
+        for n, part in enumerate(parts, start=1)
+    ]
+
+
+def _previous(messages: Sequence[BaseMessage]) -> tuple[ResearchQuery, str] | None:
+    """Return the previous question with its images, and its answer.
+
+    See :func:`previous_exchange` for which question and answer that is.
+    """
     _query, earlier = _split_at_query(messages)
     turns = [m for m in earlier if isinstance(m, HumanMessage | AIMessage)]
     while turns and not isinstance(turns[-1], AIMessage):
@@ -135,7 +166,6 @@ def previous_exchange(messages: Sequence[BaseMessage]) -> tuple[str, str] | None
     if not turns:
         return None
     asked, _before = _split_at_query(turns)
-    question = asked.text
-    if not question.strip() or not answer.strip():
+    if not asked.text.strip() or not answer.strip():
         return None
-    return question, answer
+    return asked, answer

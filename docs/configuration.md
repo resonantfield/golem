@@ -130,6 +130,7 @@ Each key under `backends` is a free label that topologies use to refer to the ba
 | `supports_thinking_budget` | bool | `false` | When true, a research supervisor call that has a thinking budget configured (`limits.synthesis.thinking_budget_tokens`, `limits.decision.thinking_budget_tokens`) sends it as llama.cpp's `reasoning_budget_tokens` and `reasoning_budget_message` request fields. Thinking stays on; the cap only bounds it. Allowed only with `server_type: llama-server`. When false the budget is not sent, and startup logs one warning if a budget is configured for a topology whose supervisor backend lacks the flag. |
 | `max_context_tokens` | int | `8192` | The status page compares it with the context size the server reports. On a research `worker` backend it also decides when a worker is reminded to wrap up: after a call whose prompt filled more than 75 percent of the smallest value among the worker backends. Set it on every worker backend, or the low default makes that reminder come early. Golem does not truncate prompts by it. |
 | `max_images_per_request` | int | `4` | Most images one request to this backend carries, at least 1. The newest are kept and each older one is replaced by `[image no longer shown]`. Set it to the server's own limit if that is lower. No effect without `vision`. |
+| `keep_thinking` | bool | `true` | Quick and the research worker loop send the model's thinking from the earlier steps of the same request back to this backend, in a field of its own (`reasoning` or `reasoning_content`, whichever the server used last). Later steps can build on it, at the price of longer prompts. The supervisor steps, finalize and the interim report never send it. |
 | `mtp_enabled` | bool | `false` | Placeholder with no function. |
 | `max_predict_tokens` | int | `4096` | Placeholder with no function; never sent. |
 
@@ -331,7 +332,7 @@ curl -s http://localhost:8100/v1/chat/completions \
 | `golem.tools.fetch_webpage.FetchWebpageTool` | `research` | `BROWSERLESS_URL`, `BROWSERLESS_TOKEN` |
 | `golem.tools.view_image.ViewImageTool` | `research` | nothing |
 
-`view_image` shows the model one picture from a web page. Quick is offered it only when its backend lists `vision`, and research workers only when at least one configured `worker` backend does. It downloads the picture itself, not through Browserless, so the Golem host needs outbound HTTP and HTTPS access. It connects directly and ignores proxy environment variables.
+`view_image` shows the model one picture from a web page or, in Research, one the user attached. Quick is offered it only when its backend lists `vision`, and research workers only when at least one configured `worker` backend does. It downloads a picture from the web itself, not through Browserless, so the Golem host needs outbound HTTP and HTTPS access. It connects directly and ignores proxy environment variables.
 
 `web_search` requests results with `format=json`, so the SearXNG instance must allow JSON output. A search with `category: science` also sends `categories=science`, which needs at least one science engine enabled in SearXNG. Golem runs one such search at a time, because SearXNG suspends the science engines quickly under load. To write your own tool, see "Adding tools" in the [README](../README.md).
 
@@ -379,7 +380,7 @@ These values are fixed in code; no setting changes them.
 | Transport attempts per finalize call | 2 |
 | Backend stall detection | busy with no token progress for 60 seconds |
 | Tool request timeouts | `web_search` 15 seconds, `fetch_webpage` 30 seconds, `view_image` 20 seconds in total |
-| `view_image` limits | 5 redirects, 10 MB, 50 million pixels, at least 100 pixels on each side; the picture is sent with its longer side at most 1536 pixels |
+| `view_image` limits | 5 redirects, 10 MB, 50 million pixels, at least 100 pixels on each side; the picture is sent with its longer side at most 1536 pixels. An attached picture may have 2560 pixels and has no minimum |
 | Pictures `fetch_webpage` lists below a page | 20, where `view_image` is offered |
 | Addresses one fetched page allows `fetch_webpage` and `view_image` to open | 2000, pictures first |
 | Previous exchange shown to the Research planner | 4000 characters of the question, 120000 of the answer |

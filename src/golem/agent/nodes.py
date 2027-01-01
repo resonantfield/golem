@@ -193,7 +193,8 @@ async def call_model(
     2. Prepend a SystemMessage to the conversation, merging any client
        system messages into it (see :func:`_build_model_messages`).
     3. Emit a ``"thinking"`` status event.
-    4. Call ``client.chat()`` with the assembled messages.
+    4. Call ``client.chat()`` with the assembled messages, including the
+       model's own thinking from the earlier steps of this request.
     5. If reasoning content is present and ``stream_thinking`` is True,
        emit it as a ``"thinking"`` status event.
     6. Update ``budget_usage`` with the latest token counts.
@@ -231,12 +232,13 @@ async def call_model(
     ai_message, token_usage = await client.chat(
         messages,
         tools=tool_schemas,
+        keep_thinking=True,
     )
 
     if stream_thinking:
         reasoning = ai_message.additional_kwargs.get("reasoning_content")
         if reasoning:
-            await emitter.emit("thinking", str(reasoning))
+            await emitter.emit("thinking", str(reasoning).strip())
 
     updated_usage: BudgetUsage = {
         "llm_calls": usage["llm_calls"] + 1,

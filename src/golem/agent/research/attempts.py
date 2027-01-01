@@ -10,6 +10,7 @@ that nobody could open.
 from collections.abc import Iterable, Sequence
 
 from golem.agent.research.models import AttemptedAddress, Finding
+from golem.tools.provenance import ATTACHMENT_PREFIX, is_attachment
 from golem.urls import comparison_key, extract_urls, extract_user_urls, has_path, normalize_url
 
 # The most addresses one list names before it only counts the rest.
@@ -55,6 +56,34 @@ def _addresses(record: AttemptedAddress) -> list[str]:
     return [record.url, *([record.final_url] if record.final_url else [])]
 
 
+def opened_addresses(findings: Iterable[Finding]) -> list[str]:
+    """Return the web addresses the workers opened, for those of a later round.
+
+    Args:
+        findings: The findings of the rounds so far.
+
+    Returns:
+        The requested and the final address of every page and picture that was
+        opened, without duplicates. An attached picture has no web address.
+    """
+    opened = [
+        address
+        for finding in findings
+        for record in (*finding.pages, *finding.pictures)
+        if record.opened
+        for address in _addresses(record)
+        if not is_attachment(address)
+    ]
+    return list(dict.fromkeys(opened))
+
+
+def _in_words(address: str) -> str:
+    """Return a picture's address as the user reads it in the report."""
+    if not is_attachment(address):
+        return address
+    return f"your attached picture {address.removeprefix(ATTACHMENT_PREFIX)}"
+
+
 def picture_lines(finding: Finding) -> list[str]:
     """Return the lines on a finding's pictures for the supervisor's input.
 
@@ -84,9 +113,10 @@ def render_pictures_section(findings: Sequence[Finding]) -> str:
 
     Returns:
         The markdown section, or ``""`` when no worker tried to open a picture.
-        The addresses are plain text, so no picture is embedded.
+        The addresses are plain text, so no picture is embedded. An attached
+        picture is named in words.
     """
-    opened, failed = _split_pictures(findings)
+    opened, failed = ([_in_words(a) for a in found] for found in _split_pictures(findings))
     if not opened and not failed:
         return ""
     listed = "\n".join(f"- {entry}" for entry in _limited(opened)) or "None."

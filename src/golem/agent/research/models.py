@@ -114,8 +114,9 @@ class FindingStatus(StrEnum):
     """How completely a worker covered its subtask.
 
     Attributes:
-        OK: The subtask was answered with sources and no material gaps.
-        PARTIAL: Answered with sources, but cut short or with uncovered angles.
+        OK: The subtask was answered from pages read or pictures opened, with no
+            material gaps.
+        PARTIAL: Answered in the same way, but cut short or with uncovered angles.
         EMPTY: No usable content was produced; carries no content.
         ERRORED: The worker failed; carries no content.
     """

@@ -54,6 +54,7 @@ from golem.agent.research.models import (
     SubtaskSpec,
     WorkerResult,
 )
+from golem.agent.research.pictures import describe_names
 from golem.agent.state import AgentState, BudgetUsage
 from golem.config import FinalizeSettings, ResearchLimits, TopologyConfig, TopologyLimits
 from golem.exceptions import (
@@ -136,21 +137,32 @@ _VIEW_IMAGE_LINE = (
     "older version you did see, if you say how old it is."
 )
 
+# Ends that line when the user attached pictures the worker can open.
+_ATTACHED_PICTURES_NOTE = (
+    " The user attached {n} picture(s), named {names}. Open one by its name when your "
+    "subtask needs a look at it. In your answer, call it the attached picture and give it no "
+    "source number."
+)
 
-def worker_system_prompt(*, view_image: bool) -> str:
-    """Return the static worker instructions.
+
+def worker_system_prompt(*, view_image: bool, pictures: Sequence[str] = ()) -> str:
+    """Return the worker instructions for a run.
 
     Args:
         view_image: Whether the worker is offered ``view_image``.
+        pictures: The names of the attached pictures the worker can open.
 
     Returns:
         :data:`WORKER_SYSTEM_PROMPT`, with the tool's line below the calculator's
-        when it is offered.
+        when it is offered. The line names the attached pictures if there are any.
     """
     if not view_image:
         return WORKER_SYSTEM_PROMPT
+    line = _VIEW_IMAGE_LINE
+    if pictures:
+        line += _ATTACHED_PICTURES_NOTE.format(n=len(pictures), names=describe_names(pictures))
     tools, rest = WORKER_SYSTEM_PROMPT.split("\n\nEach page you read has", 1)
-    return f"{tools}\n{_VIEW_IMAGE_LINE}\n\nEach page you read has{rest}"
+    return f"{tools}\n{line}\n\nEach page you read has{rest}"
 
 
 # Fallback worker call budget used to size a worker's recursion_limit when the
@@ -498,12 +510,13 @@ async def call_worker_model(
             tools=tool_schemas,
             deadline=deadline,
             max_tokens=max_tokens,
+            keep_thinking=True,
         )
 
     if stream_thinking:
         reasoning = ai_message.additional_kwargs.get("reasoning_content")
         if reasoning:
-            await emitter.emit("thinking", str(reasoning))
+            await emitter.emit("thinking", str(reasoning).strip())
 
     # Ride the turn's token counts on the message (finish_reason is already
     # there from the client) so the loop-end telemetry can report the terminal
@@ -1478,11 +1491,13 @@ def _derive_status(
     *,
     errored: bool,
     stopped: bool,
+    pictures_opened: bool = False,
 ) -> FindingStatus:
     """Derive a finding's status (restored M2 intent).
 
     Precedence: ``ERRORED`` only when a failure produced no content at all;
-    ``EMPTY`` when there is no content or no sources; ``PARTIAL`` when the worker
+    ``EMPTY`` when there is no content, or when the worker neither read a page nor
+    opened a picture, so that nothing backs the content; ``PARTIAL`` when the worker
     was cut short (budget/deadline/headroom) or flagged uncovered gaps; ``OK``
     otherwise. A budget-stopped worker that read real material and produced content
     is PARTIAL, not ERRORED.
@@ -1494,13 +1509,15 @@ def _derive_status(
         errored: Whether a failure (a raise, or finalize plus salvage) yielded
             nothing.
         stopped: Whether the loop was cut short (budget, deadline, or headroom).
+        pictures_opened: Whether the worker opened a picture, attached or from the
+            web.
 
     Returns:
         The derived :class:`FindingStatus`.
     """
     if errored and not content:
         return FindingStatus.ERRORED
-    if not content or not sources:
+    if not content or not (sources or pictures_opened):
         return FindingStatus.EMPTY
     if stopped or uncovered:
         return FindingStatus.PARTIAL
@@ -1540,6 +1557,8 @@ async def run_worker(
     user_urls: Sequence[str] = (),
     finalize_settings: FinalizeSettings | None = None,
     view_image: bool = False,
+    attachments: Mapping[str, str] | None = None,
+    opened: Sequence[str] = (),
 ) -> Finding:
     """Drive one worker end to end and assemble its Finding.
 
@@ -1549,12 +1568,12 @@ async def run_worker(
     (phase two): a complete draft that already follows the schema is accepted as it is,
     and anything else goes to a dedicated toolless consolidation call, tolerant-parsed
     into a :class:`WorkerResult`, from which the :class:`Finding` is assembled. Phase two runs
-    only when the loop read at least one page: a worker with no sources has nothing a
-    finding could cite, so it returns a contentless finding (ERRORED when the loop
-    itself failed, EMPTY otherwise) without a finalize call, and the supervisor decides
-    whether to retry or accept the gap. Gathered sources survive on every termination
-    path, and a single worker's failure never propagates; it is ERRORED only when
-    nothing at all was recovered.
+    only when the loop read at least one page or opened at least one picture: without
+    either nothing backs a finding, so the worker returns a contentless one (ERRORED when
+    the loop itself failed, EMPTY otherwise) without a finalize call, and the supervisor
+    decides whether to retry or accept the gap. A picture is evidence but not a source.
+    Gathered sources survive on every termination path, and a single worker's failure never
+    propagates; it is ERRORED only when nothing at all was recovered.
 
     Args:
         subtask: The subtask to investigate.
@@ -1585,6 +1604,10 @@ async def run_worker(
         view_image: Whether the worker graph offers ``view_image``, which adds
             its line to the worker's instructions and the list of pictures to the
             pages it reads.
+        attachments: The address of each attached picture the worker may open, by
+            name. Leave it out without ``view_image``.
+        opened: The web addresses opened in earlier rounds, which this worker may
+            open as well.
 
     Returns:
         The assembled :class:`Finding`.
@@ -1606,7 +1629,13 @@ async def run_worker(
                     SpanAttributes.INPUT_MIME_TYPE: tracing.JSON_MIME_TYPE,
                 }
             )
-        token = activate(user_urls, number_sources=True, view_image=view_image)
+        token = activate(
+            user_urls,
+            number_sources=True,
+            view_image=view_image,
+            attachments=attachments,
+            opened=opened,
+        )
         try:
             finding = await _run_worker_inner(
                 subtask,
@@ -1622,6 +1651,7 @@ async def run_worker(
                 worker_max_llm_calls=worker_max_llm_calls,
                 finalize_settings=finalize_settings or FinalizeSettings(),
                 view_image=view_image,
+                attached=tuple(attachments or ()),
             )
             # Here rather than where a finding is built, so that every way a
             # worker can end carries what it tried.
@@ -1671,6 +1701,7 @@ async def _run_worker_inner(
     worker_max_llm_calls: int,
     finalize_settings: FinalizeSettings,
     view_image: bool,
+    attached: Sequence[str],
 ) -> Finding:
     """Drive the worker loop and finalize, inside an active provenance registry.
 
@@ -1692,12 +1723,15 @@ async def _run_worker_inner(
         worker_max_llm_calls: The worker's own LLM-call budget.
         finalize_settings: The finalize call's parameters and salvage switch.
         view_image: Whether the worker graph offers ``view_image``.
+        attached: The names of the attached pictures the worker may open.
 
     Returns:
         The assembled :class:`Finding`.
     """
     system_prompt = assemble_system_prompt(
-        worker_system_prompt(view_image=view_image), project_context, date_line
+        worker_system_prompt(view_image=view_image, pictures=attached),
+        project_context,
+        date_line,
     )
     messages: list[BaseMessage] = [
         SystemMessage(content=system_prompt),
@@ -1747,16 +1781,18 @@ async def _run_worker_inner(
     # because the loop contains its own failures (ainvoke returns state).
     sources: list[Source] = list(final_state.get("sources", []))
     transcript: list[BaseMessage] = list(final_state["messages"])
+    pictures_opened = any(attempt.opened for attempt in attempted("picture"))
+    evidence = bool(sources) or pictures_opened
     loop_error = bool(final_state.get("loop_error", False))
     usage: BudgetUsage = final_state["budget_usage"]
     # Derived once, before the guard, so the skipped event can record it too.
     draft_state = _draft_state(transcript)
     accepted = (
         _accept_draft(transcript, draft_state=draft_state, settings=finalize_settings)
-        if sources
+        if evidence
         else None
     )
-    if not sources:
+    if not evidence:
         finalize_path = "no_sources"
     else:
         finalize_path = "ran" if accepted is None else "draft_accepted"
@@ -1768,20 +1804,20 @@ async def _run_worker_inner(
             "golem.worker.budget.llm_calls": usage["llm_calls"],
             "golem.worker.budget.tool_calls": usage["tool_calls"],
             "golem.worker.budget.total_tokens": usage["total_tokens"],
-            "golem.worker.finalize.skipped": not sources,
+            "golem.worker.finalize.skipped": not evidence,
             "golem.worker.finalize.path": finalize_path,
         }
     )
 
-    if not sources:
-        # No page was read, so nothing a finding said could be cited: do not
-        # call finalize at all. Zero sources is a normal outcome (searches that
+    if not evidence:
+        # No page was read and no picture opened, so nothing backs what a finding
+        # would say: do not call finalize at all. That is a normal outcome (searches that
         # failed, a budget hit before the first fetch, a model that answered from
         # memory), and the single status derivation still decides the label:
         # ERRORED when the loop itself failed, EMPTY otherwise. The transcript's
         # ToolMessage count is logged as tool_attempts because it includes soft
         # failures, which budget_usage["tool_calls"] also counts; only
-        # ``sources`` tracks successful reads.
+        # ``evidence`` tracks successful ones.
         status = _derive_status("", [], [], errored=loop_error, stopped=True)
         logger.info(
             "finalize skipped",
@@ -1864,6 +1900,7 @@ async def _run_worker_inner(
         # A non-OK finalize outcome caps the finding at PARTIAL, the same way a
         # cut-short loop does; the EMPTY/ERRORED floors still apply.
         stopped=(not natural_end) or forced,
+        pictures_opened=pictures_opened,
     )
     if flow is not None and flow.salvage is not None:
         from_outcome, to_outcome = flow.salvage

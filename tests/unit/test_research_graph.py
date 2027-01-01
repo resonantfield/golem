@@ -82,6 +82,7 @@ class FakeAdmission:
         presence_penalty: float | None = None,
         thinking: bool = True,
         thinking_budget: object = None,
+        keep_thinking: bool = False,
     ) -> tuple[AIMessage, TokenUsage]:
         self.calls.append((role, list(messages)))
         self.max_tokens_seen.append(max_tokens)
@@ -158,6 +159,7 @@ class _RaisingAdmission:
         presence_penalty: float | None = None,
         thinking: bool = True,
         thinking_budget: object = None,
+        keep_thinking: bool = False,
     ) -> tuple[AIMessage, TokenUsage]:
         self.calls += 1
         self.deadlines.append(deadline)
@@ -188,6 +190,7 @@ class _SleepingAdmission:
         presence_penalty: float | None = None,
         thinking: bool = True,
         thinking_budget: object = None,
+        keep_thinking: bool = False,
     ) -> tuple[AIMessage, TokenUsage]:
         self.deadlines.append(deadline)
         await asyncio.sleep(self._sleep)
@@ -227,6 +230,7 @@ def _state(**overrides: object) -> ResearchState:
         "previous_answer": None,
         "interim_requested": False,
         "query_context": None,
+        "earlier_pictures": [],
         "correlation_id": "c",
         "golem_md": "",
         "date_line": "",

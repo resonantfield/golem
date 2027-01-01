@@ -12,7 +12,7 @@ import re
 from collections import deque
 from dataclasses import dataclass, field
 from html.parser import HTMLParser
-from urllib.parse import parse_qsl, urldefrag, urlencode, urljoin, urlsplit, urlunsplit
+from urllib.parse import parse_qsl, quote, urldefrag, urlencode, urljoin, urlsplit, urlunsplit
 
 from pydantic import HttpUrl, TypeAdapter, ValidationError
 
@@ -66,8 +66,33 @@ _MIN_DECLARED_SIDE = 100
 _PIXELS_RE = re.compile(r"\s*(\d{1,9})(?:\.\d+)?\s*(?:px)?\s*")
 _SRCSET_SIZE_RE = re.compile(r"(\d{1,9}(?:\.\d+)?)[wx]")
 
+# A percent code, or a run of letters that an address must write as percent codes.
+_CODE_OR_LETTERS_RE = re.compile(r"%[0-9a-fA-F]{2}|[^\x00-\x7f]+")
+
 # Punctuation that commonly abuts a URL in prose and is not part of it.
 _TRAILING_PUNCTUATION = ".,;:!?"
+
+
+def _encode_letters(text: str) -> str:
+    """Write the letters outside ASCII as percent codes, and all codes in capitals."""
+
+    def _encode(match: re.Match[str]) -> str:
+        found = match.group()
+        # "replace" covers half of a surrogate pair, which has no UTF-8 form.
+        return found.upper() if found[0] == "%" else quote(found, errors="replace")
+
+    return _CODE_OR_LETTERS_RE.sub(_encode, text)
+
+
+def _ascii_host(host: str) -> str:
+    """Return a host name in its ``xn--`` form, or as it is when it has none."""
+    if host.isascii():
+        return host
+    try:
+        # The conversion the tools' URL arguments go through, so both forms agree.
+        return _HTTP_URL.validate_python(f"https://{host}/").host or host
+    except ValidationError:
+        return host
 
 
 def normalize_url(url: str) -> str:
@@ -76,7 +101,9 @@ def normalize_url(url: str) -> str:
     Normalizes only what is safe: lowercases the scheme and host, drops a default
     port, removes the fragment and any userinfo, strips known tracking
     parameters, removes a trailing slash from a non-root path, and writes an
-    empty path as ``/``, which is the same resource. Deliberately
+    empty path as ``/``, which is the same resource. Letters outside ASCII
+    are written as percent codes in the path and query, and as an ``xn--`` name
+    in the host, so a typed address equals its encoded form. Deliberately
     does NOT touch path case, file extensions, or query parameter order, because
     ``/a.htm`` and ``/a.html`` are different resources and merging them would be
     wrong.
@@ -93,7 +120,7 @@ def normalize_url(url: str) -> str:
     stripped = url.strip()
     try:
         parts = urlsplit(stripped)
-        host = parts.hostname or ""
+        host = _ascii_host(parts.hostname or "")
         port = parts.port
     except ValueError:
         # Malformed authority (e.g. an unclosed IPv6 bracket). Nothing to
@@ -105,16 +132,20 @@ def normalize_url(url: str) -> str:
     scheme = parts.scheme.lower()
     netloc = host if port is None or _DEFAULT_PORTS.get(scheme) == port else f"{host}:{port}"
 
-    path = parts.path or "/"
+    path = _encode_letters(parts.path) or "/"
     while len(path) > 1 and path.endswith("/"):
         path = path[:-1]
 
     query = urlencode(
         [
             (key, value)
-            for key, value in parse_qsl(parts.query, keep_blank_values=True)
+            # "surrogateescape" keeps codes that are not UTF-8 apart.
+            for key, value in parse_qsl(
+                _encode_letters(parts.query), keep_blank_values=True, errors="surrogateescape"
+            )
             if key.lower() not in _TRACKING_PARAMS
-        ]
+        ],
+        errors="surrogateescape",
     )
     return urlunsplit((scheme, netloc, path, query, ""))
 

@@ -48,6 +48,7 @@ from golem import tracing
 from golem.agent.nodes import offers_view_image
 from golem.agent.research.attempts import (
     named_but_unopened,
+    opened_addresses,
     render_pictures_section,
     render_unopened_note,
 )
@@ -64,7 +65,7 @@ from golem.agent.research.citations import (
     strip_gaps_markers,
     strip_invalid_citations,
 )
-from golem.agent.research.conversation import clarifying_reply, research_query
+from golem.agent.research.conversation import clarifying_reply, research_query, run_pictures
 from golem.agent.research.interim import clean_interim_text
 from golem.agent.research.models import (
     CONTENTLESS_STATUSES,
@@ -81,6 +82,7 @@ from golem.agent.research.models import (
     Source,
     SubtaskSpec,
 )
+from golem.agent.research.pictures import AttachedPicture, named_pictures
 from golem.agent.research.prompts import (
     assess_messages,
     decompose_messages,
@@ -585,6 +587,23 @@ async def _decide[DecisionT](
 # ---------------------------------------------------------------------------
 
 
+def _pictures_in_use(state: ResearchState) -> list[AttachedPicture]:
+    """Return the pictures every step after decompose works with.
+
+    Args:
+        state: The current research state.
+
+    Returns:
+        The query's own pictures, and before them those of the previous question
+        that the plan names.
+    """
+    return [
+        picture
+        for picture in run_pictures(state["messages"])
+        if not picture.earlier or picture.name in state["earlier_pictures"]
+    ]
+
+
 async def decompose(
     state: ResearchState,
     *,
@@ -592,6 +611,7 @@ async def decompose(
     limits: ResearchLimits,
     emitter: StatusEmitter,
     supervisor_vision: bool = False,
+    view_image: bool = False,
 ) -> dict[str, Any]:  # noqa: ANN401 -- LangGraph partial-state update
     """Decide whether to answer directly, ask one question or plan a research round.
 
@@ -611,6 +631,11 @@ async def decompose(
     background is kept as ``query_context``, which tells assess and synthesize what
     the query refers to.
 
+    The planner sees the pictures of the previous question before those of the
+    query. The names of the earlier ones its plan mentions are kept in
+    ``earlier_pictures``; the others go no further. A supervisor that cannot see
+    images is told only about the query's own.
+
     Args:
         state: The current research state.
         admission: The admission router for the supervisor call.
@@ -618,10 +643,11 @@ async def decompose(
         emitter: The supervisor status emitter.
         supervisor_vision: Whether the supervisor backend can see the images the
             user attached.
+        view_image: Whether workers are offered ``view_image``.
 
     Returns:
         A partial state update setting ``plan``/``report``, ``budget_usage``
-        and, for a plan, ``query_context``.
+        and, for a plan, ``query_context`` and ``earlier_pictures``.
     """
     await emitter.emit("thinking", "Deciding whether to answer directly or plan research.")
     asked = research_query(state["messages"])
@@ -641,6 +667,11 @@ async def decompose(
             ),
         }
     )
+    pictures = [
+        picture
+        for picture in run_pictures(state["messages"])
+        if supervisor_vision or not picture.earlier
+    ]
     messages = decompose_messages(
         query,
         state["golem_md"],
@@ -651,8 +682,9 @@ async def decompose(
         date_line=state["date_line"],
         may_clarify=may_clarify,
         clarified=asked.clarified,
-        images=asked.images,
+        pictures=pictures,
         vision=supervisor_vision,
+        view_image=view_image,
     )
     try:
         decision, calls, tokens = await _run_with_heartbeat(
@@ -723,9 +755,11 @@ async def decompose(
                 SpanAttributes.OUTPUT_MIME_TYPE: tracing.JSON_MIME_TYPE,
             }
         )
+    named = named_pictures(plan.background, plan.subtasks)
     return {
         "plan": plan,
         "query_context": (plan.background or None) if follow_up or asked.images else None,
+        "earlier_pictures": [p.name for p in pictures if p.earlier and p.name in named],
         "budget_usage": usage,
     }
 
@@ -756,7 +790,8 @@ async def run_round(
         writer: The run's status writer, threaded to each worker.
         limits: The research topology's nested limits; the worker call budget
             sizes each worker's recursion_limit.
-        view_image: Whether the worker graph offers ``view_image``.
+        view_image: Whether the worker graph offers ``view_image``. Only then do
+            workers get the attached pictures.
 
     Returns:
         A partial state update appending ``findings`` and incrementing ``round``.
@@ -782,6 +817,14 @@ async def run_round(
         previous_answer=state["previous_answer"],
     )
 
+    attachments = (
+        {picture.name: picture.address for picture in _pictures_in_use(state)}
+        if view_image
+        else {}
+    )
+    # What earlier rounds opened, so that a subtask can send a worker back there.
+    opened = opened_addresses(state["findings"])
+
     tasks = [
         run_worker(
             subtask,
@@ -798,6 +841,8 @@ async def run_round(
             user_urls=user_urls,
             finalize_settings=limits.finalize,
             view_image=view_image,
+            attachments=attachments,
+            opened=opened,
         )
         for subtask, subtask_id in dispatched
     ]
@@ -887,6 +932,7 @@ async def assess(
     limits: ResearchLimits,
     emitter: StatusEmitter,
     supervisor_vision: bool = False,
+    view_image: bool = False,
 ) -> dict[str, Any]:  # noqa: ANN401 -- LangGraph partial-state update
     """Decide whether to run another round or synthesize, behind hard guards.
 
@@ -907,6 +953,7 @@ async def assess(
         emitter: The supervisor status emitter.
         supervisor_vision: Whether the supervisor backend can see the images the
             user attached.
+        view_image: Whether workers are offered ``view_image``.
 
     Returns:
         A partial state update setting ``plan`` (and ``stopped_on_limit`` /
@@ -946,16 +993,16 @@ async def assess(
         return {"plan": None, "stopped_on_limit": True, "stop_reason": _STOP_BUDGET}
 
     await emitter.emit("thinking", "Assessing the findings gathered so far.")
-    asked = research_query(state["messages"])
     messages = assess_messages(
-        asked.text,
+        research_query(state["messages"]).text,
         state["findings"],
         state["golem_md"],
         max_workers=limits.max_workers,
         query_context=state["query_context"],
         date_line=state["date_line"],
-        images=asked.images,
+        pictures=_pictures_in_use(state),
         vision=supervisor_vision,
+        view_image=view_image,
     )
     try:
         decision, calls, tokens = await _run_with_heartbeat(
@@ -1083,6 +1130,7 @@ async def assess_with_interim_report(
     limits: ResearchLimits,
     emitter: StatusEmitter,
     supervisor_vision: bool = False,
+    view_image: bool = False,
 ) -> dict[str, Any]:  # noqa: ANN401 -- LangGraph partial-state update
     """Run :func:`assess` and, after the first round, the interim report beside it.
 
@@ -1097,6 +1145,7 @@ async def assess_with_interim_report(
         emitter: The supervisor status emitter.
         supervisor_vision: Whether the supervisor backend can see the images the
             user attached.
+        view_image: Whether workers are offered ``view_image``.
 
     Returns:
         The partial state update from :func:`assess`, unchanged.
@@ -1112,6 +1161,7 @@ async def assess_with_interim_report(
         limits=limits,
         emitter=emitter,
         supervisor_vision=supervisor_vision,
+        view_image=view_image,
     )
     if not wanted:
         return await assessing
@@ -1439,7 +1489,7 @@ async def synthesize(
         state["golem_md"],
         query_context=state["query_context"],
         date_line=state["date_line"],
-        images=asked.images,
+        pictures=_pictures_in_use(state),
         vision=supervisor_vision,
     )
     result = await _synthesize_with_retry(admission, emitter, messages, settings)
@@ -1723,6 +1773,7 @@ def build_research_graph(
                 limits=limits,
                 emitter=emitter,
                 supervisor_vision=supervisor_vision,
+                view_image=view_image,
             )
 
     async def run_round_node(state: ResearchState, writer: StreamWriter) -> dict[str, Any]:  # noqa: ANN401
@@ -1745,6 +1796,7 @@ def build_research_graph(
                 limits=limits,
                 emitter=emitter,
                 supervisor_vision=supervisor_vision,
+                view_image=view_image,
             )
 
     async def synthesize_node(state: ResearchState, writer: StreamWriter) -> dict[str, Any]:  # noqa: ANN401

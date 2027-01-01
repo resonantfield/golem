@@ -63,6 +63,7 @@ class FakeAdmission:
         presence_penalty: float | None = None,
         thinking: bool = True,
         thinking_budget: object = None,
+        keep_thinking: bool = False,
     ) -> tuple[AIMessage, TokenUsage]:
         self.calls.append((role, list(messages)))
         return self._responses.pop(0), TokenUsage(total_tokens=5)
@@ -149,6 +150,7 @@ def _initial_state(query: str = "What is the state of X?") -> ResearchState:
         "previous_answer": None,
         "interim_requested": False,
         "query_context": None,
+        "earlier_pictures": [],
         "correlation_id": "e2e",
         "golem_md": "",
         "date_line": "",
@@ -417,6 +419,7 @@ class _ScriptedByWorker:
         presence_penalty: float | None = None,
         thinking: bool = True,
         thinking_budget: object = None,
+        keep_thinking: bool = False,
     ) -> tuple[AIMessage, TokenUsage]:
         self.calls.append((role, list(messages)))
         if role == "supervisor":

@@ -77,6 +77,10 @@ class ResearchState(TypedDict):
             ``background``, which tells assess and synthesize what the query
             refers to; else ``None``. Separate from ``plan``, which assess
             clears before synthesis.
+        earlier_pictures: The names of the previous question's pictures that the
+            first plan uses. Only these, and the pictures of the query, go to the
+            later steps and the workers. Names only: the pictures are read from
+            ``messages``.
         correlation_id: Request-scoped identifier for log correlation.
         golem_md: The per-run golem.md snapshot, resolved once at run setup and
             read by every supervisor node and worker so the whole run sees one
@@ -104,6 +108,7 @@ class ResearchState(TypedDict):
     previous_answer: str | None
     interim_requested: bool
     query_context: str | None
+    earlier_pictures: list[str]
     correlation_id: str
     golem_md: str
     date_line: str

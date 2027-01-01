@@ -19,6 +19,7 @@ def test_research_state_keys() -> None:
         "previous_answer",
         "interim_requested",
         "query_context",
+        "earlier_pictures",
         "correlation_id",
         "status_updates",
     ):

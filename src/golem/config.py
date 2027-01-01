@@ -105,6 +105,9 @@ class BackendConfig(BaseModel):
             carry, at least 1. The newest are kept and each older one is
             replaced by a short text. Set it to the server's own limit when
             that is lower.
+        keep_thinking: Whether Quick and the research workers send the model's
+            own thinking from the earlier steps of the same request back to this
+            backend. It makes each later prompt longer.
     """
 
     url: str
@@ -123,6 +126,7 @@ class BackendConfig(BaseModel):
     )
     supports_thinking_budget: bool = False
     max_images_per_request: int = Field(default=4, ge=1)
+    keep_thinking: bool = True
 
     @property
     def vision(self) -> bool:

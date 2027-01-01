@@ -85,6 +85,9 @@ class LLMClient:
         resolved_timeout = timeout if timeout is not None else config.llm_request_timeout_seconds
         self._http = httpx.AsyncClient(timeout=httpx.Timeout(resolved_timeout))
         self._health = HealthStatus()  # UNKNOWN until first probe
+        # The name of the thinking field in this server's last reply that had one.
+        # Kept thinking is sent back under the same name.
+        self._reasoning_field = "reasoning_content"
 
     @property
     def name(self) -> str:
@@ -128,7 +131,7 @@ class LLMClient:
     # Internal helpers
     # ------------------------------------------------------------------
 
-    def _message_to_dict(self, msg: BaseMessage) -> _JsonDict:
+    def _message_to_dict(self, msg: BaseMessage, *, keep_thinking: bool = False) -> _JsonDict:
         """Convert a langchain-core message to an OpenAI-format dict.
 
         langchain-core content format is compatible with the OpenAI wire format
@@ -138,6 +141,8 @@ class LLMClient:
 
         Args:
             msg: A langchain-core BaseMessage subclass.
+            keep_thinking: Whether an assistant message that holds thinking
+                carries it, unchanged, in a field of its own.
 
         Returns:
             Dict with at minimum ``role`` and ``content`` keys.
@@ -173,6 +178,10 @@ class LLMClient:
                     }
                     for tc in msg.tool_calls
                 ]
+            if keep_thinking:
+                thinking = str(msg.additional_kwargs.get("reasoning_content") or "")
+                if thinking.strip():
+                    d[self._reasoning_field] = thinking
             return d
 
         # Fallback for any other BaseMessage subtype.
@@ -222,6 +231,7 @@ class LLMClient:
         presence_penalty: float | None = None,
         chat_template_kwargs: dict[str, bool | int | str] | None = None,
         thinking_budget: ThinkingBudget | None = None,
+        keep_thinking: bool = False,
     ) -> _JsonDict:
         """Assemble the OpenAI-compatible chat completion request body.
 
@@ -243,13 +253,20 @@ class LLMClient:
                 llama.cpp's ``reasoning_budget_tokens`` and
                 ``reasoning_budget_message`` only when this backend declares
                 ``supports_thinking_budget``.
+            keep_thinking: Whether to send the thinking the assistant messages
+                hold. It is left out when this backend's ``keep_thinking`` is off
+                or the call switches thinking off.
 
         Returns:
             Dict ready for JSON encoding.
         """
+        # Only the thinking-off switch sets chat_template_kwargs.
+        keep = keep_thinking and self._config.keep_thinking and chat_template_kwargs is None
         payload: _JsonDict = {
             "model": self._config.model_name,
-            "messages": self._limit_images([self._message_to_dict(m) for m in messages]),
+            "messages": self._limit_images(
+                [self._message_to_dict(m, keep_thinking=keep) for m in messages]
+            ),
             "temperature": temperature,
             "stream": stream,
         }
@@ -326,6 +343,7 @@ class LLMClient:
         Either or both may be present: a deepseek stream splits reasoning into a
         separate channel, while a stray or inline ``<think>`` block is stripped
         from content. Non-empty parts are joined; ``None`` means no reasoning.
+        The server's part is not changed, because it may be sent back.
 
         Args:
             server: Reasoning the server delivered as a separate field/channel.
@@ -334,7 +352,7 @@ class LLMClient:
         Returns:
             The combined reasoning text, or ``None`` when neither part has content.
         """
-        parts = [part.strip() for part in (server, inline) if part and part.strip()]
+        parts = [part for part in (server, inline) if part and part.strip()]
         return "\n".join(parts) if parts else None
 
     def _request_span_attributes(
@@ -351,6 +369,13 @@ class LLMClient:
         Returns:
             The request attributes.
         """
+        # Counts only: the span of the step that produced a thought holds its text.
+        thinking_sent = [
+            len(message[field])
+            for message in payload["messages"]
+            for field in ("reasoning", "reasoning_content")
+            if field in message
+        ]
         out: dict[str, AttributeValue | None] = {
             SpanAttributes.LLM_MODEL_NAME: payload["model"],
             SpanAttributes.LLM_INVOCATION_PARAMETERS: attr.invocation_parameters(payload),
@@ -359,6 +384,8 @@ class LLMClient:
             "golem.llm.streaming": streaming,
             "golem.llm.thinking": "off" if "chat_template_kwargs" in payload else "default",
             "golem.llm.structured_output": "structured_outputs" in payload,
+            "golem.llm.thinking_sent.messages": len(thinking_sent),
+            "golem.llm.thinking_sent.chars": sum(thinking_sent),
         }
         out.update(
             attr.openai_messages_attributes(SpanAttributes.LLM_INPUT_MESSAGES, payload["messages"])
@@ -434,6 +461,8 @@ class LLMClient:
         server_reasoning = message.get("reasoning") or message.get("reasoning_content")
         if wire_reasoning_key is None and server_reasoning is not None:
             wire_reasoning_key = "reasoning" if message.get("reasoning") else "reasoning_content"
+        if wire_reasoning_key is not None:
+            self._reasoning_field = wire_reasoning_key
 
         additional_kwargs: _JsonDict = {}
         # Only the inline strip is gated: `reasoning_format` governs how to read
@@ -540,6 +569,7 @@ class LLMClient:
         presence_penalty: float | None = None,
         chat_template_kwargs: dict[str, bool | int | str] | None = None,
         thinking_budget: ThinkingBudget | None = None,
+        keep_thinking: bool = False,
     ) -> tuple[AIMessage, TokenUsage]:
         """Send a chat completion request and return the full response.
 
@@ -570,6 +600,9 @@ class LLMClient:
                 backend's thinking-off kwargs); sent only when set.
             thinking_budget: Optional cap on the call's thinking; sent only
                 when this backend declares ``supports_thinking_budget``.
+            keep_thinking: Whether to send the thinking the assistant messages
+                hold back to the model, unless this backend's ``keep_thinking``
+                is off or ``chat_template_kwargs`` is set.
 
         Returns:
             Tuple of ``(AIMessage, TokenUsage)``.
@@ -598,6 +631,7 @@ class LLMClient:
                 presence_penalty=presence_penalty,
                 chat_template_kwargs=chat_template_kwargs,
                 thinking_budget=thinking_budget,
+                keep_thinking=keep_thinking,
             )
 
         url = f"{self._config.url}/chat/completions"
@@ -612,6 +646,7 @@ class LLMClient:
             presence_penalty=presence_penalty,
             chat_template_kwargs=chat_template_kwargs,
             thinking_budget=thinking_budget,
+            keep_thinking=keep_thinking,
         )
         logger.debug("chat request", extra={"backend": self._name})
 
@@ -649,6 +684,7 @@ class LLMClient:
         presence_penalty: float | None = None,
         chat_template_kwargs: dict[str, bool | int | str] | None = None,
         thinking_budget: ThinkingBudget | None = None,
+        keep_thinking: bool = False,
     ) -> tuple[AIMessage, TokenUsage]:
         """Stream a chat completion and aggregate it into the non-streaming shape.
 
@@ -682,6 +718,7 @@ class LLMClient:
                 when set.
             thinking_budget: Optional cap on the call's thinking; sent only on
                 a supporting backend.
+            keep_thinking: As in :meth:`chat`.
 
         Returns:
             Tuple of ``(AIMessage, TokenUsage)``, identical in shape to
@@ -710,6 +747,7 @@ class LLMClient:
             presence_penalty=presence_penalty,
             chat_template_kwargs=chat_template_kwargs,
             thinking_budget=thinking_budget,
+            keep_thinking=keep_thinking,
         )
         # Ask the server to emit a usage record in the final chunk so the streamed
         # result carries real token counts, matching the non-streaming path.

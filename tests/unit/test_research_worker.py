@@ -106,6 +106,7 @@ class FakeAdmission:
         presence_penalty: float | None = None,
         thinking: bool = True,
         thinking_budget: object = None,
+        keep_thinking: bool = False,
     ) -> tuple[AIMessage, TokenUsage]:
         self.calls.append((role, list(messages)))
         self.max_tokens_seen.append(max_tokens)
@@ -677,6 +678,7 @@ class _RaisingAdmission:
         presence_penalty: float | None = None,
         thinking: bool = True,
         thinking_budget: object = None,
+        keep_thinking: bool = False,
     ) -> tuple[AIMessage, TokenUsage]:
         self.calls.append(role)
         if self._responses:

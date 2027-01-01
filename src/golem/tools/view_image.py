@@ -1,9 +1,10 @@
-"""Tool: look at one picture from a web page.
+"""Tool: look at one picture from a web page or one the user attached.
 
-The picture is downloaded directly rather than through Browserless, so this tool
+A picture from the web is downloaded directly rather than through Browserless, so this tool
 itself decides which addresses may be contacted: only public ones, checked again
 on every redirect. It is then decoded and written again as a plain JPEG, so what
-reaches the model is a picture of a known type and size without metadata.
+reaches the model is a picture of a known type and size without metadata. An
+attached picture is opened by its name and goes through the same steps.
 """
 
 import asyncio
@@ -13,17 +14,21 @@ import ipaddress
 import logging
 import socket
 import struct
+from typing import Annotated
+from urllib.parse import unquote_to_bytes
 
 import httpx
 from PIL import Image, ImageOps, UnidentifiedImageError
-from pydantic import BaseModel, Field, HttpUrl
+from pydantic import BaseModel, Field, HttpUrl, ValidatorFunctionWrapHandler, WrapValidator
 
 from golem.status import StatusEmitter
 from golem.tools.base import BaseTool, ToolError, ToolImage, ToolMetadata, ToolResult
 from golem.tools.fetch_webpage import PROVENANCE_REJECTION, PROVENANCE_REPEAT_REJECTION
 from golem.tools.provenance import (
     SourceOrigin,
+    attachment,
     classify,
+    is_attachment,
     record_attempt,
     record_opened,
     record_rejected,
@@ -40,6 +45,8 @@ MAX_DOWNLOAD_BYTES: int = 10_000_000
 MAX_PIXELS: int = 50_000_000
 MIN_SIDE: int = 100
 MAX_SIDE: int = 1536
+# An attached photo may stay larger, so that small text in it can be read.
+MAX_ATTACHED_SIDE: int = 2560
 _JPEG_QUALITY: int = 85
 _FIRST_ERROR_STATUS: int = 400
 # A NAT64 gateway sends these on to the IPv4 address in the last 32 bits.
@@ -63,17 +70,31 @@ _NOT_AN_IMAGE = (
     "This is not a JPEG, PNG, WebP or GIF image, so it cannot be shown. SVG images are "
     "not supported. Do not retry it."
 )
+_UNKNOWN_ATTACHMENT = "There is no attached picture with that name."
+
+
+def _web_address_or_name(value: object, handler: ValidatorFunctionWrapHandler) -> object:
+    """Let the name of an attached picture pass and check the rest as a web address."""
+    if isinstance(value, str) and is_attachment(name := value.strip().lower()):
+        return name
+    return handler(value)
 
 
 class ViewImageArgs(BaseModel):
     """Arguments for the ``view_image`` tool.
 
     Args:
-        url: The address of the picture, as listed on a page that was read.
+        url: The address of the picture, as listed on a page that was read, or
+            the name of a picture the user attached.
     """
 
-    url: HttpUrl = Field(
-        description="The full URL of one image, exactly as it is listed on a page you read."
+    # A wrap validator rather than ``HttpUrl | str``: the schema the model reads
+    # stays a single string, and a bad address still gets its own error.
+    url: Annotated[HttpUrl, WrapValidator(_web_address_or_name)] = Field(
+        description=(
+            "The full URL of one image, exactly as it is listed on a page you read, or the "
+            "name of a picture the user attached, such as attachment:1."
+        )
     )
 
 
@@ -227,14 +248,45 @@ def _flatten(image: Image.Image) -> Image.Image:
     return canvas
 
 
-def _prepare(data: bytes) -> tuple[bytes, int, int]:
-    """Decode a downloaded file and write it again as a small JPEG.
+async def _load_attachment(address: str) -> bytes:
+    """Return the file of a picture the user attached.
+
+    Args:
+        address: The ``data:`` or web address the client sent. A web address
+            goes through the same checks as any other picture's.
+
+    Returns:
+        The file's bytes.
+
+    Raises:
+        ToolError: If the data cannot be decoded or the download is refused or
+            fails.
+    """
+    if address[:5].lower() != "data:":
+        data, _final_url = await _download(address)
+        return data
+    header, _, body = address.partition(",")
+    if not header.lower().endswith(";base64"):
+        return unquote_to_bytes(body)
+    try:
+        return base64.b64decode(body)
+    except ValueError:
+        # Without the cause: nothing about the picture's data may be shown.
+        raise ToolError(_DAMAGED) from None
+
+
+def _prepare(
+    data: bytes, *, max_side: int = MAX_SIDE, min_side: int = MIN_SIDE
+) -> tuple[bytes, int, int]:
+    """Decode a picture file and write it again as a small JPEG.
 
     Blocking, so call it in a thread. The sizes are checked on the file's header,
     before any pixel is decoded.
 
     Args:
-        data: The downloaded file.
+        data: The file.
+        max_side: The longer side of the written picture at most, in pixels.
+        min_side: The shorter side the file must have at least.
 
     Returns:
         The JPEG bytes and the width and height of the written picture.
@@ -255,29 +307,32 @@ def _prepare(data: bytes) -> tuple[bytes, int, int]:
     with image:
         if image.width * image.height > MAX_PIXELS:
             raise ToolError(_TOO_LARGE)
-        if min(image.size) < MIN_SIDE:
+        if min(image.size) < min_side:
             raise ToolError("This is an icon or tracking image.")
         try:
             # Decodes a large JPEG at a reduced size, never below the size asked
             # for, which saves hundreds of MB on a photo. No effect on the rest.
-            image.draft("RGB", (MAX_SIDE, MAX_SIDE))
+            image.draft("RGB", (max_side, max_side))
             picture = _flatten(ImageOps.exif_transpose(image))
         except (OSError, SyntaxError, ValueError, EOFError, struct.error) as exc:
             raise ToolError(_DAMAGED) from exc
-    picture.thumbnail((MAX_SIDE, MAX_SIDE))
+    picture.thumbnail((max_side, max_side))
     out = io.BytesIO()
     picture.save(out, "JPEG", quality=_JPEG_QUALITY)
     return out.getvalue(), picture.width, picture.height
 
 
 class ViewImageTool(BaseTool[ViewImageArgs]):
-    """Download one picture and hand it to the model.
+    """Open one picture and hand it to the model.
 
     Only addresses that came from the user, a search or a page already read are
     opened, by the same rule and with the same messages as ``fetch_webpage``. The
     host must resolve to public addresses only, and so must every redirect target.
 
-    Accepted risk: the name is looked up once for the check and again for the
+    A picture the user attached is opened by its name, in a run that was given
+    some (see :func:`golem.tools.provenance.activate`).
+
+    Accepted risk: the host name is looked up once for the check and again for the
     connection, so a host that changes its address in between could still point
     the download at a private one.
 
@@ -313,11 +368,21 @@ class ViewImageTool(BaseTool[ViewImageArgs]):
             A result with one image, or a failed result.
         """
         url = str(args.url)
+        attached = attachment(url)
+        if attached is None and is_attachment(url):
+            # Not recorded as tried: there is no such picture.
+            return ToolResult(success=False, data="", error=_UNKNOWN_ATTACHMENT)
         record_attempt("picture", url)
         try:
-            self._check_provenance(url)
-            data, final_url = await _download(url)
-            jpeg, width, height = await asyncio.to_thread(_prepare, data)
+            if attached is None:
+                self._check_provenance(url)
+                data, final_url = await _download(url)
+                jpeg, width, height = await asyncio.to_thread(_prepare, data)
+            else:
+                data, final_url = await _load_attachment(attached), url
+                jpeg, width, height = await asyncio.to_thread(
+                    _prepare, data, max_side=MAX_ATTACHED_SIDE, min_side=0
+                )
         except ToolError as exc:
             # Returned rather than raised: the tool node recognizes a free first
             # refusal by its exact text.

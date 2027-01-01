@@ -151,8 +151,9 @@ async def test_a_supervisor_with_vision_gets_text_then_images() -> None:
         await backends.ask(app, [_with_image("What is this?")])
     decompose, assess, synthesize = backends.to_supervisor
     for messages in (decompose, assess, synthesize):
-        text, image = messages[1]["content"]
+        text, name, image = messages[1]["content"]
         assert text["type"] == "text"
+        assert name == _part("attachment:1")
         assert text["text"].startswith("Research query:\n\nWhat is this?")
         assert image == _image()
         assert "cannot see. Say so" not in str(messages)
@@ -190,7 +191,12 @@ async def test_the_number_of_images_is_stated() -> None:
     system, human = backends.to_supervisor[0]
     assert "The user attached 2 image(s). Workers" in system["content"]
     assert human["content"][0]["text"] == f"Research query:\n\n{DEFAULT_QUERY}"
-    assert human["content"][1:] == [_image("one"), _image("two")]
+    assert human["content"][1:] == [
+        _part("attachment:1"),
+        _image("one"),
+        _part("attachment:2"),
+        _image("two"),
+    ]
 
 
 async def test_notes_for_a_clarified_query_with_an_image() -> None:
@@ -200,7 +206,7 @@ async def test_notes_for_a_clarified_query_with_an_image() -> None:
         await backends.ask(app, history)
     system, human = backends.to_supervisor[0]
     assert system["content"].endswith(f"{CLARIFIED_NOTE}\n\n{DECOMPOSE_NOTE}")
-    assert human["content"][1:] == [_image()]
+    assert human["content"][1:] == [_part("attachment:1"), _image()]
 
 
 async def test_without_images_vision_changes_nothing() -> None:
@@ -226,7 +232,7 @@ async def test_no_image_data_in_logs_spans_or_the_next_turn(
         stored = _content(_chunks(await first.ask(app, [question])))
         await second.ask(app, [question, _assistant(stored), _user("Is it good?")])
         spans = str([dict(span.attributes or {}) for span in app.mem.spans()])
-    follow_up = second.to_supervisor[0][1]["content"]
+    follow_up = second.to_supervisor[0][1]["content"][0]["text"]
     assert follow_up.startswith("Earlier question:\n\nWhat is this?\n\nEarlier answer:")
     assert "[image: " in spans  # the image is recorded as its size
     records = " ".join(str(record.__dict__) for record in caplog.records)

@@ -819,6 +819,7 @@ def _seed_research_state(
         "previous_answer": previous_answer,
         "interim_requested": stream and limits.interim_report,
         "query_context": None,
+        "earlier_pictures": [],
         "correlation_id": correlation_id,
         "golem_md": golem_md,
         "date_line": date_line,

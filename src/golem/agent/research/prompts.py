@@ -29,6 +29,7 @@ from golem.agent.research.citations import (
     build_numbered_sources,
 )
 from golem.agent.research.models import CONTENTLESS_STATUSES, Finding, FindingStatus
+from golem.agent.research.pictures import AttachedPicture, describe_names
 
 # The worker-visibility sentences, the background paragraph and the background
 # field are the wording the planner replays tested on 2026-12-24 (8 of 8 plans
@@ -129,15 +130,24 @@ _DECOMPOSE_FOLLOW_UP_NOTE = (
     "background as checked facts."
 )
 
-# Appended to the decompose system prompt when the supervisor is shown images the
-# user attached.
-_DECOMPOSE_IMAGES_NOTE = (
+# Appended to the decompose and assess system prompts when the supervisor is shown
+# pictures the user attached and workers can open them.
+_PICTURES_NOTE = (
+    "\n\nThe user attached {n} picture(s), named {names}. Workers do not see them, but "
+    "each worker can open one by its name. Write what matters for the research into "
+    "background in words: what each picture shows, any names, model numbers or text you "
+    "can read in it, and what you are unsure about. When a subtask needs a look at the "
+    "picture itself, say so in the subtask and give its name."
+)
+
+# The same when workers have no tool to open them.
+_CLOSED_PICTURES_NOTE = (
     "\n\nThe user attached {n} image(s). Workers cannot see them. Write what matters "
     "for the research into background and the subtasks in words: what the image shows, "
     "any names, model numbers or text you can read in it, and what you are unsure about."
 )
 
-# Appended to the synthesize system prompt in the same case.
+# Appended to the synthesize system prompt when the supervisor is shown pictures.
 _SYNTHESIZE_IMAGES_NOTE = (
     "\n\nThe user attached the image(s) shown with the query. Refer to them where that "
     "helps the answer."
@@ -297,25 +307,47 @@ def _format_findings(findings: list[Finding], numbered: list[NumberedSource]) ->
     return "\n\n".join(blocks)
 
 
-def _unseen_note(images: Sequence[dict[str, Any]], vision: bool) -> str:
-    """Return the sentence on images the supervisor cannot see, or ``""``."""
-    return _UNSEEN_IMAGES_NOTE.format(n=len(images)) if images and not vision else ""
+def _unseen_note(pictures: Sequence[AttachedPicture], vision: bool) -> str:
+    """Return the sentence on pictures the supervisor cannot see, or ``""``."""
+    return _UNSEEN_IMAGES_NOTE.format(n=len(pictures)) if pictures and not vision else ""
 
 
-def _human_message(text: str, images: Sequence[dict[str, Any]], vision: bool) -> HumanMessage:
-    """Return the human message: the text, followed by the images when they can be seen.
+def _planner_note(pictures: Sequence[AttachedPicture], vision: bool, view_image: bool) -> str:
+    """Return the paragraph on attached pictures for a step that writes subtasks.
+
+    Args:
+        pictures: The pictures shown with the query.
+        vision: Whether the supervisor backend can see images.
+        view_image: Whether workers are offered ``view_image``.
+
+    Returns:
+        The paragraph, or ``""`` when the step is shown no picture.
+    """
+    if not pictures or not vision:
+        return ""
+    if not view_image:
+        return _CLOSED_PICTURES_NOTE.format(n=len(pictures))
+    names = describe_names([picture.name for picture in pictures])
+    return _PICTURES_NOTE.format(n=len(pictures), names=names)
+
+
+def _human_message(text: str, pictures: Sequence[AttachedPicture], vision: bool) -> HumanMessage:
+    """Return the human message: the text, then each picture after its name.
 
     Args:
         text: The message text.
-        images: The query's ``image_url`` parts.
+        pictures: The pictures to show.
         vision: Whether the supervisor backend can see images.
 
     Returns:
-        A message whose content is the plain string without images to show.
+        A message whose content is the plain string without pictures to show.
     """
-    if not images or not vision:
+    if not pictures or not vision:
         return HumanMessage(content=text)
-    return HumanMessage(content=[{"type": "text", "text": text}, *images])
+    parts: list[str | dict[str, Any]] = [{"type": "text", "text": text}]
+    for picture in pictures:
+        parts += [{"type": "text", "text": picture.label}, picture.part]
+    return HumanMessage(content=parts)
 
 
 def _format_query(query: str, query_context: str | None) -> str:
@@ -348,8 +380,9 @@ def decompose_messages(
     date_line: str = "",
     may_clarify: bool = False,
     clarified: bool = False,
-    images: Sequence[dict[str, Any]] = (),
+    pictures: Sequence[AttachedPicture] = (),
     vision: bool = False,
+    view_image: bool = False,
 ) -> list[BaseMessage]:
     """Build the decompose call's messages.
 
@@ -373,9 +406,10 @@ def decompose_messages(
         date_line: The run's date line, or ``""`` for none.
         may_clarify: Whether to offer the planner the clarifying question.
         clarified: Whether the query includes the user's answer to one.
-        images: The ``image_url`` parts the user attached to the query.
+        pictures: The attached pictures to show with the query.
         vision: Whether the supervisor backend can see images. If not, the
-            images are left out and the message says so.
+            pictures are left out and the message says how many there are.
+        view_image: Whether workers can open an attached picture by its name.
 
     Returns:
         A system message (golem.md plus the decompose instructions) and a human
@@ -393,8 +427,7 @@ def decompose_messages(
         prompt += _DECOMPOSE_FOLLOW_UP_NOTE
     if clarified:
         prompt += _DECOMPOSE_CLARIFIED_NOTE
-    if images and vision:
-        prompt += _DECOMPOSE_IMAGES_NOTE.format(n=len(images))
+    prompt += _planner_note(pictures, vision, view_image)
     system = assemble_system_prompt(prompt, golem_md or None, date_line)
     if carry_forward:
         human = (
@@ -409,8 +442,8 @@ def decompose_messages(
         )
     else:
         human = f"Research query:\n\n{query}"
-    human += _unseen_note(images, vision)
-    return [SystemMessage(content=system), _human_message(human, images, vision)]
+    human += _unseen_note(pictures, vision)
+    return [SystemMessage(content=system), _human_message(human, pictures, vision)]
 
 
 def assess_messages(
@@ -421,8 +454,9 @@ def assess_messages(
     max_workers: int,
     query_context: str | None = None,
     date_line: str = "",
-    images: Sequence[dict[str, Any]] = (),
+    pictures: Sequence[AttachedPicture] = (),
     vision: bool = False,
+    view_image: bool = False,
 ) -> list[BaseMessage]:
     """Build the assess call's messages.
 
@@ -433,22 +467,23 @@ def assess_messages(
         max_workers: The breadth cap to bind into the prompt.
         query_context: On a follow-up, what the query refers to, else ``None``.
         date_line: The run's date line, or ``""`` for none.
-        images: The ``image_url`` parts the user attached to the query.
+        pictures: The attached pictures to show with the query.
         vision: Whether the supervisor backend can see images.
+        view_image: Whether workers can open an attached picture by its name.
 
     Returns:
         A system message (golem.md plus the assess instructions) and a human
         message carrying the query and the findings digest.
     """
-    system = assemble_system_prompt(
-        _ASSESS_PROMPT.format(max_workers=max_workers), golem_md or None, date_line
-    )
+    prompt = _ASSESS_PROMPT.format(max_workers=max_workers)
+    prompt += _planner_note(pictures, vision, view_image)
+    system = assemble_system_prompt(prompt, golem_md or None, date_line)
     human = (
-        f"{_format_query(query, query_context)}{_unseen_note(images, vision)}\n\n"
+        f"{_format_query(query, query_context)}{_unseen_note(pictures, vision)}\n\n"
         f"Findings so far:\n\n"
         f"{_format_findings(findings, build_numbered_sources(findings))}"
     )
-    return [SystemMessage(content=system), _human_message(human, images, vision)]
+    return [SystemMessage(content=system), _human_message(human, pictures, vision)]
 
 
 def interim_messages(
@@ -536,7 +571,7 @@ def synthesize_messages(
     *,
     query_context: str | None = None,
     date_line: str = "",
-    images: Sequence[dict[str, Any]] = (),
+    pictures: Sequence[AttachedPicture] = (),
     vision: bool = False,
 ) -> list[BaseMessage]:
     """Build the synthesize call's messages with the numbered citable set.
@@ -553,7 +588,7 @@ def synthesize_messages(
         golem_md: The per-run golem.md snapshot, or ``""`` when absent.
         query_context: On a follow-up, what the query refers to, else ``None``.
         date_line: The run's date line, or ``""`` for none.
-        images: The ``image_url`` parts the user attached to the query.
+        pictures: The attached pictures to show with the query.
         vision: Whether the supervisor backend can see images.
 
     Returns:
@@ -561,18 +596,18 @@ def synthesize_messages(
         message carrying the query, the usable findings digest, the numbered
         sources, the gaps to surface and, last, the writing brief.
     """
-    prompt = _SYNTHESIZE_PROMPT + (_SYNTHESIZE_IMAGES_NOTE if images and vision else "")
+    prompt = _SYNTHESIZE_PROMPT + (_SYNTHESIZE_IMAGES_NOTE if pictures and vision else "")
     system = assemble_system_prompt(prompt, golem_md or None, date_line)
     usable = [finding for finding in findings if finding.status not in CONTENTLESS_STATUSES]
     findings_block = _format_findings(usable, numbered) if usable else "(none)"
     human = (
-        f"{_format_query(query, query_context)}{_unseen_note(images, vision)}\n\n"
+        f"{_format_query(query, query_context)}{_unseen_note(pictures, vision)}\n\n"
         f"Findings:\n\n{findings_block}\n\n"
         f"Numbered sources (cite only these, as [n]):\n\n{_format_numbered_sources(numbered)}\n\n"
         f"Gaps to surface:\n\n{_format_gaps(findings, numbered)}\n\n"
         f"Your writing brief:\n\n{_WRITING_BRIEF}"
     )
-    return [SystemMessage(content=system), _human_message(human, images, vision)]
+    return [SystemMessage(content=system), _human_message(human, pictures, vision)]
 
 
 def synthesize_repair_messages(

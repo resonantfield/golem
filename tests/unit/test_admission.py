@@ -72,6 +72,7 @@ class FakeClient:
         presence_penalty: float | None = None,
         chat_template_kwargs: dict[str, bool | int | str] | None = None,
         thinking_budget: object = None,
+        keep_thinking: bool = False,
     ) -> tuple[AIMessage, TokenUsage]:
         self.last_kwargs = {
             "thinking_budget": thinking_budget,

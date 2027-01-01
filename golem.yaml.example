@@ -46,6 +46,10 @@ backends:
     # Most images one request may carry. The newest are kept; each older one is
     # replaced by a short text. Lower it if the server allows fewer.
     max_images_per_request: 4
+    # Whether Quick and the research workers send the model's own thinking from
+    # earlier steps of the same request back to this backend. The supervisor
+    # steps never do.
+    keep_thinking: true
 
   worker-llm:
     # Quick and the research workers: a batching server (vLLM) that serves
@@ -77,6 +81,8 @@ backends:
     thinking_off_kwargs: {enable_thinking: false}
     # As above. Keep it at or below vLLM's own image limit per prompt.
     max_images_per_request: 4
+    # As above. It makes the prompts of later steps longer.
+    keep_thinking: true
 
 topologies:
   quick:
