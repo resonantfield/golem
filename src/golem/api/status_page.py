@@ -548,7 +548,7 @@ def _backend_config_row(name: str, backend: BackendConfig, info: BackendInfo | N
         f'<td class="nowrap">{version}</td>'
         f'<td class="nowrap">{_checked(str(backend.max_context_tokens), context)}</td>'
         f'<td class="nowrap">{_slots_cell(backend, reported)}</td>'
-        f'<td class="nowrap">{_checked(_yes_no("vision" in backend.capabilities), vision)}</td>'
+        f'<td class="nowrap">{_checked(_yes_no(backend.vision), vision)}</td>'
         "</tr>"
         f"{_settings_row(_flatten(other), span=7)}"
     )

@@ -20,6 +20,7 @@ from golem.config import (
     ConfigSource,
     GolemConfig,
     ResearchLimits,
+    TopologyConfig,
     describe_config_source,
     load_config,
 )
@@ -53,6 +54,43 @@ def _resolve_role_backends(
     return {
         role: ([ref] if isinstance(ref, str) else list(ref)) for role, ref in role_backends.items()
     }
+
+
+def _warn_unsupported_thinking_budget(
+    name: str, topology: TopologyConfig, config: GolemConfig
+) -> None:
+    """Warn once when a research thinking budget cannot reach its supervisor.
+
+    A thinking budget is sent only to a backend that declares
+    ``supports_thinking_budget``. Without it the budget is silently unused and
+    the completion cap alone bounds the call, so say so at startup. Not an
+    error: the topology runs as it did before the budget was configured.
+
+    Args:
+        name: The research topology's key.
+        topology: The research topology's config.
+        config: The loaded configuration, for the backend definitions.
+    """
+    limits = topology.limits
+    if not isinstance(limits, ResearchLimits):
+        return
+    configured = {
+        "synthesis": limits.synthesis.thinking_budget_tokens,
+        "decision": limits.decision.thinking_budget_tokens,
+    }
+    unused = sorted(section for section, tokens in configured.items() if tokens is not None)
+    if not unused:
+        return
+    supervisor = topology.role_backends.get("supervisor")
+    if not isinstance(supervisor, str):
+        return
+    if config.backends[supervisor].supports_thinking_budget:
+        return
+    logger.warning(
+        "thinking budget configured but the supervisor backend does not support it; "
+        "the budget will not be sent",
+        extra={"topology": name, "backend": supervisor, "settings": unused},
+    )
 
 
 async def setup_dependencies(
@@ -147,14 +185,30 @@ async def setup_dependencies(
                     f"Topology '{name}' uses the 'research' builder but its limits are "
                     f"not the nested research shape (ResearchLimits)."
                 )
+            _warn_unsupported_thinking_budget(name, topology, config)
+            role_backends = _resolve_role_backends(topology.role_backends)
             admission = AdmissionRouter(
                 router,
                 monitor,
-                _resolve_role_backends(topology.role_backends),
+                role_backends,
                 max_call_retries=topology.limits.max_call_retries,
                 supervisor_stall_timeout_seconds=topology.limits.supervisor_stall_timeout_seconds,
             )
-            graphs[name] = build_research_graph(registry, admission, topology)
+            graphs[name] = build_research_graph(
+                registry,
+                admission,
+                topology,
+                worker_context_tokens=min(
+                    config.backends[backend].max_context_tokens
+                    for backend in role_backends["worker"]
+                ),
+                supervisor_vision=any(
+                    config.backends[backend].vision for backend in role_backends["supervisor"]
+                ),
+                worker_vision=any(
+                    config.backends[backend].vision for backend in role_backends["worker"]
+                ),
+            )
             logger.info("Built graph", extra={"topology": name, "builder": "research"})
         else:
             logger.info(

@@ -16,6 +16,8 @@ from uuid_utils import uuid7
 logger = logging.getLogger(__name__)
 
 # Valid event types, kept as a Literal so pydantic validates them at runtime.
+# Every type is a status line except "interim_report", whose summary is text the
+# API layer sends as part of the answer.
 EventType = Literal[
     "thinking",
     "tool_call",
@@ -25,6 +27,7 @@ EventType = Literal[
     "synthesizing",
     "error",
     "budget_warning",
+    "interim_report",
 ]
 
 

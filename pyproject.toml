@@ -22,6 +22,7 @@ dependencies = [
     "opentelemetry-sdk>=1.45",
     "opentelemetry-exporter-otlp-proto-http>=1.45",
     "openinference-semantic-conventions>=0.1.46",
+    "pillow>=11.0",
 ]
 
 [project.optional-dependencies]

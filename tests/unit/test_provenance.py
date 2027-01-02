@@ -134,3 +134,19 @@ def test_earlier_react_turn_url_classifies_as_user() -> None:
     ]
     with _active(react_user_urls(messages)):
         assert classify("https://example.test/paper") is SourceOrigin.USER
+
+
+def test_quick_links_come_from_the_text_and_never_from_an_image() -> None:
+    """The line break after the link must end it, and an image's address is no link."""
+    content = [
+        {"type": "text", "text": "Read https://example.test/paper\nand compare it."},
+        {"type": "image_url", "image_url": {"url": "https://pics.test/photo.png"}},
+        {"type": "image_url", "image_url": {"url": "data:image/png;base64,aGk="}},
+        {"type": "text", "text": "Also https://example.test/second"},
+        {"type": "text", "text": "please"},
+    ]
+    messages = [HumanMessage(content=content)]  # type: ignore[arg-type]  # parts as a client sends
+    assert react_user_urls(messages) == [
+        "https://example.test/paper",
+        "https://example.test/second",
+    ]

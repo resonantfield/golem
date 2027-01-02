@@ -190,3 +190,9 @@ async def test_httpx_request_line_redacts_query_string(
     assert "private" not in output
     assert "HTTP Request: POST http://browserless:3000/content?" in output
     assert "HTTP Request: GET http://searxng:8080/search?" in output
+
+
+def test_pillow_does_not_log_picture_metadata(restore_logging: None) -> None:
+    """At DEBUG, Pillow logs every EXIF tag with its value, a photo's location included."""
+    configure_logging("DEBUG")
+    assert logging.getLogger("PIL.TiffImagePlugin").getEffectiveLevel() == logging.ERROR

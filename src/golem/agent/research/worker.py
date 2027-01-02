@@ -38,13 +38,15 @@ from langgraph.types import StreamWriter
 from pydantic import ValidationError
 
 from golem import tracing
-from golem.agent.nodes import execute_tools
+from golem.agent.nodes import TOOL_IMAGE_MARKER, execute_tools, offered_tool_schemas
 from golem.agent.prompts import (
     FINALIZE_DRAFT_GUIDANCE,
     FINALIZE_SYSTEM_PROMPT,
     assemble_system_prompt,
 )
+from golem.agent.research.citations import count_source_refs
 from golem.agent.research.models import (
+    AttemptedAddress,
     DraftState,
     Finding,
     FindingStatus,
@@ -52,6 +54,7 @@ from golem.agent.research.models import (
     SubtaskSpec,
     WorkerResult,
 )
+from golem.agent.research.pictures import describe_names
 from golem.agent.state import AgentState, BudgetUsage
 from golem.config import FinalizeSettings, ResearchLimits, TopologyConfig, TopologyLimits
 from golem.exceptions import (
@@ -63,7 +66,7 @@ from golem.exceptions import (
 from golem.llm.admission import AdmissionRouter
 from golem.llm.models import TokenUsage, ToolSchema
 from golem.status import StatusEmitter, StreamingStatusEmitter
-from golem.tools.provenance import activate, deactivate
+from golem.tools.provenance import AttemptKind, activate, attempted, deactivate
 from golem.tools.registry import ToolRegistry
 from golem.tracing import SpanAttributes
 
@@ -78,12 +81,20 @@ RESEARCH_TAG = "research"
 WORKER_SYSTEM_PROMPT = (
     "You are a Golem research worker. You investigate one focused subtask and "
     "report what you found, grounded in pages you actually read.\n\n"
-    "You have two tools:\n"
+    "You have these tools:\n"
     "- web_search: find candidate sources (titles, URLs, snippets). This is "
-    "discovery only; a search hit is not a citable source.\n"
+    "discovery only; a search hit is not a citable source. Set category to "
+    '"science" to find scholarly papers by topic, title or author. Take authors, '
+    "year and journal from these results rather than from memory.\n"
     "- fetch_webpage: read a specific page in full as markdown. A page you "
     "successfully read becomes a source; a fetch that comes back missing or "
-    "blocked produces nothing, so fetching is not itself how sources are made.\n\n"
+    "blocked produces nothing, so fetching is not itself how sources are made.\n"
+    "- calculator: evaluate an arithmetic expression. Use it for every sum, "
+    "percentage, difference or unit conversion you report.\n\n"
+    "Each page you read has a source number, such as S3. In your answer, put it "
+    "in brackets after every claim that page supports, like [S3], or [S1][S3] for "
+    "two pages. Use only numbers of pages you read. Do not write page addresses in "
+    "the answer.\n\n"
     "Never guess a URL. Fetch only addresses that appeared in a search result, in "
     "a page you already read, or in the request itself. Source hints name the "
     "kind of site worth looking for; they are not permission to invent an address "
@@ -91,26 +102,77 @@ WORKER_SYSTEM_PROMPT = (
     "guessing addresses.\n\n"
     "Do not retry variants. If a URL comes back not-found, do not try other "
     "spellings, extensions, or paths for the same document: search for it, or "
-    "report it in `uncovered`.\n\n"
+    "move on.\n\n"
     "Work the subtask: search for the most relevant pages, read them with "
     "fetch_webpage, and base your answer on what you read. Conclude and report "
     "as soon as you can usefully address the subtask, or when further searching "
     "yields diminishing returns. A focused answer built on a few well-read "
-    "sources beats exhaustive coverage. List anything you did not cover in the "
-    "`uncovered` field rather than continuing to research it. Do not pad the "
+    "sources beats exhaustive coverage. When you have that, stop, even if a "
+    "small gap remains. Do not pad the "
     "answer with unverified claims.\n\n"
-    "Your tool and token budget is limited. You will not be told when it is "
-    "nearly spent, so favor concluding over marginal additional searches.\n\n"
+    "Your tool and token budget is limited. You may get one reminder when it "
+    "is nearly spent. Favor concluding over marginal additional searches.\n\n"
     "When you are done, send ONE final message with NO tool call: a single JSON "
     "object matching this schema and nothing else.\n\n"
-    '{"content": "<your summarized findings for the subtask>", "uncovered": []}\n\n'
+    '{"content": "<your findings, with [S#] after each claim>", "uncovered": []}\n\n'
     "- content: your answer to the subtask, grounded in the pages you read.\n"
-    "- uncovered: gaps you genuinely tried and could not close. Default to an "
-    "empty list; only add an entry for a real gap you attempted and failed to "
-    'reach, for example ["could not find 2025 figures"]. Do not invent gaps.\n\n'
+    "- uncovered: facts the subtask asked for that you tried to find and could "
+    "not. Name the missing fact, not the page that failed to load, for example "
+    '["sold prices, only asking prices were found"]. If you found the fact '
+    "elsewhere, there is no gap. Default to an empty list. Do not invent gaps. A "
+    "book, article or page you could not open is not a gap. If a fact is missing "
+    "because of it, name the fact.\n\n"
     "Emit that JSON object as your final answer, once, with no surrounding prose "
     "and no tool call."
 )
+
+# Added below the calculator line when the worker is offered the tool.
+_VIEW_IMAGE_LINE = (
+    "- view_image: look at one picture listed on a page you read. Use it when a "
+    "chart, diagram, label or photo holds information the text does not. Say in your "
+    "answer what you saw and cite the page it came from. Give exact values only when "
+    "they are printed in the image; otherwise call them estimates. If you could not "
+    "open the picture you were asked about, say so in the first sentence of your answer. "
+    "Do not describe how it looks from data, code or other pages. You may describe an "
+    "older version you did see, if you say how old it is."
+)
+
+# Ends that line when the user attached pictures the worker can open.
+_ATTACHED_PICTURES_NOTE = (
+    " The user attached {n} picture(s), named {names}. Open one by its name when your "
+    "subtask needs a look at it. In your answer, call it the attached picture and give it no "
+    "source number."
+)
+
+# A paragraph of its own after the tools, in the same case. A worker's searches go to
+# an outside service.
+_PRIVATE_DETAILS_NOTE = (
+    "Do not put private details from an attached picture, such as account numbers, addresses "
+    "or names of private people, into a search or a web address unless your subtask asks for it."
+)
+
+
+def worker_system_prompt(*, view_image: bool, pictures: Sequence[str] = ()) -> str:
+    """Return the worker instructions for a run.
+
+    Args:
+        view_image: Whether the worker is offered ``view_image``.
+        pictures: The names of the attached pictures the worker can open.
+
+    Returns:
+        :data:`WORKER_SYSTEM_PROMPT`, with the tool's line below the calculator's
+        when it is offered. If there are attached pictures, the line names them and a
+        paragraph about private details follows.
+    """
+    if not view_image:
+        return WORKER_SYSTEM_PROMPT
+    line = _VIEW_IMAGE_LINE
+    if pictures:
+        line += _ATTACHED_PICTURES_NOTE.format(n=len(pictures), names=describe_names(pictures))
+        line += f"\n\n{_PRIVATE_DETAILS_NOTE}"
+    tools, rest = WORKER_SYSTEM_PROMPT.split("\n\nEach page you read has", 1)
+    return f"{tools}\n{line}\n\nEach page you read has{rest}"
+
 
 # Fallback worker call budget used to size a worker's recursion_limit when the
 # caller does not pass its own. Mirrors the shipped research worker role budget
@@ -130,7 +192,9 @@ _REMAINING_STEPS_FLOOR = 2
 _FINALIZE_ATTEMPTS = 2
 
 # Point-of-need wrap-up nudge: appended to a loop call when exactly
-# one LLM call of headroom remains, or token headroom drops below this floor.
+# one LLM call of headroom remains, or token headroom drops below this floor or
+# twice the previous call's tokens, whichever is larger, or the previous prompt
+# filled more than _NUDGE_CONTEXT_SHARE of the context window (see _nudge_for).
 # Delivered as a user-role message prefixed with _NUDGE_PREFIX, never a
 # mid-conversation system message: vLLM's qwen3 chat template rejects a system
 # message after the first position with HTTP 400 ("System message must be at the
@@ -138,6 +202,7 @@ _FINALIZE_ATTEMPTS = 2
 # the transcript. The prefix also lets the finalize builder strip nudge turns
 # regardless of their role.
 _NUDGE_TOKEN_FLOOR = 12000
+_NUDGE_CONTEXT_SHARE = 0.75
 _NUDGE_PREFIX = "[budget reminder] "
 _NUDGE_TEXT = "Budget nearly exhausted. Consolidate now: finish this turn without tool calls."
 
@@ -156,10 +221,13 @@ _TERMINAL_STOP_REASONS: Final[Mapping[DraftState, str]] = {
     DraftState.ABSENT: "empty turn",
 }
 
-# Char ceiling for the finalize transcript (worker prompt budget minus a
-# completion reserve). Over this, trim from the middle, keeping the subtask seed
-# and the newest turns.
-_FINALIZE_TRANSCRIPT_CHAR_BUDGET = 48000
+# Ends a tool result that the finalize trim had to shorten.
+_SHORTENED_MARK = "\n\n[tool result shortened to fit]"
+
+# What a picture takes from the finalize transcript's character budget. Only the newest
+# ones are sent (BackendConfig.max_images_per_request, 4 by default).
+_CHARS_PER_PICTURE = 20_000
+_MAX_COUNTED_PICTURES = 4
 
 
 class WorkerState(AgentState):
@@ -269,17 +337,25 @@ def classify_finalize(
     return FinalizeOutcome.OK
 
 
-def _frame_subtask(subtask: SubtaskSpec) -> str:
+def _frame_subtask(subtask: SubtaskSpec, background: str = "") -> str:
     """Render a subtask spec as the worker's opening human turn.
 
     Args:
         subtask: The subtask to investigate.
+        background: The plan's background note, put first when not blank. It is
+            the only context a worker gets beyond its subtask.
 
     Returns:
-        A plain-text framing of the subtask's objective, scope, output format,
-        and optional source hints.
+        A plain-text framing of the background, then the subtask's objective,
+        scope, output format, and optional source hints.
     """
-    parts = [
+    parts: list[str] = []
+    if background.strip():
+        parts.append(
+            "Background from the research lead (it may repeat claims from the user "
+            f"that nobody has checked): {background}"
+        )
+    parts += [
         f"Objective: {subtask.objective}",
         f"Scope: {subtask.scope}",
         f"Output format: {subtask.output_format}",
@@ -347,23 +423,53 @@ def _worker_emitter(
     )
 
 
-def _nudge_for(usage: BudgetUsage, limits: TopologyLimits) -> str | None:
-    """Return a point-of-need wrap-up reminder when budget is nearly spent.
+def _last_call_tokens(messages: Sequence[BaseMessage]) -> tuple[int, int]:
+    """Return the latest loop call's prompt and total tokens, or zeros before the first."""
+    for message in reversed(messages):
+        if isinstance(message, AIMessage):
+            counts = message.response_metadata
+            return int(counts.get("prompt_tokens", 0)), int(counts.get("total_tokens", 0))
+    return 0, 0
+
+
+def _nudge_for(
+    usage: BudgetUsage,
+    limits: TopologyLimits,
+    *,
+    last_call_tokens: int = 0,
+    last_prompt_tokens: int = 0,
+    context_tokens: int | None = None,
+) -> str | None:
+    """Return a point-of-need wrap-up reminder when a limit is close.
 
     Fires when exactly one LLM call of headroom remains, or when token headroom
-    drops below :data:`_NUDGE_TOKEN_FLOOR`. Cheap and best-effort: the loop
-    routers finalize regardless if the model keeps looping.
+    drops below :data:`_NUDGE_TOKEN_FLOOR` or twice the previous call's tokens,
+    whichever is larger. Every call resends the whole transcript, so late calls
+    are far larger than the floor and would otherwise jump right over it. Also
+    fires when the previous prompt filled more than
+    :data:`_NUDGE_CONTEXT_SHARE` of the context window. Cheap
+    and best-effort: the loop routers finalize regardless if the model keeps
+    looping.
 
     Args:
         usage: The current budget tally.
         limits: The per-worker budget caps.
+        last_call_tokens: Prompt plus completion tokens of the previous loop
+            call, or 0 when there was none.
+        last_prompt_tokens: Prompt tokens of that call, or 0.
+        context_tokens: The context window a worker call can count on, or
+            ``None`` when it is not known.
 
     Returns:
         The nudge text, or ``None`` when there is still ample headroom.
     """
     one_call_left = limits.max_llm_calls - usage["llm_calls"] == 1
-    tokens_low = limits.max_total_tokens - usage["total_tokens"] < _NUDGE_TOKEN_FLOOR
-    return _NUDGE_TEXT if one_call_left or tokens_low else None
+    tokens_left = limits.max_total_tokens - usage["total_tokens"]
+    tokens_low = tokens_left < max(_NUDGE_TOKEN_FLOOR, 2 * last_call_tokens)
+    context_low = (
+        context_tokens is not None and last_prompt_tokens > _NUDGE_CONTEXT_SHARE * context_tokens
+    )
+    return _NUDGE_TEXT if one_call_left or tokens_low or context_low else None
 
 
 async def call_worker_model(
@@ -418,17 +524,21 @@ async def call_worker_model(
             tools=tool_schemas,
             deadline=deadline,
             max_tokens=max_tokens,
+            keep_thinking=True,
         )
 
     if stream_thinking:
         reasoning = ai_message.additional_kwargs.get("reasoning_content")
         if reasoning:
-            await emitter.emit("thinking", str(reasoning))
+            await emitter.emit("thinking", str(reasoning).strip())
 
-    # Ride the turn's completion tokens on the message (finish_reason is already
+    # Ride the turn's token counts on the message (finish_reason is already
     # there from the client) so the loop-end telemetry can report the terminal
-    # turn without carrying per-turn usage in state.
+    # turn, and the reminder can size the next one, without carrying per-turn
+    # usage in state.
     ai_message.response_metadata["completion_tokens"] = token_usage.completion_tokens
+    ai_message.response_metadata["prompt_tokens"] = token_usage.prompt_tokens
+    ai_message.response_metadata["total_tokens"] = token_usage.total_tokens
 
     updated_usage: BudgetUsage = {
         "llm_calls": usage["llm_calls"] + 1,
@@ -442,6 +552,9 @@ def build_research_worker(
     registry: ToolRegistry,
     admission: AdmissionRouter,
     config: TopologyConfig,
+    *,
+    worker_context_tokens: int | None = None,
+    worker_vision: bool = False,
 ) -> Any:  # noqa: ANN401 -- CompiledGraph type not exported from langgraph public API
     """Build the reusable research-worker loop graph.
 
@@ -465,6 +578,11 @@ def build_research_worker(
         registry: The tool registry; ``research``-tagged tools are bound.
         admission: The admission router worker calls route through.
         config: The research topology config (nested limits and stream flag).
+        worker_context_tokens: The smallest context window among the worker
+            backends, which sizes the wrap-up reminder, or ``None`` to leave the
+            window out of it.
+        worker_vision: Whether a configured worker backend can see images. If
+            not, ``view_image`` is not offered.
 
     Returns:
         A compiled LangGraph ready for ``ainvoke``/``astream``.
@@ -480,7 +598,9 @@ def build_research_worker(
         )
     worker_limits = _worker_limits(limits)
     worker_turn_max_tokens = limits.worker_turn_max_tokens
-    tool_schemas = registry.to_schemas(tags={RESEARCH_TAG}) or None
+    tool_schemas = (
+        offered_tool_schemas(registry, vision=worker_vision, tags={RESEARCH_TAG}) or None
+    )
     offered_tools = [str(schema.function["name"]) for schema in tool_schemas or []]
     stream_thinking = config.stream_thinking
 
@@ -492,6 +612,7 @@ def build_research_worker(
         configurable: dict[str, Any] = config.get("configurable") or {}
         deadline: float = configurable["deadline"]
         emitter = _worker_emitter(writer, config, state.get("correlation_id", "unknown"))
+        last_prompt_tokens, last_call_tokens = _last_call_tokens(state["messages"])
         with tracing.span("worker.agent", kind=tracing.CHAIN):
             try:
                 return await call_worker_model(
@@ -501,7 +622,13 @@ def build_research_worker(
                     emitter=emitter,
                     deadline=deadline,
                     stream_thinking=stream_thinking,
-                    nudge=_nudge_for(state["budget_usage"], worker_limits),
+                    nudge=_nudge_for(
+                        state["budget_usage"],
+                        worker_limits,
+                        last_call_tokens=last_call_tokens,
+                        last_prompt_tokens=last_prompt_tokens,
+                        context_tokens=worker_context_tokens,
+                    ),
                     max_tokens=worker_turn_max_tokens,
                 )
             except (BackendsExhaustedError, DeadlineExceededError, LLMClientError) as exc:
@@ -795,9 +922,31 @@ def _parse_worker_result(content: str) -> WorkerResult:
 
 
 def _message_text(message: BaseMessage) -> str:
-    """Return a message's content as a plain string."""
+    """Return a message's text: its text parts, joined with a blank line.
+
+    Image data never comes out of here, so the text is safe to use as a query, to
+    count and to log.
+    """
     content = message.content
-    return content if isinstance(content, str) else str(content)
+    if isinstance(content, str):
+        return content
+    texts = [
+        part if isinstance(part, str) else str(part.get("text") or "")
+        for part in content
+        if isinstance(part, str) or part.get("type") == "text"
+    ]
+    return "\n\n".join(text for text in texts if text)
+
+
+def _message_images(message: BaseMessage) -> list[dict[str, Any]]:
+    """Return a message's ``image_url`` parts, unchanged and in order."""
+    if isinstance(message.content, str):
+        return []
+    return [
+        part
+        for part in message.content
+        if isinstance(part, dict) and part.get("type") == "image_url"
+    ]
 
 
 def _is_nudge(message: BaseMessage) -> bool:
@@ -807,6 +956,13 @@ def _is_nudge(message: BaseMessage) -> bool:
     builder strips nudge turns regardless of how a future nudge is shaped.
     """
     return _message_text(message).startswith(_NUDGE_PREFIX)
+
+
+def _is_tool_images(message: BaseMessage) -> bool:
+    """Return whether a message carries the pictures of the tool turn before it."""
+    return isinstance(message, HumanMessage) and _message_text(message).startswith(
+        TOOL_IMAGE_MARKER
+    )
 
 
 def _noop_writer(_event: object) -> None:
@@ -828,7 +984,8 @@ class _TrimmedTranscript:
         messages_dropped: How many the trim removed.
         chars_total: Content characters that went in.
         chars_dropped: Content characters the trim removed.
-        chars_limit: The character budget the trim ran under.
+        chars_limit: The character budget for the text, after what the pictures
+            that are sent take from it.
     """
 
     messages: list[BaseMessage]
@@ -839,49 +996,133 @@ class _TrimmedTranscript:
     chars_limit: int
 
 
-def _trim_transcript(messages: list[BaseMessage], char_budget: int) -> _TrimmedTranscript:
-    """Trim a transcript to ``char_budget``, keeping the seed and the newest turns.
+def _drop_unanswered_call(messages: list[BaseMessage]) -> list[BaseMessage]:
+    """Return the messages without a tool call at the end that nothing answered.
 
-    Under budget the transcript is returned unchanged. Over budget it keeps the
-    two seed messages (the worker system prompt and the framed subtask) and as
-    many of the newest messages as fit, dropping from the middle (brief decision:
-    seed plus newest).
+    A worker stopped by its budget leaves its last request unexecuted. The text
+    of that turn is kept when it has any; a turn without text is dropped.
 
     Args:
-        messages: The full worker transcript.
+        messages: The transcript. It is not modified.
+
+    Returns:
+        The transcript, never ending on a message with tool calls.
+    """
+    last = messages[-1] if messages else None
+    if not isinstance(last, AIMessage) or not last.tool_calls:
+        return list(messages)
+    if not _message_text(last).strip():
+        return messages[:-1]
+    return [*messages[:-1], AIMessage(content=last.content)]
+
+
+def _split_turns(messages: list[BaseMessage]) -> list[list[BaseMessage]]:
+    """Group messages into turns: each message with the tool results after it.
+
+    The message with a turn's pictures belongs to that turn as well.
+    """
+    turns: list[list[BaseMessage]] = []
+    for message in messages:
+        if (isinstance(message, ToolMessage) or _is_tool_images(message)) and turns:
+            turns[-1].append(message)
+        else:
+            turns.append([message])
+    return turns
+
+
+def _shorten_results(turn: list[BaseMessage], room: int) -> list[BaseMessage]:
+    """Shorten a turn's longest tool results until the turn fits in ``room``.
+
+    The longest results are cut to one common length, so short ones stay whole.
+    Only tool results are shortened: a turn whose other text is already larger
+    than ``room`` stays over it.
+
+    Args:
+        turn: The turn's messages. They are not modified.
+        room: The characters available for the turn.
+
+    Returns:
+        The turn, with every shortened result ending in
+        :data:`_SHORTENED_MARK`.
+    """
+    lengths = sorted(len(_message_text(m)) for m in turn if isinstance(m, ToolMessage))
+    available = room - (_total_chars(turn) - sum(lengths))
+    keep = 0
+    for index, length in enumerate(lengths):
+        # The equal share of what the shorter results before this one left over.
+        keep = max(available, 0) // (len(lengths) - index)
+        if length > keep:
+            break
+        available -= length
+
+    shortened: list[BaseMessage] = []
+    for message in turn:
+        text = _message_text(message)
+        if isinstance(message, ToolMessage) and len(text) > keep:
+            head = text[: max(keep - len(_SHORTENED_MARK), 0)]
+            message = message.model_copy(update={"content": head + _SHORTENED_MARK})
+        shortened.append(message)
+    return shortened
+
+
+def _pictures_cost(pictures: int) -> int:
+    """Return the characters that ``pictures`` pictures take from the budget."""
+    return min(pictures, _MAX_COUNTED_PICTURES) * _CHARS_PER_PICTURE
+
+
+def _count_pictures(messages: list[BaseMessage]) -> int:
+    """Return how many pictures the messages hold."""
+    return sum(len(_message_images(message)) for message in messages)
+
+
+def _trim_transcript(messages: list[BaseMessage], char_budget: int) -> _TrimmedTranscript:
+    """Trim a cleaned transcript to ``char_budget``, keeping the subtask and newest turns.
+
+    A tool call at the end that was never executed is removed first, whatever
+    the size (see :func:`_drop_unanswered_call`). Over budget, the first message
+    (the framed subtask; the system prompt is already gone) is always kept, and
+    the turns after it are considered from the newest back. An assistant message
+    and its tool results stay together. A turn that does not fit in the room left
+    is dropped whole, and older ones that do fit are still kept. The newest turn
+    is never dropped: its longest tool results are shortened instead.
+
+    Each of the newest four pictures that stay lowers the budget by a fixed number of
+    characters. The data of a picture never counts as text.
+
+    Args:
+        messages: The worker transcript without system and reminder messages.
         char_budget: The character ceiling for the finalize context.
 
     Returns:
         The trimmed transcript and the counts of what was removed.
     """
+    kept = _drop_unanswered_call(messages)
+    if _total_chars(kept) + _pictures_cost(_count_pictures(kept)) > char_budget:
+        seed = kept[:1]
+        room = char_budget - _total_chars(seed)
+        pictures = 0
+        newest_first: list[list[BaseMessage]] = []
+        for turn in reversed(_split_turns(kept[1:])):
+            with_turn = pictures + _count_pictures(turn)
+            cost = _pictures_cost(with_turn) - _pictures_cost(pictures)
+            size = _total_chars(turn) + cost
+            if size > room:
+                if newest_first:
+                    continue
+                turn = _shorten_results(turn, room - cost)
+                size = _total_chars(turn) + cost
+            newest_first.append(turn)
+            pictures = with_turn
+            room -= size
+        kept = [*seed, *(message for turn in reversed(newest_first) for message in turn)]
     total = _total_chars(messages)
-    if total <= char_budget:
-        return _TrimmedTranscript(
-            messages=list(messages),
-            messages_total=len(messages),
-            messages_dropped=0,
-            chars_total=total,
-            chars_dropped=0,
-            chars_limit=char_budget,
-        )
-    seed = messages[:2]
-    used = _total_chars(seed)
-    tail: list[BaseMessage] = []
-    for message in reversed(messages[2:]):
-        size = len(_message_text(message))
-        if used + size > char_budget:
-            break
-        tail.append(message)
-        used += size
-    tail.reverse()
-    kept = [*seed, *tail]
     return _TrimmedTranscript(
         messages=kept,
         messages_total=len(messages),
         messages_dropped=len(messages) - len(kept),
         chars_total=total,
-        chars_dropped=total - used,
-        chars_limit=char_budget,
+        chars_dropped=total - _total_chars(kept),
+        chars_limit=char_budget - _pictures_cost(_count_pictures(kept)),
     )
 
 
@@ -908,8 +1149,8 @@ def _terminal_turn_state(message: AIMessage) -> DraftState:
 def _draft_state(transcript: Sequence[BaseMessage]) -> DraftState:
     """Derive the draft state from a worker transcript.
 
-    Scans back to the last assistant turn, skipping tool results and wrap-up
-    nudge turns, and classifies it with :func:`_terminal_turn_state`. A
+    Scans back to the last assistant turn, skipping tool results, their pictures
+    and wrap-up nudge turns, and classifies it with :func:`_terminal_turn_state`. A
     transcript with no assistant turn after the seed (a loop whose first call
     failed) is ABSENT.
 
@@ -922,7 +1163,7 @@ def _draft_state(transcript: Sequence[BaseMessage]) -> DraftState:
     for message in reversed(transcript):
         if isinstance(message, AIMessage):
             return _terminal_turn_state(message)
-        if isinstance(message, ToolMessage) or _is_nudge(message):
+        if isinstance(message, ToolMessage) or _is_tool_images(message) or _is_nudge(message):
             continue
         break  # a seed turn: nothing after it was an assistant turn
     return DraftState.ABSENT
@@ -958,6 +1199,7 @@ async def _finalize(
     settings: FinalizeSettings,
     draft_state: DraftState,
     thinking: bool = True,
+    date_line: str = "",
 ) -> tuple[AIMessage, TokenUsage] | None:
     """Run one finalize call: a dedicated toolless consolidation, one transport retry.
 
@@ -982,6 +1224,8 @@ async def _finalize(
             guidance (the salvage retry reuses the same variant).
         thinking: ``False`` on the salvage attempt, so the admission layer sends
             the placed backend's ``thinking_off_kwargs``.
+        date_line: The run's date line, put ahead of the finalize prompt, or
+            ``""`` for none.
 
     Returns:
         The finalize response and its token usage, or ``None`` on total failure.
@@ -989,15 +1233,20 @@ async def _finalize(
     schema = WorkerResult.model_json_schema()
     # Drop wrap-up nudge turns and any SystemMessage (the worker's own seed
     # prompt): finalize supplies its own system prompt at position 0, and vLLM
-    # rejects a second, mid-conversation system message with HTTP 400.
+    # rejects a second, mid-conversation system message with HTTP 400. Pictures
+    # stay: a worker stopped before its draft has not written down what it saw.
     clean = [
         message
         for message in transcript
         if not _is_nudge(message) and not isinstance(message, SystemMessage)
     ]
-    trimmed = _trim_transcript(clean, _FINALIZE_TRANSCRIPT_CHAR_BUDGET)
+    trimmed = _trim_transcript(clean, settings.transcript_max_chars)
     messages: list[BaseMessage] = [
-        SystemMessage(content=_finalize_system_prompt(schema, draft_state)),
+        SystemMessage(
+            content=assemble_system_prompt(
+                _finalize_system_prompt(schema, draft_state), date_line=date_line
+            )
+        ),
         *trimmed.messages,
     ]
     if tracing.is_active():
@@ -1145,6 +1394,7 @@ async def _finalize_with_salvage(
     deadline: float,
     settings: FinalizeSettings,
     draft_state: DraftState,
+    date_line: str = "",
 ) -> _FinalizeFlow | None:
     """Run the finalize flow: attempt 1, classify, at most one thinking-off salvage.
 
@@ -1167,6 +1417,7 @@ async def _finalize_with_salvage(
         deadline: The run's wall-clock deadline.
         settings: The finalize call parameters and salvage switch.
         draft_state: The loop's draft state; both attempts use its prompt variant.
+        date_line: The run's date line, or ``""`` for none.
 
     Returns:
         The flow's resolution, or ``None`` on total transport failure of
@@ -1179,6 +1430,7 @@ async def _finalize_with_salvage(
         settings=settings,
         draft_state=draft_state,
         thinking=True,
+        date_line=date_line,
     )
     if first_response is None:
         _trace_resolution("transport_failure")
@@ -1200,6 +1452,7 @@ async def _finalize_with_salvage(
         settings=settings,
         draft_state=draft_state,
         thinking=False,
+        date_line=date_line,
     )
     if second_response is None:
         # The salvage call itself transport-failed; keep attempt 1's result.
@@ -1225,6 +1478,44 @@ async def _finalize_with_salvage(
     return _FinalizeFlow(result=first.result, forced=True, salvage=salvage)
 
 
+def _accept_draft(
+    transcript: list[BaseMessage], *, draft_state: DraftState, settings: FinalizeSettings
+) -> WorkerResult | None:
+    """Return the loop's draft as the worker's result when it is already valid.
+
+    A finalize call rewrites the whole draft and loses detail, so it only runs
+    when the draft needs it.
+
+    Args:
+        transcript: The worker's loop transcript.
+        draft_state: The loop's draft state; only COMPLETE can be accepted.
+        settings: The finalize settings (the switch and the content floor).
+
+    Returns:
+        The parsed draft when it followed the schema (bare or fenced JSON) and
+        classifies OK, otherwise ``None``, meaning finalize should run.
+    """
+    if not settings.accept_valid_draft or draft_state is not DraftState.COMPLETE:
+        return None
+    result, parse_path = _parse_worker_result_with_path(_last_assistant_text(transcript))
+    if parse_path not in ("strict", "fenced"):
+        return None
+    outcome = classify_finalize(
+        result,
+        reasoning=None,
+        finish_reason=None,
+        floor=settings.content_floor_chars,
+        parse_path=parse_path,
+    )
+    if outcome is not FinalizeOutcome.OK:
+        return None
+    logger.info(
+        "draft accepted",
+        extra={"content_chars": len(result.content.strip()), "parse_path": parse_path},
+    )
+    return result
+
+
 def _derive_status(
     content: str,
     sources: list[Source],
@@ -1232,11 +1523,13 @@ def _derive_status(
     *,
     errored: bool,
     stopped: bool,
+    pictures_opened: bool = False,
 ) -> FindingStatus:
     """Derive a finding's status (restored M2 intent).
 
     Precedence: ``ERRORED`` only when a failure produced no content at all;
-    ``EMPTY`` when there is no content or no sources; ``PARTIAL`` when the worker
+    ``EMPTY`` when there is no content, or when the worker neither read a page nor
+    opened a picture, so that nothing backs the content; ``PARTIAL`` when the worker
     was cut short (budget/deadline/headroom) or flagged uncovered gaps; ``OK``
     otherwise. A budget-stopped worker that read real material and produced content
     is PARTIAL, not ERRORED.
@@ -1248,13 +1541,15 @@ def _derive_status(
         errored: Whether a failure (a raise, or finalize plus salvage) yielded
             nothing.
         stopped: Whether the loop was cut short (budget, deadline, or headroom).
+        pictures_opened: Whether the worker opened a picture, attached or from the
+            web.
 
     Returns:
         The derived :class:`FindingStatus`.
     """
     if errored and not content:
         return FindingStatus.ERRORED
-    if not content or not sources:
+    if not content or not (sources or pictures_opened):
         return FindingStatus.EMPTY
     if stopped or uncovered:
         return FindingStatus.PARTIAL
@@ -1287,23 +1582,29 @@ async def run_worker(
     deadline: float,
     correlation_id: str,
     project_context: str | None = None,
+    date_line: str = "",
+    background: str = "",
     status_writer: StreamWriter | None = None,
     worker_max_llm_calls: int = _DEFAULT_WORKER_MAX_LLM_CALLS,
     user_urls: Sequence[str] = (),
     finalize_settings: FinalizeSettings | None = None,
+    view_image: bool = False,
+    attachments: Mapping[str, str] | None = None,
+    opened: Sequence[str] = (),
 ) -> Finding:
     """Drive one worker end to end and assemble its Finding.
 
-    Seeds an isolated worker state (the static worker instructions plus the
-    per-run golem.md, then the framed subtask; a fresh zeroed budget; empty
-    sources), runs the bounded research loop (phase one), then finalizes (phase
-    two): a dedicated toolless consolidation call, tolerant-parsed into a
-    :class:`WorkerResult`, from which the :class:`Finding` is assembled. Phase two
-    runs only when the loop read at least one page: a worker with no sources has
-    nothing a finding could cite, so it returns a contentless finding (ERRORED
-    when the loop itself failed, EMPTY otherwise) without a finalize call, and the
-    supervisor decides whether to retry or accept the gap. Gathered sources
-    survive on every termination path, and a single worker's failure never
+    Seeds an isolated worker state (the static worker instructions plus the per-run
+    golem.md and date, then the plan's background and the framed subtask; a fresh zeroed
+    budget; empty sources), runs the bounded research loop (phase one), then finalizes
+    (phase two): a complete draft that already follows the schema is accepted as it is,
+    and anything else goes to a dedicated toolless consolidation call, tolerant-parsed
+    into a :class:`WorkerResult`, from which the :class:`Finding` is assembled. Phase two runs
+    only when the loop read at least one page or opened at least one picture: without
+    either nothing backs a finding, so the worker returns a contentless one (ERRORED when
+    the loop itself failed, EMPTY otherwise) without a finalize call, and the supervisor
+    decides whether to retry or accept the gap. A picture is evidence but not a source.
+    Gathered sources survive on every termination path, and a single worker's failure never
     propagates; it is ERRORED only when nothing at all was recovered.
 
     Args:
@@ -1315,6 +1616,9 @@ async def run_worker(
         deadline: The run's wall-clock deadline (loop-clock base).
         correlation_id: The run's correlation id, threaded into worker state.
         project_context: The resolved golem.md content for this run, if any.
+        date_line: The run's date line, sent in the loop and finalize system
+            prompts, or ``""`` for none.
+        background: The plan's background note, or ``""`` for none.
         status_writer: The research graph's status writer, threaded into the
             worker config so worker status reaches the run's stream when nested.
             ``None`` when the worker runs standalone (the injected writer is used).
@@ -1329,6 +1633,13 @@ async def run_worker(
         finalize_settings: The finalize call's parameters and salvage switch
             (``limits.finalize`` in the research config). ``None`` uses the
             config defaults.
+        view_image: Whether the worker graph offers ``view_image``, which adds
+            its line to the worker's instructions and the list of pictures to the
+            pages it reads.
+        attachments: The address of each attached picture the worker may open, by
+            name. Leave it out without ``view_image``.
+        opened: The web addresses opened in earlier rounds, which this worker may
+            open as well.
 
     Returns:
         The assembled :class:`Finding`.
@@ -1350,7 +1661,13 @@ async def run_worker(
                     SpanAttributes.INPUT_MIME_TYPE: tracing.JSON_MIME_TYPE,
                 }
             )
-        token = activate(user_urls)
+        token = activate(
+            user_urls,
+            number_sources=True,
+            view_image=view_image,
+            attachments=attachments,
+            opened=opened,
+        )
         try:
             finding = await _run_worker_inner(
                 subtask,
@@ -1360,15 +1677,30 @@ async def run_worker(
                 deadline=deadline,
                 correlation_id=correlation_id,
                 project_context=project_context,
+                date_line=date_line,
+                background=background,
                 status_writer=status_writer,
                 worker_max_llm_calls=worker_max_llm_calls,
                 finalize_settings=finalize_settings or FinalizeSettings(),
+                view_image=view_image,
+                attached=tuple(attachments or ()),
+            )
+            # Here rather than where a finding is built, so that every way a
+            # worker can end carries what it tried.
+            finding = finding.model_copy(
+                update={"pages": _attempts("page"), "pictures": _attempts("picture")}
             )
         finally:
             deactivate(token)
         if sp is not None:
+            refs, refs_unknown = count_source_refs(finding)
+            pictures_opened = sum(picture.opened for picture in finding.pictures)
             tracing.set_attributes(
                 {
+                    "golem.finding.refs": refs,
+                    "golem.finding.refs_unknown": refs_unknown,
+                    "golem.finding.pictures.opened": pictures_opened,
+                    "golem.finding.pictures.failed": len(finding.pictures) - pictures_opened,
                     SpanAttributes.OUTPUT_VALUE: finding.content,
                     "golem.finding.status": finding.status.value,
                     "golem.finding.sources": len(finding.sources),
@@ -1376,6 +1708,14 @@ async def run_worker(
                 }
             )
         return finding
+
+
+def _attempts(kind: AttemptKind) -> list[AttemptedAddress]:
+    """Return what the current run tried to open, as a finding carries it."""
+    return [
+        AttemptedAddress(url=attempt.url, opened=attempt.opened, final_url=attempt.final_url)
+        for attempt in attempted(kind)
+    ]
 
 
 async def _run_worker_inner(
@@ -1387,9 +1727,13 @@ async def _run_worker_inner(
     deadline: float,
     correlation_id: str,
     project_context: str | None,
+    date_line: str,
+    background: str,
     status_writer: StreamWriter | None,
     worker_max_llm_calls: int,
     finalize_settings: FinalizeSettings,
+    view_image: bool,
+    attached: Sequence[str],
 ) -> Finding:
     """Drive the worker loop and finalize, inside an active provenance registry.
 
@@ -1404,22 +1748,32 @@ async def _run_worker_inner(
         deadline: The run's wall-clock deadline.
         correlation_id: The run's correlation id.
         project_context: The resolved golem.md content for this run, if any.
+        date_line: The run's date line, sent in the loop and finalize system
+            prompts, or ``""`` for none.
+        background: The plan's background note, or ``""`` for none.
         status_writer: The research graph's status writer, or ``None``.
         worker_max_llm_calls: The worker's own LLM-call budget.
         finalize_settings: The finalize call's parameters and salvage switch.
+        view_image: Whether the worker graph offers ``view_image``.
+        attached: The names of the attached pictures the worker may open.
 
     Returns:
         The assembled :class:`Finding`.
     """
-    system_prompt = assemble_system_prompt(WORKER_SYSTEM_PROMPT, project_context)
+    system_prompt = assemble_system_prompt(
+        worker_system_prompt(view_image=view_image, pictures=attached),
+        project_context,
+        date_line,
+    )
     messages: list[BaseMessage] = [
         SystemMessage(content=system_prompt),
-        HumanMessage(content=_frame_subtask(subtask)),
+        HumanMessage(content=_frame_subtask(subtask, background)),
     ]
     initial_state: AgentState = {
         "messages": messages,
         "status_updates": [],
         "correlation_id": correlation_id,
+        "date_line": date_line,
         "budget_usage": {"llm_calls": 0, "tool_calls": 0, "total_tokens": 0},
         "sources": [],
     }
@@ -1459,10 +1813,21 @@ async def _run_worker_inner(
     # because the loop contains its own failures (ainvoke returns state).
     sources: list[Source] = list(final_state.get("sources", []))
     transcript: list[BaseMessage] = list(final_state["messages"])
+    pictures_opened = any(attempt.opened for attempt in attempted("picture"))
+    evidence = bool(sources) or pictures_opened
     loop_error = bool(final_state.get("loop_error", False))
     usage: BudgetUsage = final_state["budget_usage"]
     # Derived once, before the guard, so the skipped event can record it too.
     draft_state = _draft_state(transcript)
+    accepted = (
+        _accept_draft(transcript, draft_state=draft_state, settings=finalize_settings)
+        if evidence
+        else None
+    )
+    if not evidence:
+        finalize_path = "no_sources"
+    else:
+        finalize_path = "ran" if accepted is None else "draft_accepted"
     # The current span here is research.worker (finalize has not opened yet).
     tracing.set_attributes(
         {
@@ -1471,19 +1836,20 @@ async def _run_worker_inner(
             "golem.worker.budget.llm_calls": usage["llm_calls"],
             "golem.worker.budget.tool_calls": usage["tool_calls"],
             "golem.worker.budget.total_tokens": usage["total_tokens"],
-            "golem.worker.finalize.skipped": not sources,
+            "golem.worker.finalize.skipped": not evidence,
+            "golem.worker.finalize.path": finalize_path,
         }
     )
 
-    if not sources:
-        # No page was read, so nothing a finding said could be cited: do not
-        # call finalize at all. Zero sources is a normal outcome (searches that
+    if not evidence:
+        # No page was read and no picture opened, so nothing backs what a finding
+        # would say: do not call finalize at all. That is a normal outcome (searches that
         # failed, a budget hit before the first fetch, a model that answered from
         # memory), and the single status derivation still decides the label:
         # ERRORED when the loop itself failed, EMPTY otherwise. The transcript's
         # ToolMessage count is logged as tool_attempts because it includes soft
         # failures, which budget_usage["tool_calls"] also counts; only
-        # ``sources`` tracks successful reads.
+        # ``evidence`` tracks successful ones.
         status = _derive_status("", [], [], errored=loop_error, stopped=True)
         logger.info(
             "finalize skipped",
@@ -1514,15 +1880,21 @@ async def _run_worker_inner(
     # loop was cut short -> PARTIAL, not OK.
     natural_end = draft_state is DraftState.COMPLETE
 
-    await emitter.emit("synthesizing", "Writing up findings")
-    with tracing.span("worker.finalize", kind=tracing.CHAIN):
-        flow = await _finalize_with_salvage(
-            transcript,
-            admission=admission,
-            deadline=deadline,
-            settings=finalize_settings,
-            draft_state=draft_state,
-        )
+    flow: _FinalizeFlow | None
+    if accepted is not None:
+        # Same result as a finalize call whose first attempt was OK.
+        flow = _FinalizeFlow(result=accepted, forced=False, salvage=None)
+    else:
+        await emitter.emit("synthesizing", "Writing up findings")
+        with tracing.span("worker.finalize", kind=tracing.CHAIN):
+            flow = await _finalize_with_salvage(
+                transcript,
+                admission=admission,
+                deadline=deadline,
+                settings=finalize_settings,
+                draft_state=draft_state,
+                date_line=date_line,
+            )
     tracing.set_attributes(
         {
             "golem.worker.finalize.forced": flow.forced if flow is not None else False,
@@ -1560,6 +1932,7 @@ async def _run_worker_inner(
         # A non-OK finalize outcome caps the finding at PARTIAL, the same way a
         # cut-short loop does; the EMPTY/ERRORED floors still apply.
         stopped=(not natural_end) or forced,
+        pictures_opened=pictures_opened,
     )
     if flow is not None and flow.salvage is not None:
         from_outcome, to_outcome = flow.salvage

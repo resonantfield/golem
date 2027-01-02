@@ -37,7 +37,7 @@ from golem.exceptions import (
 from golem.health.models import HealthReason
 from golem.health.monitor import HealthMonitor
 from golem.health.probes import BackendState
-from golem.llm.models import TokenUsage, ToolSchema
+from golem.llm.models import ThinkingBudget, TokenUsage, ToolSchema
 from golem.llm.router import ModelRouter
 
 logger = logging.getLogger(__name__)
@@ -196,6 +196,8 @@ class AdmissionRouter:
         top_k: int | None = None,
         presence_penalty: float | None = None,
         thinking: bool = True,
+        thinking_budget: ThinkingBudget | None = None,
+        keep_thinking: bool = False,
     ) -> tuple[AIMessage, TokenUsage]:
         """Run one LLM call for a role through placement, admission, and failover.
 
@@ -228,6 +230,13 @@ class AdmissionRouter:
                 (an empty dict sends nothing). Resolved here, after placement
                 and failover, because only the admission layer knows which
                 backend serves the call.
+            thinking_budget: Optional cap on the call's thinking, forwarded to
+                the client, which sends it only when the placed backend
+                declares ``supports_thinking_budget``.
+            keep_thinking: Whether to send the thinking the assistant messages
+                hold back to the model. The placed backend's client decides: it
+                knows the field name its server uses and the backend's
+                ``keep_thinking`` setting.
 
         Returns:
             Tuple of ``(AIMessage, TokenUsage)`` from the chosen backend. The
@@ -313,6 +322,8 @@ class AdmissionRouter:
                         top_k=top_k,
                         presence_penalty=presence_penalty,
                         chat_template_kwargs=thinking_off_kwargs,
+                        thinking_budget=thinking_budget,
+                        keep_thinking=keep_thinking,
                     )
                     ai_message.response_metadata["backend"] = name
                     ai_message.response_metadata["thinking_off_sent"] = (

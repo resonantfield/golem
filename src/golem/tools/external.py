@@ -122,9 +122,10 @@ class ExternalTool[ArgsT: BaseModel](BaseTool[ArgsT], ABC):
 
         The permit bounds this tool's total outbound concurrency at
         :attr:`max_concurrency` (see the attribute docstring for why the instance
-        scope is the right one). It is taken before the availability check
-        because :meth:`_ensure_available` issues its own outbound re-probe, so
-        every outbound call this tool makes is covered. A caller that waits
+        scope is the right one), unless :meth:`_permits` names another pool. It is
+        taken before the availability check because :meth:`_ensure_available`
+        issues its own outbound re-probe, so every outbound call this tool makes
+        is covered. A caller that waits
         longer than :attr:`acquire_timeout` gets a failed result and takes no
         permit; every other exit path releases in the ``finally``.
 
@@ -144,20 +145,22 @@ class ExternalTool[ArgsT: BaseModel](BaseTool[ArgsT], ABC):
             sources, the soft unavailable message, a typed failure, or the
             at-capacity failure when no permit became available in time.
         """
+        self._on_call(args)
         # Acquire sits outside the try/finally on purpose: a timed-out acquire
         # took no permit, so releasing it would corrupt the count. Timing out the
         # wait alone (rather than `async with self._gate` inside the timeout)
         # keeps a cancellation from reaching the tool body.
+        permits, limit = self._permits(args)
         try:
             async with asyncio.timeout(self.acquire_timeout):
-                await self._gate.acquire()
+                await permits.acquire()
         except TimeoutError:
             return ToolResult(
                 success=False,
                 data="",
                 error=(
                     f"{self.metadata.name} is at capacity "
-                    f"({self.max_concurrency} concurrent calls); "
+                    f"({limit} concurrent calls); "
                     f"timed out after {self.acquire_timeout}s waiting for a slot"
                 ),
             )
@@ -172,7 +175,7 @@ class ExternalTool[ArgsT: BaseModel](BaseTool[ArgsT], ABC):
                 return ToolResult(success=False, data="", error=exc.message)
             return ToolResult(success=True, data=text, sources=sources)
         finally:
-            self._gate.release()
+            permits.release()
 
     @abstractmethod
     async def _execute(self, args: ArgsT) -> tuple[str, list[Source]]:
@@ -218,6 +221,30 @@ class ExternalTool[ArgsT: BaseModel](BaseTool[ArgsT], ABC):
     def _unavailable_message(self) -> str:
         """Return the soft message shown when the service is unavailable."""
         return f"{self.name} is currently unavailable ({self._reason_phrase()})."
+
+    def _on_call(self, args: ArgsT) -> None:  # noqa: B027 -- an optional hook, not abstract
+        """Note a call before its permit and the availability gate.
+
+        For a tool that must know of every call, also one that never reaches
+        :meth:`_execute`. Does nothing by default.
+
+        Args:
+            args: Validated tool arguments.
+        """
+
+    def _permits(self, args: ArgsT) -> tuple[asyncio.Semaphore, int]:
+        """Return the permits a call must take from, and how many there are.
+
+        A subclass whose calls do not all share one upstream limit overrides
+        this; every other tool has the single :attr:`max_concurrency` pool.
+
+        Args:
+            args: Validated tool arguments.
+
+        Returns:
+            The semaphore to acquire and its size, for the at-capacity message.
+        """
+        return self._gate, self.max_concurrency
 
     def _reason_phrase(self) -> str:
         """Return a short human phrase for the current health reason."""

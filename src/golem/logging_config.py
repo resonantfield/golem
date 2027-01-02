@@ -165,5 +165,7 @@ def configure_logging(
     # at WARNING level (e.g. "missing link attribute: <footnote text>"). Pin the
     # extraction logger tree to ERROR so page content never reaches golem's logs
     # via this path, independent of log_level.
-    for extraction_noisy in ("trafilatura", "htmldate", "justext", "courlan"):
+    # Pillow (view_image) is pinned for the same reason: at DEBUG it logs every
+    # metadata tag of a picture with its value.
+    for extraction_noisy in ("trafilatura", "htmldate", "justext", "courlan", "PIL"):
         logging.getLogger(extraction_noisy).setLevel(logging.ERROR)

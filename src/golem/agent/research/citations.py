@@ -9,6 +9,8 @@ graph so they can be unit-tested in isolation:
 - :func:`build_numbered_sources` builds the numbered set from the findings.
 - :func:`cited_numbers` / :func:`find_invalid_citations` read the ``[n]`` markers
   back out of a report and check them against the set (the integrity guard).
+- :func:`apply_source_numbers` turns the ``[S#]`` numbers a worker put on its
+  claims into the numbers of that set; :func:`count_source_refs` counts them.
 - :func:`split_used_referenced` splits the set into the sources the report
   actually cited (used) and the rest it gathered but did not cite (referenced).
   Only the cited half is rendered (the whole set when nothing was cited); the
@@ -16,6 +18,12 @@ graph so they can be unit-tested in isolation:
 - :func:`strip_invalid_citations` removes any dangling marker the model still
   emitted after the one allowed repair, so the report never ships a citation that
   points nowhere.
+- :func:`strip_bare_citations` removes every marker from a text that has no
+  numbered source list, leaving links whose text is a number alone.
+- :func:`strip_gaps_markers` removes ``[Gaps]``, the gaps list cited as if it were
+  a source.
+- :func:`length_without_citations` measures a report's text without its markers, so
+  a repaired report can be compared with the original.
 - :func:`render_sources_section` renders the appended sources section.
 """
 
@@ -34,6 +42,28 @@ _CITATION_RE = re.compile(r"\[(\d+)\]")
 # Strips a dangling marker together with one optional leading space, so removing
 # an invalid ``[5]`` does not leave a double space behind.
 _DANGLING_RE = re.compile(r" ?\[(\d+)\]")
+
+# A numbered link, ``[1](`` or ``[[1]](`` (group 1, kept), or a bare marker with
+# one optional leading space. The link alternative comes first so it wins.
+_LINK_OR_MARKER_RE = re.compile(r"( ?\[(?:\d+|\[\d+\])\]\()| ?\[(?:\d+|\[\d+\])\]")
+
+# The gaps list cited like a source, with one optional leading space. A link with
+# that text is not a marker.
+_GAPS_RE = re.compile(r" ?\[gaps\](?!\()", re.IGNORECASE)
+
+# A worker's source marker with one optional leading space. Group 1 is a clean
+# one, ``[S3]`` or a list such as ``[S1, S3]``. Group 2 is any other bracket of at
+# most 200 characters on one line that starts like one, such as
+# ``[S20/S8-cited]``; the text of a link is not a marker.
+_SOURCE_REF_RE = re.compile(
+    r" ?\[(?:(S\d+(?:\s*[,;]\s*S\d+)*)\]|(S\d[^\[\]\n]{0,196})\](?!\(https?://))"
+)
+
+# One source number inside a marker. ``S8-cited`` and ``S25b`` are not numbers.
+_REF_RE = re.compile(r"(?<![^\W_])S(\d+)(?![^\W_]|-)")
+
+# What may stand between the numbers of a marker without counting as dropped text.
+_REF_SEPARATORS = re.compile(r"[\s,;/&]+")
 
 
 class NumberedSource(BaseModel):
@@ -81,6 +111,77 @@ def build_numbered_sources(findings: list[Finding]) -> list[NumberedSource]:
             if key not in seen:
                 seen[key] = NumberedSource(number=len(seen) + 1, source=source)
     return list(seen.values())
+
+
+def _marker_refs(match: re.Match[str]) -> tuple[list[int], bool]:
+    """Read one worker marker.
+
+    Args:
+        match: A :data:`_SOURCE_REF_RE` match.
+
+    Returns:
+        The source numbers inside, ``[S1, S3]`` as ``[1, 3]``, and whether the
+        marker holds any other text.
+    """
+    marker = match.group(1) or match.group(2)
+    rest = _REF_SEPARATORS.sub("", _REF_RE.sub("", marker))
+    return [int(number) for number in _REF_RE.findall(marker)], bool(rest)
+
+
+def apply_source_numbers(text: str, finding: Finding, numbered: list[NumberedSource]) -> str:
+    """Replace a worker's ``[S#]`` markers with the numbers of the citable set.
+
+    Every worker numbers its own pages from 1, so a marker only means something
+    together with its finding. Bare ``[n]`` markers are removed first: they were
+    copied from page text and would look like real citations.
+
+    Args:
+        text: The finding's content or one of its other texts.
+        finding: The finding the text belongs to, whose sources the markers
+            refer to. It is not modified.
+        numbered: The numbered source set.
+
+    Returns:
+        The text with ``[S1, S3]`` written as, for example, ``[4][7]``. A number
+        the finding does not have is dropped, and so is any other text in the
+        marker. A marker left empty by that is removed together with one leading
+        space.
+    """
+    by_url = {normalize_url(str(ns.source.url)): ns.number for ns in numbered}
+    by_ref = {
+        source.ref: by_url.get(normalize_url(str(source.url)))
+        for source in finding.sources
+        if source.ref is not None
+    }
+
+    def _replace(match: re.Match[str]) -> str:
+        numbers = [by_ref.get(ref) for ref in _marker_refs(match)[0]]
+        cited = "".join(f"[{number}]" for number in numbers if number is not None)
+        if not cited:
+            return ""
+        return f" {cited}" if match.group().startswith(" ") else cited
+
+    return _SOURCE_REF_RE.sub(_replace, strip_bare_citations(text))
+
+
+def count_source_refs(finding: Finding) -> tuple[int, int]:
+    """Count the source numbers a worker put on its claims.
+
+    Args:
+        finding: The finding to read.
+
+    Returns:
+        A ``(total, unknown)`` pair: every number in the content's markers,
+        repeats included, and the markers from which something was dropped, a
+        number that matches none of its sources or any other text.
+    """
+    known = {source.ref for source in finding.sources}
+    total = unknown = 0
+    for match in _SOURCE_REF_RE.finditer(finding.content):
+        refs, other_text = _marker_refs(match)
+        total += len(refs)
+        unknown += other_text or any(ref not in known for ref in refs)
+    return total, unknown
 
 
 def cited_numbers(report: str) -> set[int]:
@@ -148,6 +249,50 @@ def strip_invalid_citations(report: str, valid: set[int]) -> str:
     return _DANGLING_RE.sub(_replace, report)
 
 
+def strip_bare_citations(text: str) -> str:
+    """Remove every ``[n]`` marker, but leave numbered links alone.
+
+    For a text with no numbered source list under it, where a bare marker points
+    at nothing while ``[1](https://...)`` and ``[[1]](https://...)`` still work.
+
+    Args:
+        text: The text to clean.
+
+    Returns:
+        The text without bare markers, each removed together with one optional
+        leading space.
+    """
+    return _LINK_OR_MARKER_RE.sub(lambda match: match.group(1) or "", text)
+
+
+def strip_gaps_markers(report: str) -> str:
+    """Remove every ``[Gaps]`` marker, in any letter case.
+
+    The model sometimes cites the gaps list of its prompt as if it were a source.
+
+    Args:
+        report: The report text to clean.
+
+    Returns:
+        The report without those markers, each removed together with one optional
+        leading space.
+    """
+    return _GAPS_RE.sub("", report)
+
+
+def length_without_citations(report: str) -> int:
+    """Return the report's length without citation markers or outer whitespace.
+
+    Args:
+        report: The report text.
+
+    Returns:
+        The number of characters left once every ``[n]`` marker (each with one
+        optional leading space) and the surrounding whitespace are removed.
+    """
+    return len(_DANGLING_RE.sub("", report).strip())
+
+
 def _render_entry(numbered_source: NumberedSource) -> str:
     """Render one numbered source as ``[n] Title - url`` (title optional)."""
     title = numbered_source.source.title
@@ -165,8 +310,7 @@ def render_sources_section(sources: list[NumberedSource]) -> str:
     grounded a claim, which made an error page indistinguishable from a real
     reference. Synthesis passes the cited set, or the whole numbered set when no
     citation survived (the model cited none, or the integrity guard stripped the
-    last marker); the modelless fallback, which emits no citation markers at all,
-    passes everything it gathered.
+    last marker); the modelless fallback passes everything it gathered.
 
     Args:
         sources: The numbered sources to list.

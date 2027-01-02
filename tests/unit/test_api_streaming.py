@@ -60,38 +60,28 @@ def test_format_status_event_is_sse_line() -> None:
     assert chunk.endswith("\n\n")
 
 
-def test_format_status_event_non_thinking_uses_agent_name() -> None:
-    event = _make_event(event_type="tool_call", summary="Calling calc")
-    chunk = format_status_event(event)
+def _status_text(chunk: str) -> str:
+    """Return a status chunk's text, checking that it is reasoning text only."""
     payload = json.loads(chunk.removeprefix("data: ").strip())
-    content = payload["choices"][0]["delta"]["content"]
-    assert "**[golem]**" in content
-    assert "Calling calc" in content
+    [choice] = payload["choices"]
+    assert list(choice["delta"]) == ["reasoning_content"]
+    text: str = choice["delta"]["reasoning_content"]
+    return text
 
 
-def test_format_status_event_thinking_uses_italic() -> None:
-    event = _make_event(event_type="thinking", summary="Pondering")
-    chunk = format_status_event(event)
-    payload = json.loads(chunk.removeprefix("data: ").strip())
-    content = payload["choices"][0]["delta"]["content"]
-    assert "*[thinking]*" in content
-    assert "Pondering" in content
-
-
-def test_format_status_event_thinking_no_agent_name() -> None:
-    event = _make_event(event_type="thinking", summary="Deep thoughts")
-    chunk = format_status_event(event)
-    payload = json.loads(chunk.removeprefix("data: ").strip())
-    content = payload["choices"][0]["delta"]["content"]
-    assert "**[golem]**" not in content
-
-
-def test_format_status_event_tool_result_uses_blockquote() -> None:
+def test_format_status_event_names_the_agent() -> None:
     event = _make_event(event_type="tool_result", summary="Result: 42")
-    chunk = format_status_event(event)
-    payload = json.loads(chunk.removeprefix("data: ").strip())
-    content = payload["choices"][0]["delta"]["content"]
-    assert content.startswith(">")
+    assert _status_text(format_status_event(event)) == "**[golem]** Result: 42\n\n"
+
+
+def test_format_status_event_thinking_is_italic_without_an_agent() -> None:
+    event = _make_event(event_type="thinking", summary="Pondering")
+    assert _status_text(format_status_event(event)) == "*[thinking]* Pondering\n\n"
+
+
+def test_a_rule_in_a_status_summary_is_left_alone() -> None:
+    event = _make_event(event_type="thinking", summary="a\n\n---\n\nb")
+    assert _status_text(format_status_event(event)) == "*[thinking]* a\n\n---\n\nb\n\n"
 
 
 # ---------------------------------------------------------------------------
@@ -147,9 +137,9 @@ def test_status_line_escapes_think_tag() -> None:
     """The exact run 12 value: a thinking summary of ``<think>`` must not reach the
     client as a raw tag, or Open WebUI opens a reasoning block that swallows the
     rest of the stream, final report included."""
-    content = _decoded_content(format_status_event(_make_event("thinking", "<think>")))
+    content = _status_text(format_status_event(_make_event("thinking", "<think>")))
 
-    assert content.startswith("> *[thinking]* ")
+    assert content.startswith("*[thinking]* ")
     assert "&lt;think&gt;" in content
     assert "<think>" not in content
 
@@ -158,20 +148,18 @@ def test_status_line_escapes_angle_brackets_in_tool_args() -> None:
     """Only ``<`` and ``>`` are escaped; ``&`` and quotes stay, so a URL with a
     query string in the model's tool arguments survives intact."""
     summary = 'web_search({"query": "a < b > c", "url": "https://x.org/?a=1&b=2"})'
-    content = _decoded_content(format_status_event(_make_event("tool_call", summary)))
+    content = _status_text(format_status_event(_make_event("tool_call", summary)))
 
     assert "a &lt; b &gt; c" in content
     assert "https://x.org/?a=1&b=2" in content
     assert '"query"' in content
-    # The only angle bracket left is the blockquote marker that opens the line.
-    assert content.startswith("> ")
     assert "<" not in content
-    assert ">" not in content[len("> ") :]
+    assert ">" not in content
 
 
 @pytest.mark.parametrize("event_type", get_args(EventType))
 def test_status_line_escapes_all_event_types(event_type: str) -> None:
-    content = _decoded_content(format_status_event(_make_event(event_type, "<x>")))
+    content = _status_text(format_status_event(_make_event(event_type, "<x>")))
 
     assert "&lt;x&gt;" in content
     assert "<x>" not in content
@@ -188,7 +176,7 @@ def test_status_line_escapes_agent_name() -> None:
         summary="web_search({})",
         correlation_id="test-id",
     )
-    content = _decoded_content(format_status_event(event))
+    content = _status_text(format_status_event(event))
 
     assert "**[Researcher:&lt;think&gt;]**" in content
     assert "<think>" not in content

@@ -20,10 +20,15 @@ from opentelemetry.semconv.attributes.http_attributes import HTTP_RESPONSE_STATU
 
 from golem import tracing
 from golem.config import BackendConfig
-from golem.exceptions import LLMClientError, LLMStallError, LLMTimeoutError
+from golem.exceptions import (
+    LLMClientError,
+    LLMIncompleteStreamError,
+    LLMStallError,
+    LLMTimeoutError,
+)
 from golem.health.checkable import probe_http_health
 from golem.health.models import HealthReason, HealthState, HealthStatus
-from golem.llm.models import TokenUsage, ToolSchema
+from golem.llm.models import ThinkingBudget, TokenUsage, ToolSchema
 from golem.llm.usage import record_usage
 from golem.tracing import AttributeValue, SpanAttributes
 from golem.tracing import attributes as attr
@@ -37,6 +42,10 @@ _HEALTH_TIMEOUT: float = 5.0
 _ERROR_BODY_CHARS: int = 500
 
 logger = logging.getLogger(__name__)
+
+# What stands in a request in place of an image that is not sent.
+_OLDER_IMAGE = "[image no longer shown]"
+_UNSEEN_IMAGE = "[image not shown: this model cannot see images]"
 
 # Matches <think>...</think> blocks produced by deepseek reasoning format.
 _THINK_RE = re.compile(r"<think>(.*?)</think>", re.DOTALL)
@@ -76,6 +85,9 @@ class LLMClient:
         resolved_timeout = timeout if timeout is not None else config.llm_request_timeout_seconds
         self._http = httpx.AsyncClient(timeout=httpx.Timeout(resolved_timeout))
         self._health = HealthStatus()  # UNKNOWN until first probe
+        # The name of the thinking field in this server's last reply that had one.
+        # Kept thinking is sent back under the same name.
+        self._reasoning_field = "reasoning_content"
 
     @property
     def name(self) -> str:
@@ -119,15 +131,18 @@ class LLMClient:
     # Internal helpers
     # ------------------------------------------------------------------
 
-    def _message_to_dict(self, msg: BaseMessage) -> _JsonDict:
+    def _message_to_dict(self, msg: BaseMessage, *, keep_thinking: bool = False) -> _JsonDict:
         """Convert a langchain-core message to an OpenAI-format dict.
 
         langchain-core content format is compatible with the OpenAI wire format
         (both accept ``str`` or a list of content blocks), so it is passed through
-        unchanged for text and vision messages.
+        unchanged for text and vision messages. :meth:`_limit_images` then
+        applies the backend's image limit.
 
         Args:
             msg: A langchain-core BaseMessage subclass.
+            keep_thinking: Whether an assistant message that holds thinking
+                carries it, unchanged, in a field of its own.
 
         Returns:
             Dict with at minimum ``role`` and ``content`` keys.
@@ -163,10 +178,44 @@ class LLMClient:
                     }
                     for tc in msg.tool_calls
                 ]
+            if keep_thinking:
+                thinking = str(msg.additional_kwargs.get("reasoning_content") or "")
+                if thinking.strip():
+                    d[self._reasoning_field] = thinking
             return d
 
         # Fallback for any other BaseMessage subtype.
         return {"role": "user", "content": str(msg.content)}
+
+    def _limit_images(self, messages: list[_JsonDict]) -> list[_JsonDict]:
+        """Keep the images this backend accepts and replace the others by a text.
+
+        Args:
+            messages: The converted messages. They are not modified: their
+                content lists are the conversation's own.
+
+        Returns:
+            The messages with at most ``max_images_per_request`` images, the
+            newest ones, or with none when the backend has no ``vision``.
+        """
+        vision = self._config.vision
+        room = self._config.max_images_per_request if vision else 0
+        replacement = {"type": "text", "text": _OLDER_IMAGE if vision else _UNSEEN_IMAGE}
+        newest_first: list[_JsonDict] = []
+        for message in reversed(messages):
+            content = message["content"]
+            if isinstance(content, list):
+                parts: list[Any] = []
+                for part in reversed(content):
+                    if isinstance(part, dict) and part.get("type") == "image_url":
+                        if room == 0:
+                            part = replacement
+                        else:
+                            room -= 1
+                    parts.append(part)
+                message = {**message, "content": parts[::-1]}
+            newest_first.append(message)
+        return newest_first[::-1]
 
     def _build_payload(
         self,
@@ -181,6 +230,8 @@ class LLMClient:
         top_k: int | None = None,
         presence_penalty: float | None = None,
         chat_template_kwargs: dict[str, bool | int | str] | None = None,
+        thinking_budget: ThinkingBudget | None = None,
+        keep_thinking: bool = False,
     ) -> _JsonDict:
         """Assemble the OpenAI-compatible chat completion request body.
 
@@ -198,13 +249,24 @@ class LLMClient:
             presence_penalty: Optional presence penalty; serialized only when set.
             chat_template_kwargs: Optional chat-template switches (e.g. a
                 backend's thinking-off kwargs); serialized only when set.
+            thinking_budget: Optional cap on the call's thinking; serialized as
+                llama.cpp's ``reasoning_budget_tokens`` and
+                ``reasoning_budget_message`` only when this backend declares
+                ``supports_thinking_budget``.
+            keep_thinking: Whether to send the thinking the assistant messages
+                hold. It is left out when this backend's ``keep_thinking`` is off
+                or the call switches thinking off.
 
         Returns:
             Dict ready for JSON encoding.
         """
+        # Only the thinking-off switch sets chat_template_kwargs.
+        keep = keep_thinking and self._config.keep_thinking and chat_template_kwargs is None
         payload: _JsonDict = {
             "model": self._config.model_name,
-            "messages": [self._message_to_dict(m) for m in messages],
+            "messages": self._limit_images(
+                [self._message_to_dict(m, keep_thinking=keep) for m in messages]
+            ),
             "temperature": temperature,
             "stream": stream,
         }
@@ -222,6 +284,9 @@ class LLMClient:
             payload["tools"] = [t.model_dump() for t in tools]
         if structured_output is not None and self._config.supports_structured_output:
             payload["structured_outputs"] = {"json": structured_output}
+        if thinking_budget is not None and self._config.supports_thinking_budget:
+            payload["reasoning_budget_tokens"] = thinking_budget.tokens
+            payload["reasoning_budget_message"] = thinking_budget.message
         return payload
 
     def _extract_reasoning(self, content: str) -> tuple[str, str | None]:
@@ -278,6 +343,7 @@ class LLMClient:
         Either or both may be present: a deepseek stream splits reasoning into a
         separate channel, while a stray or inline ``<think>`` block is stripped
         from content. Non-empty parts are joined; ``None`` means no reasoning.
+        The server's part is not changed, because it may be sent back.
 
         Args:
             server: Reasoning the server delivered as a separate field/channel.
@@ -286,7 +352,7 @@ class LLMClient:
         Returns:
             The combined reasoning text, or ``None`` when neither part has content.
         """
-        parts = [part.strip() for part in (server, inline) if part and part.strip()]
+        parts = [part for part in (server, inline) if part and part.strip()]
         return "\n".join(parts) if parts else None
 
     def _request_span_attributes(
@@ -303,6 +369,13 @@ class LLMClient:
         Returns:
             The request attributes.
         """
+        # Counts only: the span of the step that produced a thought holds its text.
+        thinking_sent = [
+            len(message[field])
+            for message in payload["messages"]
+            for field in ("reasoning", "reasoning_content")
+            if field in message
+        ]
         out: dict[str, AttributeValue | None] = {
             SpanAttributes.LLM_MODEL_NAME: payload["model"],
             SpanAttributes.LLM_INVOCATION_PARAMETERS: attr.invocation_parameters(payload),
@@ -311,6 +384,8 @@ class LLMClient:
             "golem.llm.streaming": streaming,
             "golem.llm.thinking": "off" if "chat_template_kwargs" in payload else "default",
             "golem.llm.structured_output": "structured_outputs" in payload,
+            "golem.llm.thinking_sent.messages": len(thinking_sent),
+            "golem.llm.thinking_sent.chars": sum(thinking_sent),
         }
         out.update(
             attr.openai_messages_attributes(SpanAttributes.LLM_INPUT_MESSAGES, payload["messages"])
@@ -386,6 +461,8 @@ class LLMClient:
         server_reasoning = message.get("reasoning") or message.get("reasoning_content")
         if wire_reasoning_key is None and server_reasoning is not None:
             wire_reasoning_key = "reasoning" if message.get("reasoning") else "reasoning_content"
+        if wire_reasoning_key is not None:
+            self._reasoning_field = wire_reasoning_key
 
         additional_kwargs: _JsonDict = {}
         # Only the inline strip is gated: `reasoning_format` governs how to read
@@ -491,6 +568,8 @@ class LLMClient:
         top_k: int | None = None,
         presence_penalty: float | None = None,
         chat_template_kwargs: dict[str, bool | int | str] | None = None,
+        thinking_budget: ThinkingBudget | None = None,
+        keep_thinking: bool = False,
     ) -> tuple[AIMessage, TokenUsage]:
         """Send a chat completion request and return the full response.
 
@@ -519,6 +598,11 @@ class LLMClient:
             presence_penalty: Optional presence penalty; sent only when set.
             chat_template_kwargs: Optional chat-template switches (e.g. this
                 backend's thinking-off kwargs); sent only when set.
+            thinking_budget: Optional cap on the call's thinking; sent only
+                when this backend declares ``supports_thinking_budget``.
+            keep_thinking: Whether to send the thinking the assistant messages
+                hold back to the model, unless this backend's ``keep_thinking``
+                is off or ``chat_template_kwargs`` is set.
 
         Returns:
             Tuple of ``(AIMessage, TokenUsage)``.
@@ -526,7 +610,10 @@ class LLMClient:
         Raises:
             LLMTimeoutError: If the request exceeds the configured timeout.
             LLMStallError: If a streamed call goes silent past the stall timeout.
-            LLMClientError: If the server returns an HTTP error.
+            LLMIncompleteStreamError: If a streamed call ends with neither a
+                finish reason nor ``[DONE]``.
+            LLMClientError: If the server returns an HTTP error, or reports an
+                error inside a stream.
             httpx.RequestError: If the connection to the backend fails.
                 Transport errors other than timeouts are not wrapped; the
                 admission layer catches them to fail over.
@@ -543,6 +630,8 @@ class LLMClient:
                 top_k=top_k,
                 presence_penalty=presence_penalty,
                 chat_template_kwargs=chat_template_kwargs,
+                thinking_budget=thinking_budget,
+                keep_thinking=keep_thinking,
             )
 
         url = f"{self._config.url}/chat/completions"
@@ -556,6 +645,8 @@ class LLMClient:
             top_k=top_k,
             presence_penalty=presence_penalty,
             chat_template_kwargs=chat_template_kwargs,
+            thinking_budget=thinking_budget,
+            keep_thinking=keep_thinking,
         )
         logger.debug("chat request", extra={"backend": self._name})
 
@@ -592,6 +683,8 @@ class LLMClient:
         top_k: int | None = None,
         presence_penalty: float | None = None,
         chat_template_kwargs: dict[str, bool | int | str] | None = None,
+        thinking_budget: ThinkingBudget | None = None,
+        keep_thinking: bool = False,
     ) -> tuple[AIMessage, TokenUsage]:
         """Stream a chat completion and aggregate it into the non-streaming shape.
 
@@ -623,6 +716,9 @@ class LLMClient:
             presence_penalty: Optional presence penalty; sent only when set.
             chat_template_kwargs: Optional chat-template switches; sent only
                 when set.
+            thinking_budget: Optional cap on the call's thinking; sent only on
+                a supporting backend.
+            keep_thinking: As in :meth:`chat`.
 
         Returns:
             Tuple of ``(AIMessage, TokenUsage)``, identical in shape to
@@ -630,8 +726,11 @@ class LLMClient:
 
         Raises:
             LLMStallError: If no SSE event arrives within the stall timeout.
+            LLMIncompleteStreamError: If the stream ends with neither a finish
+                reason nor ``[DONE]``.
             LLMTimeoutError: On a connect/transport timeout.
-            LLMClientError: If the server returns an HTTP error.
+            LLMClientError: If the server returns an HTTP error, or reports an
+                error inside the stream.
             httpx.RequestError: If the connection to the backend fails (not
                 wrapped, as in :meth:`chat`).
         """
@@ -647,6 +746,8 @@ class LLMClient:
             top_k=top_k,
             presence_penalty=presence_penalty,
             chat_template_kwargs=chat_template_kwargs,
+            thinking_budget=thinking_budget,
+            keep_thinking=keep_thinking,
         )
         # Ask the server to emit a usage record in the final chunk so the streamed
         # result carries real token counts, matching the non-streaming path.
@@ -684,15 +785,18 @@ class LLMClient:
             timeout: The transport timeout, read disabled.
             stall_timeout_seconds: Maximum silence tolerated between SSE events.
             traced: Whether the request is traced; gates the span timings and
-                the partial text kept on a stall.
+                the partial text kept on a stall or an error event.
 
         Returns:
             Tuple of ``(AIMessage, TokenUsage)``.
 
         Raises:
             LLMStallError: If no SSE event arrives within the stall timeout.
+            LLMIncompleteStreamError: If the stream ends with neither a finish
+                reason nor ``[DONE]``.
             LLMTimeoutError: On a connect/transport timeout.
-            LLMClientError: If the server returns an HTTP error.
+            LLMClientError: If the server returns an HTTP error, or reports an
+                error inside the stream.
             httpx.RequestError: If the connection to the backend fails.
         """
         content_parts: list[str] = []
@@ -708,6 +812,7 @@ class LLMClient:
         finish_reason: str | None = None
         usage_raw: _JsonDict = {}
         events = 0
+        done_seen = False
 
         try:
             async with self._http.stream("POST", url, json=payload, timeout=timeout) as response:
@@ -761,6 +866,7 @@ class LLMClient:
                     if payload_json is None:
                         continue
                     if payload_json == "[DONE]":
+                        done_seen = True
                         break
                     events += 1
                     if traced and not seen_event:
@@ -772,6 +878,23 @@ class LLMClient:
                         chunk: _JsonDict = json.loads(payload_json)
                     except json.JSONDecodeError:
                         continue
+                    if chunk.get("error") is not None:
+                        # The reply failed after the 200 was sent. Raise now: a
+                        # [DONE] may still follow and would make the partial
+                        # text look complete.
+                        if traced:
+                            tracing.set_attributes(
+                                {
+                                    "golem.llm.partial_output": "".join(content_parts),
+                                    "golem.llm.partial_reasoning": "".join(reasoning_parts),
+                                }
+                            )
+                        raise self._stream_event_error(
+                            chunk["error"],
+                            events_received=events,
+                            chars_aggregated=sum(len(p) for p in content_parts)
+                            + sum(len(p) for p in reasoning_parts),
+                        )
                     if chunk.get("usage"):
                         usage_raw = chunk["usage"]
                     for choice in chunk.get("choices") or []:
@@ -806,6 +929,26 @@ class LLMClient:
                 f"Streaming request to '{self._name}' timed out",
                 backend_name=self._name,
             ) from exc
+
+        if finish_reason is None and not done_seen:
+            # The server closed the stream without saying the reply was
+            # finished, so the text may be a fragment. Accepting it would pass
+            # a cut reply on as a complete one.
+            chars = sum(len(p) for p in content_parts) + sum(len(p) for p in reasoning_parts)
+            logger.warning(
+                "stream ended without a finish reason or [DONE]",
+                extra={
+                    "backend": self._name,
+                    "events_received": events,
+                    "chars_aggregated": chars,
+                },
+            )
+            raise LLMIncompleteStreamError(
+                f"Stream from '{self._name}' ended without a finish reason or [DONE]",
+                backend_name=self._name,
+                events_received=events,
+                chars_aggregated=chars,
+            )
 
         message: _JsonDict = {"content": "".join(content_parts)}
         reasoning_joined = "".join(reasoning_parts)
@@ -945,6 +1088,47 @@ class LLMClient:
             f"HTTP {status_code} from '{self._name}': {body}",
             backend_name=self._name,
             status_code=status_code,
+            response_body=body,
+        )
+
+    def _stream_event_error(
+        self,
+        error: object,
+        *,
+        events_received: int,
+        chars_aggregated: int,
+    ) -> LLMClientError:
+        """Build a logged :class:`LLMClientError` from an ``error`` event in a stream.
+
+        The counterpart of :meth:`_status_error` for a failure the server
+        reports after it has already answered 200, so the exception carries no
+        status code.
+
+        Args:
+            error: The event's ``error`` value: usually an object, sometimes a
+                plain string.
+            events_received: SSE events received, this one included.
+            chars_aggregated: Characters aggregated (content plus reasoning)
+                before the error.
+
+        Returns:
+            The :class:`LLMClientError` to raise, with the error truncated to
+            :data:`_ERROR_BODY_CHARS` in its message and ``response_body``.
+        """
+        text = error if isinstance(error, str) else json.dumps(error, ensure_ascii=False)
+        body = text[:_ERROR_BODY_CHARS]
+        logger.error(
+            "streaming chat returned an error",
+            extra={
+                "backend": self._name,
+                "response_body": body,
+                "events_received": events_received,
+                "chars_aggregated": chars_aggregated,
+            },
+        )
+        return LLMClientError(
+            f"Error in the stream from '{self._name}': {body}",
+            backend_name=self._name,
             response_body=body,
         )
 

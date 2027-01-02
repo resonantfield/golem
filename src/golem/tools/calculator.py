@@ -71,7 +71,7 @@ class CalculatorTool(BaseTool[CalculatorArgs]):
                 "Constants: pi, e, tau."
             ),
             args_schema=CalculatorArgs,
-            tags=frozenset({"utility"}),
+            tags=frozenset({"utility", "research"}),
         )
 
     async def execute(self, args: CalculatorArgs, emitter: StatusEmitter) -> ToolResult:

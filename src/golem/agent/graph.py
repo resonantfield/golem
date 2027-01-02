@@ -8,7 +8,12 @@ from langgraph.graph import END, StateGraph
 from langgraph.types import StreamWriter
 
 from golem import tracing
-from golem.agent.nodes import call_model, execute_tools, should_continue
+from golem.agent.nodes import (
+    call_model,
+    execute_tools,
+    offered_tool_schemas,
+    should_continue,
+)
 from golem.agent.prompts import assemble_system_prompt
 from golem.agent.state import AgentState
 from golem.config import GolemConfig, TopologyConfig, TopologyLimits
@@ -81,8 +86,8 @@ def build_react_graph(
             extra={"path": str(golem_config.project_context_file)},
         )
 
-    system_prompt = assemble_system_prompt(REACT_SYSTEM_PROMPT, project_context)
-    tool_schemas = registry.to_schemas() or None
+    vision = "vision" in client.capabilities
+    tool_schemas = offered_tool_schemas(registry, vision=vision) or None
     offered_tools = [str(schema.function["name"]) for schema in tool_schemas or []]
     # limits widened to a union for the research builder; react uses the flat shape.
     limits = config.limits
@@ -103,6 +108,11 @@ def build_react_graph(
 
     async def agent_node(state: AgentState, writer: StreamWriter) -> dict[str, Any]:  # noqa: ANN401
         emitter = _make_emitter(writer, state.get("correlation_id", "unknown"))
+        # Assembled per call, not at build time: the graph lives as long as the
+        # process, so a date fixed here would go stale after a day.
+        system_prompt = assemble_system_prompt(
+            REACT_SYSTEM_PROMPT, project_context, state.get("date_line", "")
+        )
         with tracing.span("quick.agent", kind=tracing.CHAIN):
             return await call_model(
                 state,

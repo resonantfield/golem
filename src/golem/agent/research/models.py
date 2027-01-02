@@ -11,9 +11,11 @@ from typing import Annotated, Final, Literal, Self
 
 from pydantic import (
     BaseModel,
+    BeforeValidator,
     ConfigDict,
     Field,
     HttpUrl,
+    StringConstraints,
     TypeAdapter,
     field_validator,
     model_validator,
@@ -37,6 +39,8 @@ class Source(BaseModel):
         origin: How the URL was obtained. Defaults to ``UNKNOWN`` so existing
             construction sites and any checkpointed state written before the
             field existed keep working.
+        ref: The page's source number within the worker that read it (the ``3``
+            in ``[S3]``), or ``None`` when that run does not number its pages.
     """
 
     model_config = ConfigDict(frozen=True)
@@ -44,6 +48,7 @@ class Source(BaseModel):
     url: str
     title: str | None = None
     origin: SourceOrigin = SourceOrigin.UNKNOWN
+    ref: int | None = None
 
     @field_validator("url", mode="before")
     @classmethod
@@ -64,6 +69,23 @@ class Source(BaseModel):
         fallback.
         """
         return str(_HTTP_URL_ADAPTER.validate_python(value))
+
+
+class AttemptedAddress(BaseModel):
+    """A page or picture a worker tried to open, recorded by code.
+
+    Args:
+        url: The address as first requested.
+        opened: Whether it was opened at least once.
+        final_url: The address that was read in the end, after a redirect or
+            under the page's canonical address; ``None`` when none was.
+    """
+
+    model_config = ConfigDict(frozen=True)
+
+    url: str
+    opened: bool = False
+    final_url: str | None = None
 
 
 class DraftState(StrEnum):
@@ -92,8 +114,9 @@ class FindingStatus(StrEnum):
     """How completely a worker covered its subtask.
 
     Attributes:
-        OK: The subtask was answered with sources and no material gaps.
-        PARTIAL: Answered with sources, but cut short or with uncovered angles.
+        OK: The subtask was answered from pages read or pictures opened, with no
+            material gaps.
+        PARTIAL: Answered in the same way, but cut short or with uncovered angles.
         EMPTY: No usable content was produced; carries no content.
         ERRORED: The worker failed; carries no content.
     """
@@ -127,10 +150,13 @@ class Finding(BaseModel):
     Args:
         subtask_id: Graph-assigned UUID7 tying this finding back to its subtask.
         subtask: The objective the worker was given.
-        content: The worker's summarized answer; empty for EMPTY and ERRORED.
+        content: The worker's answer, with its own ``[S#]`` source numbers as it
+            wrote them; empty for EMPTY and ERRORED.
         sources: The pages the worker fetched and may be cited from.
         status: How completely the subtask was covered.
         uncovered: Angles the worker could not close, fuel for a next round.
+        pages: The pages the worker tried to read, in order of the first attempt.
+        pictures: The pictures it tried to look at, likewise.
     """
 
     model_config = ConfigDict(frozen=True)
@@ -141,6 +167,8 @@ class Finding(BaseModel):
     sources: list[Source] = Field(default_factory=list)
     status: FindingStatus = FindingStatus.OK
     uncovered: list[str] = Field(default_factory=list)
+    pages: list[AttemptedAddress] = Field(default_factory=list)
+    pictures: list[AttemptedAddress] = Field(default_factory=list)
 
     @model_validator(mode="after")
     def _contentless_statuses_carry_no_content(self) -> Self:
@@ -190,7 +218,10 @@ class SubtaskSpec(BaseModel):
         objective: What the worker should find out.
         scope: In/out boundaries, so workers do not overlap.
         output_format: How the worker should shape its answer.
-        source_hints: Optional pointers to where to look.
+        source_hints: Optional pointers to where to look. The supervisor is
+            asked for a string but sometimes writes a list of strings; a list
+            is joined with ``"; "`` and an empty list becomes ``None``, so that
+            shape does not cost a repair call.
     """
 
     label: str
@@ -198,6 +229,33 @@ class SubtaskSpec(BaseModel):
     scope: str
     output_format: str
     source_hints: str | None = None
+
+    @field_validator("source_hints", mode="before")
+    @classmethod
+    def _join_source_hints_list(cls, value: object) -> object:
+        """Join a list of string hints into one string.
+
+        Args:
+            value: The raw ``source_hints`` value.
+
+        Returns:
+            The joined string for a list of strings, ``None`` for an empty
+            list, and any other value unchanged so normal validation still
+            rejects it.
+        """
+        if isinstance(value, list) and all(isinstance(item, str) for item in value):
+            return "; ".join(value) or None
+        return value
+
+
+def _null_to_blank(value: object) -> object:
+    """Return ``""`` for ``None`` and any other value unchanged."""
+    return "" if value is None else value
+
+
+# The planner sometimes writes ``"background": null`` for "none"; reading it as
+# blank saves a repair call.
+type _Background = Annotated[str, BeforeValidator(_null_to_blank)]
 
 
 class DirectAnswer(BaseModel):
@@ -212,6 +270,18 @@ class DirectAnswer(BaseModel):
     answer: str
 
 
+class ClarifyingQuestion(BaseModel):
+    """Decompose decision: ask the user one question before planning.
+
+    Args:
+        kind: Discriminator literal, always ``"clarify"``.
+        question: The question, not blank.
+    """
+
+    kind: Literal["clarify"] = "clarify"
+    question: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
+
+
 class ResearchPlan(BaseModel):
     """Decompose decision: research the query via a set of subtasks.
 
@@ -221,16 +291,25 @@ class ResearchPlan(BaseModel):
     Args:
         kind: Discriminator literal, always ``"plan"``.
         plan: The supervisor's narrative plan for the round.
+        background: A short context note every worker receives ahead of its
+            subtask, since a worker never sees the user's query. Optional, and
+            ``null`` reads as blank, so a plan without one costs no repair call.
         subtasks: The subtasks to dispatch this round.
     """
 
     kind: Literal["plan"] = "plan"
     plan: str
+    background: _Background = ""
     subtasks: list[SubtaskSpec]
 
 
 type ResearchDecision = Annotated[DirectAnswer | ResearchPlan, Field(discriminator="kind")]
 """The supervisor's decompose decision: answer directly or plan a research round."""
+
+type ClarifiableDecision = Annotated[
+    DirectAnswer | ResearchPlan | ClarifyingQuestion, Field(discriminator="kind")
+]
+"""The decompose decision when the supervisor may also ask the user a question."""
 
 
 class ContinueResearch(BaseModel):
@@ -242,11 +321,14 @@ class ContinueResearch(BaseModel):
     Args:
         kind: Discriminator literal, always ``"continue"``.
         plan: The supervisor's narrative plan for the next round.
+        background: The context note for the new workers. When it is missing,
+            blank or ``null``, the assess node reuses the previous plan's.
         subtasks: The subtasks to dispatch next round.
     """
 
     kind: Literal["continue"] = "continue"
     plan: str
+    background: _Background = ""
     subtasks: list[SubtaskSpec]
 
 

@@ -13,6 +13,7 @@ from langchain_core.messages import BaseMessage
 from langgraph.graph.message import add_messages
 
 from golem.agent.research.models import Finding, ResearchPlan
+from golem.agent.research.report import ReportOutcome
 from golem.agent.state import BudgetUsage
 from golem.status import StatusEvent
 
@@ -46,21 +47,47 @@ class ResearchState(TypedDict):
         stop_reason: A short human phrase naming why the run stopped, set
             wherever ``stopped_on_limit`` is; the synthesis continuation footer
             interpolates it. The modelless report does not read it: it always
-            names the unreachable report model, matching its fixed preamble.
+            names the report model's failure, matching its preamble.
             ``None`` when the run finished without a limit stop.
         report: The final answer text: the synthesized report, or on the direct
             path decompose's answer or fallback message (returned by
             finalize_direct). ``None`` until decompose or synthesize sets it. A
             later continuation reads the report back from the resent chat
             history, not from this field.
+        report_outcome: How the report came to be: ``"complete"`` (the model
+            wrote it), ``"truncated"`` (the model's report was cut at its token
+            cap, trimmed and marked with a notice) or ``"modelless"`` (compiled
+            from the findings because synthesis produced nothing usable).
+            ``None`` until synthesize runs, and on the direct path. Independent
+            of ``stopped_on_limit``, which is about the research phase.
         carry_forward: On a continuation, the prior run's report (its offer
             stripped) carried forward as decompose context; ``None`` on a fresh
             run. Only the report is carried, never the raw findings, so context
             stays bounded across continuations.
+        previous_question: On a follow-up, the user's question before this one,
+            limited in length; ``None`` on a first question and on a
+            continuation. Set together with ``previous_answer``. Decompose
+            reads both, and their links count as the user's for the workers.
+        previous_answer: On a follow-up, the answer that question received,
+            without its status lines and limited in length; else ``None``.
+        interim_requested: Whether to send an interim report after the first
+            round. Set for a streaming request when ``limits.interim_report`` is
+            on. The interim report itself is only streamed, never kept in state.
+        query_context: On a follow-up that led to research, the first plan's
+            ``background``, which tells assess and synthesize what the query
+            refers to; else ``None``. Separate from ``plan``, which assess
+            clears before synthesis.
+        earlier_pictures: The names of the previous question's pictures that the
+            first plan uses. Only these, and the pictures of the query, go to the
+            later steps and the workers. Names only: the pictures are read from
+            ``messages``.
         correlation_id: Request-scoped identifier for log correlation.
         golem_md: The per-run golem.md snapshot, resolved once at run setup and
             read by every supervisor node and worker so the whole run sees one
             consistent project context. Empty string when no file is present.
+        date_line: The line stating today's date, computed once at run setup and
+            read by every supervisor node and worker, so a run that crosses
+            midnight still sees one date.
         status_updates: Status events emitted during the run. Uses
             ``operator.add`` so each node's updates are concatenated.
     """
@@ -75,7 +102,14 @@ class ResearchState(TypedDict):
     stopped_on_limit: bool
     stop_reason: str | None
     report: str | None
+    report_outcome: ReportOutcome | None
     carry_forward: str | None
+    previous_question: str | None
+    previous_answer: str | None
+    interim_requested: bool
+    query_context: str | None
+    earlier_pictures: list[str]
     correlation_id: str
     golem_md: str
+    date_line: str
     status_updates: Annotated[list[StatusEvent], operator.add]

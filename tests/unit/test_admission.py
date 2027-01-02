@@ -71,8 +71,11 @@ class FakeClient:
         top_k: int | None = None,
         presence_penalty: float | None = None,
         chat_template_kwargs: dict[str, bool | int | str] | None = None,
+        thinking_budget: object = None,
+        keep_thinking: bool = False,
     ) -> tuple[AIMessage, TokenUsage]:
         self.last_kwargs = {
+            "thinking_budget": thinking_budget,
             "top_p": top_p,
             "top_k": top_k,
             "presence_penalty": presence_penalty,
@@ -482,3 +485,15 @@ async def test_sampling_params_pass_through_to_the_client() -> None:
     assert client.last_kwargs["top_p"] == 0.95
     assert client.last_kwargs["top_k"] == 20
     assert client.last_kwargs["presence_penalty"] == 1.0
+
+
+async def test_thinking_budget_passes_through_to_the_client() -> None:
+    from golem.llm.models import ThinkingBudget
+
+    admission, client = _build_with_thinking_off({})
+    budget = ThinkingBudget(tokens=4096, message="close")
+    await admission.chat("supervisor", _q(), deadline=_dl(), thinking_budget=budget)
+    assert client.last_kwargs["thinking_budget"] is budget
+
+    await admission.chat("supervisor", _q(), deadline=_dl())
+    assert client.last_kwargs["thinking_budget"] is None

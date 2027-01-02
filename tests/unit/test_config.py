@@ -12,6 +12,7 @@ from golem.config import (
     BackendConfig,
     GolemConfig,
     ResearchLimits,
+    ResearchRoleBudget,
     TopologyLimits,
     describe_config_source,
     load_config,
@@ -534,6 +535,22 @@ class TestFinalizeSettings:
         assert limits.finalize.max_tokens == 8192
         assert limits.finalize.salvage_retry is True
 
+    def test_example_yaml_has_limits_that_real_runs_need(self) -> None:
+        """One request of a worker can be longer than its whole former budget."""
+        example = Path(__file__).resolve().parents[2] / "golem.yaml.example"
+        topologies = load_config(example).topologies
+        quick, research = topologies["quick"].limits, topologies["research"].limits
+        assert quick == TopologyLimits(
+            max_llm_calls=50,
+            max_tool_calls=80,
+            max_total_tokens=1_000_000,
+            max_wall_clock_seconds=300,
+        )
+        assert isinstance(research, ResearchLimits)
+        assert research.worker == ResearchRoleBudget(
+            max_llm_calls=100, max_tool_calls=160, max_total_tokens=5_000_000
+        )
+
     def test_example_yaml_probes_every_ten_seconds(self) -> None:
         """The example config sets the faster interval explicitly."""
         example = Path(__file__).resolve().parents[2] / "golem.yaml.example"
@@ -572,3 +589,82 @@ class TestDescribeConfigSource:
 
         assert source.path == (tmp_path / "absent.yaml").resolve()
         assert source.modified_at is None
+
+
+class TestSynthesisAndDecisionSettings:
+    """Supervisor call caps and thinking budgets (research reliability, stage 1)."""
+
+    def _limits(self, **extra: object) -> ResearchLimits:
+        return ResearchLimits.model_validate({**_RESEARCH_LIMITS, **extra})
+
+    def test_defaults_reproduce_the_former_constants(self) -> None:
+        limits = self._limits()
+        assert limits.synthesis.max_tokens == 16384
+        assert limits.synthesis.thinking_budget_tokens is None
+        assert limits.decision.max_tokens == 8192
+        assert limits.decision.thinking_budget_tokens is None
+
+    def test_configured_values_parse(self) -> None:
+        limits = self._limits(
+            synthesis={"max_tokens": 32768, "thinking_budget_tokens": 16384},
+            decision={"max_tokens": 4096, "thinking_budget_tokens": 1024},
+        )
+        assert limits.synthesis.thinking_budget_tokens == 16384
+        assert limits.decision.thinking_budget_tokens == 1024
+
+    @pytest.mark.parametrize(
+        ("section", "values"),
+        [
+            ("synthesis", {"max_tokens": 0}),
+            ("synthesis", {"max_tokens": -1}),
+            ("synthesis", {"thinking_budget_tokens": 0}),
+            ("synthesis", {"max_tokens": 1000, "thinking_budget_tokens": 1000}),
+            ("synthesis", {"max_tokens": 1000, "thinking_budget_tokens": 2000}),
+            ("synthesis", {"unknown_key": 1}),
+            ("decision", {"max_tokens": 0}),
+            ("decision", {"thinking_budget_tokens": -5}),
+            ("decision", {"max_tokens": 100, "thinking_budget_tokens": 100}),
+            ("decision", {"unknown_key": 1}),
+        ],
+    )
+    def test_bad_values_are_rejected(self, section: str, values: dict[str, int]) -> None:
+        with pytest.raises(ValidationError):
+            self._limits(**{section: values})
+
+    def test_supports_thinking_budget_defaults_false(self) -> None:
+        backend = BackendConfig.model_validate(_backend())
+        assert backend.supports_thinking_budget is False
+
+    def test_support_flag_on_llama_server_loads(self, tmp_path: Path) -> None:
+        data = _research_yaml(["w1"])
+        data["backends"]["sup"]["supports_thinking_budget"] = True  # type: ignore[index]
+        config = load_config(write_yaml(tmp_path, data))
+        assert config.backends["sup"].supports_thinking_budget is True
+
+    @pytest.mark.parametrize("server_type", ["vllm", "openai-generic"])
+    def test_support_flag_on_another_server_type_is_rejected(
+        self, tmp_path: Path, server_type: str
+    ) -> None:
+        data = _research_yaml(["w1"])
+        data["backends"]["w1"]["server_type"] = server_type  # type: ignore[index]
+        data["backends"]["w1"]["supports_thinking_budget"] = True  # type: ignore[index]
+        with pytest.raises(ConfigurationError, match="w1"):
+            load_config(write_yaml(tmp_path, data))
+
+
+class TestTimezone:
+    """The top-level timezone setting."""
+
+    def test_defaults_to_utc(self, tmp_path: Path) -> None:
+        assert load_config(write_yaml(tmp_path, MINIMAL_VALID_YAML)).timezone == "UTC"
+
+    def test_iana_name_accepted(self, tmp_path: Path) -> None:
+        data = {**MINIMAL_VALID_YAML, "timezone": "America/New_York"}
+        assert load_config(write_yaml(tmp_path, data)).timezone == "America/New_York"
+
+    @pytest.mark.parametrize("name", ["Mars/Base", "", "../etc/passwd", "/etc/localtime"])
+    def test_unknown_name_rejected_at_load(self, tmp_path: Path, name: str) -> None:
+        data = {**MINIMAL_VALID_YAML, "timezone": name}
+        with pytest.raises(ConfigurationError, match="timezone") as exc_info:
+            load_config(write_yaml(tmp_path, data))
+        assert repr(name) in str(exc_info.value)

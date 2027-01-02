@@ -7,10 +7,18 @@ with environment variables (``GOLEM_`` prefix) taking priority.
 import logging
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, Self
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    ValidationError,
+    field_validator,
+    model_validator,
+)
 from pydantic.fields import FieldInfo
 from pydantic_settings import (
     BaseSettings,
@@ -43,6 +51,8 @@ class BackendConfig(BaseModel):
             trailing ``/v1`` removed.
         model_name: Model identifier as reported by the server.
         capabilities: Set of capability tags (e.g. ``{"text", "vision", "reasoning"}``).
+            Only ``vision`` changes behavior: images are sent to a backend only
+            when it is listed (see :attr:`vision`).
         server_type: The backend's server implementation, which selects the
             health-probe strategy: ``"llama-server"`` (launch with ``--metrics``
             for rich probing), ``"vllm"``, or ``"openai-generic"`` (liveness
@@ -50,11 +60,14 @@ class BackendConfig(BaseModel):
         mtp_enabled: Placeholder: meant to record whether multi-token
             prediction is enabled on this backend, but no code reads it; it is
             only shown on the status page.
-        max_context_tokens: Maximum context window in tokens.
+        max_context_tokens: Context window in tokens. Shown on the status page
+            and, on a research worker backend, used to time the worker's
+            wrap-up reminder. Prompts are not truncated by it.
         max_predict_tokens: Placeholder: no code reads it and it is never sent
             with requests; it is only shown on the status page. Generation caps
             come from the research limits (``worker_turn_max_tokens``,
-            ``finalize.max_tokens``) and fixed supervisor caps; Quick sends no
+            ``finalize.max_tokens``, ``synthesis.max_tokens``,
+            ``decision.max_tokens``) and a fixed repair cap; Quick sends no
             ``max_tokens``, so the server's own limit applies.
         reasoning_format: ``"deepseek"`` strips inline ``<think>...</think>``
             reasoning out of message content; any other value, or ``None``,
@@ -83,6 +96,18 @@ class BackendConfig(BaseModel):
             stacks (vLLM and llama.cpp) honor ``{"enable_thinking": False}``.
             An empty dict means this backend cannot disable thinking per
             request; the finalize salvage retry then runs without the field.
+        supports_thinking_budget: Whether this backend honors llama.cpp's
+            per-request thinking cap (``reasoning_budget_tokens`` and
+            ``reasoning_budget_message``). Only then are the research
+            supervisor's configured thinking budgets sent. Allowed only with
+            ``server_type: llama-server``; ``load_config`` rejects it elsewhere.
+        max_images_per_request: How many images one request to this backend may
+            carry, at least 1. The newest are kept and each older one is
+            replaced by a short text. Set it to the server's own limit when
+            that is lower.
+        keep_thinking: Whether Quick and the research workers send the model's
+            own thinking from the earlier steps of the same request back to this
+            backend. It makes each later prompt longer.
     """
 
     url: str
@@ -99,6 +124,14 @@ class BackendConfig(BaseModel):
     thinking_off_kwargs: dict[str, bool | int | str] = Field(
         default_factory=_default_thinking_off_kwargs
     )
+    supports_thinking_budget: bool = False
+    max_images_per_request: int = Field(default=4, ge=1)
+    keep_thinking: bool = True
+
+    @property
+    def vision(self) -> bool:
+        """Whether this backend is declared to accept images."""
+        return "vision" in self.capabilities
 
 
 class TopologyLimits(BaseModel):
@@ -163,6 +196,13 @@ class FinalizeSettings(BaseModel):
         content_floor_chars: Below this an OK-shaped result is classified STUB.
         salvage_retry: Whether to retry once with thinking off when attempt 1
             classifies REASONING_ONLY or STUB.
+        accept_valid_draft: Whether a complete draft that already follows the
+            schema and clears ``content_floor_chars`` becomes the finding as it
+            is, without a finalize call. Rewriting a valid draft loses detail.
+        transcript_max_chars: Character limit for the transcript a finalize call
+            is given; a longer one loses its oldest turns first. The default
+            suits a 32K-token context window. Each picture that is sent, at most
+            four, takes 20000 of them.
     """
 
     model_config = ConfigDict(extra="forbid")
@@ -174,6 +214,77 @@ class FinalizeSettings(BaseModel):
     presence_penalty: float = 1.0
     content_floor_chars: int = 400
     salvage_retry: bool = True
+    accept_valid_draft: bool = True
+    transcript_max_chars: int = Field(default=48000, gt=0)
+
+
+def _check_thinking_budget(thinking_budget_tokens: int | None, max_tokens: int) -> None:
+    """Reject a thinking budget that leaves no room for the answer.
+
+    Args:
+        thinking_budget_tokens: The configured thinking cap, or ``None``.
+        max_tokens: The call's completion cap, which covers thinking plus answer.
+
+    Raises:
+        ValueError: If the thinking budget is not below ``max_tokens``.
+    """
+    if thinking_budget_tokens is not None and thinking_budget_tokens >= max_tokens:
+        raise ValueError(
+            f"thinking_budget_tokens ({thinking_budget_tokens}) must be less than "
+            f"max_tokens ({max_tokens})"
+        )
+
+
+class SynthesisSettings(BaseModel):
+    """Caps for the research synthesis call.
+
+    Args:
+        max_tokens: Completion cap for a synthesis call and for the citation
+            repair call. It covers thinking plus the report, so a long
+            reasoning trace can use all of it unless ``thinking_budget_tokens``
+            bounds the thinking.
+        thinking_budget_tokens: Cap on the thinking part alone; when it is
+            reached the backend closes the reasoning and the model starts the
+            report. ``None`` sends no separate cap. Sent only to a supervisor
+            backend that declares ``supports_thinking_budget``. Must be below
+            ``max_tokens``.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    max_tokens: int = Field(default=16384, gt=0)
+    thinking_budget_tokens: int | None = Field(default=None, gt=0)
+
+    @model_validator(mode="after")
+    def _thinking_budget_below_cap(self) -> Self:
+        """Require the thinking budget to leave room for the report."""
+        _check_thinking_budget(self.thinking_budget_tokens, self.max_tokens)
+        return self
+
+
+class DecisionSettings(BaseModel):
+    """Caps for the supervisor's decision calls (decompose and assess).
+
+    Args:
+        max_tokens: Completion cap for the first decompose or assess call,
+            covering thinking plus the JSON answer. The JSON repair call keeps
+            its own fixed, smaller cap.
+        thinking_budget_tokens: Cap on the thinking part alone; ``None`` sends
+            no separate cap. Sent only to a supervisor backend that declares
+            ``supports_thinking_budget``. Must be below ``max_tokens``. The
+            repair call sends the same budget, limited to half of its own cap.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    max_tokens: int = Field(default=8192, gt=0)
+    thinking_budget_tokens: int | None = Field(default=None, gt=0)
+
+    @model_validator(mode="after")
+    def _thinking_budget_below_cap(self) -> Self:
+        """Require the thinking budget to leave room for the answer."""
+        _check_thinking_budget(self.thinking_budget_tokens, self.max_tokens)
+        return self
 
 
 class ResearchLimits(BaseModel):
@@ -218,6 +329,14 @@ class ResearchLimits(BaseModel):
             own cap. Sized so the loop's terminal write-up (thinking on) fits:
             the write-up is the finalize call's primary input.
         finalize: The worker finalize call's parameters and salvage switch.
+        synthesis: The synthesis call's caps.
+        decision: The decompose and assess calls' caps.
+        clarify: Whether the supervisor may ask the user one question instead of
+            planning, when the query cannot be planned well without the answer.
+            It never asks on a continuation or twice in a row.
+        interim_report: Whether a streaming run sends a short interim report
+            after the first round, written by the worker model while the
+            supervisor assesses the findings.
     """
 
     model_config = ConfigDict(extra="forbid")
@@ -231,6 +350,10 @@ class ResearchLimits(BaseModel):
     supervisor_stall_timeout_seconds: float = 90.0
     worker_turn_max_tokens: int = 8192
     finalize: FinalizeSettings = Field(default_factory=FinalizeSettings)
+    synthesis: SynthesisSettings = Field(default_factory=SynthesisSettings)
+    decision: DecisionSettings = Field(default_factory=DecisionSettings)
+    clarify: bool = True
+    interim_report: bool = True
 
 
 class TopologyConfig(BaseModel):
@@ -397,6 +520,9 @@ class GolemConfig(BaseSettings):
             the status page.
         tools_manifest: Dotted import paths for tool classes to register.
         project_context_file: Path to the golem.md project context file.
+        timezone: IANA name of the timezone whose date the system prompts state,
+            for example ``"America/New_York"`` (``GOLEM_TIMEZONE``). An unknown
+            name is rejected by :func:`load_config`.
         log_level: Root logging level (e.g. ``"INFO"``, ``"DEBUG"``): it applies
             to Golem and to every library logger without its own level. The
             ``httpx``, ``httpcore`` and ``uvicorn.access`` loggers follow
@@ -424,6 +550,7 @@ class GolemConfig(BaseSettings):
     personas_dir: Path = Path("personas")
     tools_manifest: list[str] = []
     project_context_file: Path | None = Path("golem.md")
+    timezone: str = "UTC"
     log_level: str = "INFO"
     log_format: Literal["auto", "json", "console"] = "auto"
     log_third_party_level: str = "WARNING"
@@ -575,8 +702,10 @@ def load_config(yaml_path: Path = Path("golem.yaml")) -> GolemConfig:
 
     Raises:
         ConfigurationError: If any topology references a backend that is not
-            defined in the ``backends`` section, tracing is enabled with no
-            endpoint, or the trace export batch size exceeds the queue size.
+            defined in the ``backends`` section, a backend other than a
+            llama-server declares ``supports_thinking_budget``, ``timezone`` is
+            not a known IANA name, tracing is enabled with no endpoint, or the
+            trace export batch size exceeds the queue size.
         pydantic.ValidationError: If required fields are missing or values
             are invalid.
     """
@@ -628,6 +757,26 @@ def load_config(yaml_path: Path = Path("golem.yaml")) -> GolemConfig:
                         f"backend '{backend_name}'. Known backends: "
                         f"{list(config.backends.keys())}"
                     )
+
+    # The thinking cap is sent as llama.cpp request fields; no other server
+    # type is known to honor them, so the flag elsewhere is a config mistake.
+    for backend_name, backend in config.backends.items():
+        if backend.supports_thinking_budget and backend.server_type != "llama-server":
+            raise ConfigurationError(
+                f"Backend '{backend_name}' sets supports_thinking_budget but its "
+                f"server_type is '{backend.server_type}'. The thinking budget is only "
+                "supported with server_type 'llama-server'."
+            )
+
+    try:
+        ZoneInfo(config.timezone)
+    except (ZoneInfoNotFoundError, ValueError) as exc:
+        # ValueError covers names that are not a valid relative key, such as an
+        # empty string or an absolute path.
+        raise ConfigurationError(
+            f"timezone {config.timezone!r} is not a known IANA timezone name. Use a "
+            "name such as 'UTC' or 'America/New_York'."
+        ) from exc
 
     tracing = config.observability.tracing
     if tracing.enabled and tracing.endpoint is None:

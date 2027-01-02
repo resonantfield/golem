@@ -1,7 +1,10 @@
 """External tool: web search over a SearXNG instance."""
 
+import asyncio
 import logging
 import os
+import re
+from typing import Literal
 
 import httpx
 from pydantic import BaseModel, Field
@@ -26,6 +29,18 @@ _INFOBOX_MAX_CHARS: int = 400
 # is not, since every infobox URL came from an engine rather than from the model.
 _MAX_INFOBOXES: int = 2
 
+# A paper can have hundreds of authors; this many are named, then "et al.".
+_MAX_AUTHORS: int = 3
+
+# Sent when every scholarly engine is suspended. A suspension outlasts a run, so
+# a retry only repeats the failure.
+_SCIENCE_UNAVAILABLE = (
+    "Scholarly search is unavailable for now. Do not retry it in this run. "
+    'Use category "general" instead.'
+)
+
+_LEADING_YEAR = re.compile(r"\d{4}(?!\d)")
+
 # HTTP status codes used for classification (named to satisfy ruff's magic-value rule).
 _UNAUTHORIZED = 401
 _FORBIDDEN = 403
@@ -37,6 +52,8 @@ class WebSearchArgs(BaseModel):
     Args:
         query: The search query. Concise keywords work best.
         num_results: How many results to return, between 1 and 10.
+        category: Which SearXNG engines to ask: the default ones, or the
+            scholarly ones.
     """
 
     query: str = Field(description="The search query. Use concise keywords.")
@@ -45,6 +62,10 @@ class WebSearchArgs(BaseModel):
         ge=1,
         le=10,
         description="How many results to return (1 to 10).",
+    )
+    category: Literal["general", "science"] = Field(
+        default="general",
+        description='"science" searches scholarly papers; use "general" for everything else.',
     )
 
 
@@ -60,7 +81,14 @@ class WebSearchTool(ExternalTool[WebSearchArgs]):
     40 sequential and 4-concurrent bursts were clean, 6 concurrent lost 2 of 6,
     8 and 10 concurrent failed completely and escalated to HTTP 403. Set to 3
     rather than 4 because exceeding the threshold costs minutes of blackout while
-    staying under costs seconds per round.
+    staying under costs seconds per round. Science searches ask other engines and
+    have their own limit, so they do not count here.
+    """
+
+    max_science_concurrency = 1
+    """The scholarly engines give out much sooner: in a run of 2026-12-27 SearXNG
+    had suspended every one of them after about half a minute, and 40 of 60
+    science searches failed.
     """
 
     def __init__(self, base_url: str | None = None) -> None:
@@ -71,6 +99,20 @@ class WebSearchTool(ExternalTool[WebSearchArgs]):
                 environment variable, then ``None`` (not configured).
         """
         super().__init__(base_url=base_url or os.environ.get("SEARXNG_URL"))
+        self._science_gate = asyncio.Semaphore(self.max_science_concurrency)
+
+    def _permits(self, args: WebSearchArgs) -> tuple[asyncio.Semaphore, int]:
+        """Give science searches their own permits, so waiting ones block no other search.
+
+        Args:
+            args: Validated search arguments.
+
+        Returns:
+            The semaphore for the search's category and its size.
+        """
+        if args.category == "science":
+            return self._science_gate, self.max_science_concurrency
+        return super()._permits(args)
 
     @property
     def metadata(self) -> ToolMetadata:
@@ -108,6 +150,8 @@ class WebSearchTool(ExternalTool[WebSearchArgs]):
         assert self._base_url is not None
         url = f"{self._base_url.rstrip('/')}/search"
         params = {"q": args.query, "format": "json"}
+        if args.category == "science":
+            params["categories"] = "science"
         try:
             async with httpx.AsyncClient(timeout=SEARCH_TIMEOUT) as client:
                 resp = await client.get(url, params=params)
@@ -142,6 +186,8 @@ class WebSearchTool(ExternalTool[WebSearchArgs]):
                     "web_search: empty results with unresponsive engines",
                     extra={"query": args.query, "unresponsive_engines": unresponsive},
                 )
+                if args.category == "science":
+                    raise ToolError(_SCIENCE_UNAVAILABLE)
                 raise ToolError(
                     "search engines unresponsive; retry later or proceed with fetched sources"
                 )
@@ -153,6 +199,8 @@ class WebSearchTool(ExternalTool[WebSearchArgs]):
         record_searched(
             str(result.get("url", "")).strip() for result in results if result.get("url")
         )
+        for result in results:
+            record_searched(self._full_text_urls(result))
         record_searched(self._infobox_urls(infoboxes))
         return self._render(args.query, infoboxes, results), []
 
@@ -301,6 +349,49 @@ class WebSearchTool(ExternalTool[WebSearchArgs]):
                 names.append(str(entry))
         return names
 
+    @staticmethod
+    def _http_url(value: object) -> str:
+        """Return ``value`` as a stripped absolute http(s) URL, or ``""``."""
+        text = value.strip() if isinstance(value, str) else ""
+        return text if text.startswith(("http://", "https://")) else ""
+
+    @staticmethod
+    def _full_text_urls(result: dict[str, object]) -> list[str]:
+        """Return a result's full-text addresses, the web page and the PDF.
+
+        Args:
+            result: One raw SearXNG result.
+
+        Returns:
+            The absolute http(s) URLs among ``html_url`` and ``pdf_url``.
+        """
+        candidates = (WebSearchTool._http_url(result.get(key)) for key in ("html_url", "pdf_url"))
+        return [url for url in candidates if url]
+
+    @staticmethod
+    def _paper_details(result: dict[str, object]) -> str:
+        """Render a result's authors, year, journal and DOI on one line.
+
+        Args:
+            result: One raw SearXNG result. Any of the fields can be missing,
+                ``None`` or empty.
+
+        Returns:
+            The details that are present, or ``""`` when there are none.
+        """
+        raw = result.get("authors")
+        candidates = raw if isinstance(raw, list) else [raw]
+        names = [name.strip() for name in candidates if isinstance(name, str) and name.strip()]
+        authors = ", ".join(names[:_MAX_AUTHORS])
+        if len(names) > _MAX_AUTHORS:
+            authors += ", et al."
+        # An ISO timestamp in SearXNG's JSON; anything else is not trusted.
+        year = _LEADING_YEAR.match(str(result.get("publishedDate") or ""))
+        journal = str(result.get("journal") or "").strip()
+        doi = str(result.get("doi") or "").strip()
+        parts = [authors, year.group() if year else "", journal, f"DOI {doi}" if doi else ""]
+        return " | ".join(part for part in parts if part)
+
     def _format_results(self, results: list[dict[str, object]]) -> str:
         """Format raw SearXNG result dicts as a numbered list.
 
@@ -308,7 +399,9 @@ class WebSearchTool(ExternalTool[WebSearchArgs]):
             results: The sliced ``results`` list from the SearXNG response.
 
         Returns:
-            A numbered list with title, URL, and a trimmed snippet per entry.
+            A numbered list with title, URL, and a trimmed snippet per entry,
+            plus the publication details and full-text page of a result that
+            carries them.
         """
         entries: list[str] = []
         for i, result in enumerate(results, start=1):
@@ -317,5 +410,14 @@ class WebSearchTool(ExternalTool[WebSearchArgs]):
             snippet = str(result.get("content", "")).strip()
             if len(snippet) > _SNIPPET_MAX_CHARS:
                 snippet = snippet[:_SNIPPET_MAX_CHARS].rstrip() + "..."
-            entries.append(f"{i}. {title}\n   {result_url}\n   {snippet}")
+            lines = [f"{i}. {title}"]
+            details = self._paper_details(result)
+            if details:
+                lines.append(f"   {details}")
+            lines.append(f"   {result_url}")
+            html_url = self._http_url(result.get("html_url"))
+            if html_url and html_url != result_url:
+                lines.append(f"   Full text: {html_url}")
+            lines.append(f"   {snippet}")
+            entries.append("\n".join(lines))
         return "\n\n".join(entries)

@@ -248,7 +248,10 @@ class TestBlockingReply:
 
 
 def _contents(sse_text: str) -> list[str]:
-    """Return the payload of every SSE data line: delta content, or the raw line."""
+    """Return the payload of every SSE data line: delta text, or the raw line.
+
+    Status text, which travels as ``reasoning_content``, is marked as such.
+    """
     out: list[str] = []
     for line in sse_text.splitlines():
         if not line.startswith("data: "):
@@ -258,7 +261,11 @@ def _contents(sse_text: str) -> list[str]:
             out.append(payload)
             continue
         chunk = json.loads(payload)
-        out.append(chunk["choices"][0]["delta"]["content"] if chunk["choices"] else "<usage>")
+        if not chunk["choices"]:
+            out.append("<usage>")
+            continue
+        [(field, text)] = chunk["choices"][0]["delta"].items()
+        out.append(text if field == "content" else f"<{field}>{text}")
     return out
 
 
@@ -270,7 +277,6 @@ INTERNAL_CHAT = (
     "Something went wrong inside Golem. Please try again. If it keeps failing, "
     "pass the reference below to whoever runs this server."
 )
-SEPARATOR = "\n\n---\n\n"
 
 
 class _SilentFailingGraph:
@@ -300,8 +306,7 @@ class TestStreamReply:
         response = await failing.chat(stream=True, headers={"x-request-id": "rid-7"})
         assert response.status_code == 200
         assert _contents(response.text) == [
-            "> *[thinking]* Calling LLM...\n",
-            SEPARATOR,
+            "<reasoning_content>*[thinking]* Calling LLM...\n\n",
             f"{CONTEXT_LENGTH_CHAT}\n\nReference: rid-7",
             "[DONE]",
         ]
@@ -344,7 +349,7 @@ class TestStreamReply:
             "[DONE]",
         ]
 
-    async def test_no_separator_when_no_status_line_was_shown(self) -> None:
+    async def test_failure_before_any_status_line(self) -> None:
         graph = _SilentFailingGraph(BackendsExhaustedError("BACKEND-SECRET"))
         assert await _drain(graph, "rid-9") == [
             "The model server cannot be reached right now. It may be restarting or busy. "

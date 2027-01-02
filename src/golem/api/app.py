@@ -2,9 +2,10 @@
 
 import asyncio
 import logging
+import re
 import time
-from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
-from contextlib import asynccontextmanager
+from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Sequence
+from contextlib import aclosing, asynccontextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -15,10 +16,14 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import HTMLResponse, PlainTextResponse, RedirectResponse, StreamingResponse
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, SystemMessage
 from pydantic import ValidationError
+from starlette.types import Send
 
 from golem import tracing
-from golem.agent.prompts import resolve_golem_md
+from golem.agent.nodes import offers_view_image
+from golem.agent.prompts import current_date_line, resolve_golem_md
+from golem.agent.research.conversation import previous_exchange
 from golem.agent.research.graph import parse_continuation, research_recursion_limit
+from golem.agent.research.worker import _message_text
 from golem.agent.state import BudgetUsage
 from golem.api.dependencies import get_graph, setup_dependencies, teardown_dependencies
 from golem.api.error_reply import (
@@ -36,6 +41,7 @@ from golem.api.failures import (
     log_run_failed,
     mark_failure_on_root,
 )
+from golem.api.graph_run import GraphRun
 from golem.api.models import (
     ChatCompletionChoice,
     ChatCompletionRequest,
@@ -56,7 +62,9 @@ from golem.api.run_trace import (
 from golem.api.status_page import TracingStatus, render_status_page
 from golem.api.streaming import (
     CompletionEnvelope,
+    final_answer_text,
     format_done,
+    format_interim_report,
     format_status_event,
     format_token,
     format_usage_chunk,
@@ -67,6 +75,7 @@ from golem.config import (
     ConfigSource,
     GolemConfig,
     ResearchLimits,
+    TopologyConfig,
     describe_config_source,
     load_config,
 )
@@ -77,7 +86,7 @@ from golem.logging_config import configure_logging
 from golem.status import StatusEvent, current_correlation_id, new_correlation_id
 from golem.tools.provenance import activate, deactivate
 from golem.tracing import TraceMode, TracingRuntime
-from golem.urls import extract_urls
+from golem.urls import extract_user_urls
 
 logger = logging.getLogger(__name__)
 
@@ -85,9 +94,10 @@ logger = logging.getLogger(__name__)
 # keeps the connection alive; used to collapse repeated heartbeat status lines to
 # a single visible line per phase.
 _SSE_KEEPALIVE = ": keepalive\n\n"
-# Sent between the status lines and the answer (or the failure text), so the
-# answer renders as its own paragraph outside the status blockquote.
-_ANSWER_SEPARATOR = "\n\n---\n\n"
+# How much of the previous exchange a research follow-up shows the planner.
+_PREVIOUS_QUESTION_MAX_CHARS = 4_000
+_PREVIOUS_ANSWER_MAX_CHARS = 120_000
+_SOURCES_HEADING_RE = re.compile(r"^## Sources[ \t]*$", re.MULTILINE)
 
 # Minimal ASGI type aliases. Pure ASGI (not BaseHTTPMiddleware) so the bound
 # correlation ID propagates into the endpoint, graph nodes, and SSE generator,
@@ -169,10 +179,11 @@ def _convert_messages(raw: list[dict[str, Any]]) -> list[Any]:  # noqa: ANN401
     """Convert OpenAI-format message dicts to langchain-core message objects.
 
     Only ``user``, ``assistant``, and ``system`` roles are converted; others
-    (``tool``) are skipped, as is an assistant turn with no text.
-    The whole converted history is passed to the graph; a research
-    continuation then keeps only the latest user turn (see
-    ``_seed_research_state``).
+    (``tool``) are skipped, as is an assistant turn with no text. Golem's own
+    status lines are removed from assistant turns (see ``_convert_message``).
+    The whole converted history is returned. Quick sends all of it to the
+    model; Research reads the latest user turn plus the previous exchange or a
+    carried-forward report (see ``_seed_research_state``).
 
     Args:
         raw: List of OpenAI-format message dicts.
@@ -185,6 +196,7 @@ def _convert_messages(raw: list[dict[str, Any]]) -> list[Any]:  # noqa: ANN401
             list of content parts; the error names the message's index.
     """
     result: list[BaseMessage] = []
+    cleaned = 0
     for index, msg in enumerate(raw):
         try:
             converted = _convert_message(msg)
@@ -198,18 +210,34 @@ def _convert_messages(raw: list[dict[str, Any]]) -> list[Any]:  # noqa: ANN401
             ) from exc
         if converted is not None:
             result.append(converted)
+        original = msg.get("content")
+        if (
+            msg.get("role") == "assistant"
+            and isinstance(original, str)
+            and original != (converted.content if converted is not None else "")
+        ):
+            cleaned += 1
+    # The count only: the text is the user's conversation.
+    logger.debug("assistant history cleaned", extra={"assistant_turns_cleaned": cleaned})
     return result
 
 
 def _convert_message(msg: dict[str, Any]) -> BaseMessage | None:  # noqa: ANN401
     """Convert one OpenAI-format message dict, or return ``None`` to drop it.
 
+    A streamed reply comes back with its status lines in front of the answer.
+    They are removed from an assistant turn's text here, before any topology
+    reads the history, so a model never sees them as something it said.
+    Assistant content that is a list of parts, and every user and system turn,
+    passes unchanged.
+
     Args:
         msg: One OpenAI-format message dict.
 
     Returns:
         The langchain-core message, or ``None`` for a role that is not
-        converted and for an assistant turn with no text.
+        converted and for an assistant turn with no text, one that holds
+        only status lines included.
 
     Raises:
         pydantic.ValidationError: If the content has a type the message
@@ -231,6 +259,8 @@ def _convert_message(msg: dict[str, Any]) -> BaseMessage | None:  # noqa: ANN401
         # already drops their ``tool`` results, and an empty assistant turn
         # would trail the user's question and shadow the research
         # continuation marker, which only the latest assistant turn carries.
+        if isinstance(content, str):
+            content = final_answer_text(content)
         if not content:
             return None
         return AIMessage(content=content)
@@ -498,6 +528,13 @@ def create_app(config: GolemConfig | None = None) -> FastAPI:
         if not messages:
             raise InvalidRequestError("No messages provided.", param="messages")
         user_urls = react_user_urls(messages)
+        # Research decides this per worker, like its registry.
+        view_image = topology.builder != "research" and _quick_offers_view_image(
+            request.app, cfg, topology
+        )
+        # Once per request, carried in state: every call of a run states the
+        # same date, even when the run crosses midnight.
+        date_line = current_date_line(cfg.timezone)
 
         # The research topology runs over ResearchState with a per-run golem.md
         # snapshot, a wall-clock deadline, and a recursion limit sized to its
@@ -507,7 +544,12 @@ def create_app(config: GolemConfig | None = None) -> FastAPI:
         if topology.builder == "research" and isinstance(topology.limits, ResearchLimits):
             golem_md = resolve_golem_md(cfg.project_context_file)
             initial_state = _seed_research_state(
-                messages, topology.limits, correlation_id, golem_md
+                messages,
+                topology.limits,
+                correlation_id,
+                golem_md,
+                date_line,
+                stream=body.stream,
             )
             recursion_limit = research_recursion_limit(topology.limits)
         else:
@@ -516,6 +558,7 @@ def create_app(config: GolemConfig | None = None) -> FastAPI:
                 "messages": messages,
                 "status_updates": [],
                 "correlation_id": correlation_id,
+                "date_line": date_line,
                 "budget_usage": initial_budget,
             }
         # The checkpointer thread_id is a fresh server-generated id per
@@ -564,7 +607,7 @@ def create_app(config: GolemConfig | None = None) -> FastAPI:
                 if include_usage
                 else None
             )
-            return StreamingResponse(
+            return _GraphStreamingResponse(
                 _stream_graph(
                     graph,
                     initial_state,
@@ -572,6 +615,7 @@ def create_app(config: GolemConfig | None = None) -> FastAPI:
                     correlation_id,
                     recursion_limit=recursion_limit,
                     user_urls=None if topology.builder == "research" else user_urls,
+                    view_image=view_image,
                     usage_envelope=usage_envelope,
                 ),
                 media_type="text/event-stream",
@@ -586,13 +630,16 @@ def create_app(config: GolemConfig | None = None) -> FastAPI:
         # installed here. A ContextVar set inside a graph node would not survive
         # to the next node, and ReAct records a search in one tools turn and
         # fetches in a later one.
-        react_token = None if topology.builder == "research" else activate(user_urls)
+        react_token = (
+            None if topology.builder == "research" else activate(user_urls, view_image=view_image)
+        )
         # The usage tally, unlike the registry, is one per request for both
         # topologies: every LLM call of the run, research workers included,
         # records into it.
         usage_tally, usage_token = activate_usage_tally()
+        run = GraphRun(graph, config, thread_id=thread_id, correlation_id=correlation_id)
         try:
-            result = await graph.ainvoke(initial_state, config=config)
+            result = await run.invoke(initial_state)
         except RUN_FAILURE_TYPES as exc:
             # An expected way for a run to end: a backend refused, failed, timed
             # out or could not be reached. Nothing has been sent yet, so the
@@ -604,6 +651,7 @@ def create_app(config: GolemConfig | None = None) -> FastAPI:
             mark_failure_on_root(failure)
             return failure_response(failure)
         finally:
+            run.close()
             _log_request_usage(usage_tally, correlation_id=correlation_id, thread_id=thread_id)
             if tracing.is_active():
                 tracing.annotate(tracing.REQUEST_SCOPE, usage_attributes(usage_tally))
@@ -647,6 +695,7 @@ def create_app(config: GolemConfig | None = None) -> FastAPI:
                     rounds=run_summary.rounds,
                     stop_reason=run_summary.stop_reason,
                     stopped_on_limit=run_summary.stopped_on_limit,
+                    report_outcome=run_summary.report_outcome,
                     findings=run_summary.findings,
                     usage=usage,
                     llm_calls=usage_tally.llm_calls,
@@ -660,11 +709,56 @@ def create_app(config: GolemConfig | None = None) -> FastAPI:
     return app
 
 
+def _limit_text(text: str, max_chars: int) -> str:
+    """Return ``text`` cut to ``max_chars`` at a line break.
+
+    Args:
+        text: The text to limit.
+        max_chars: The most characters to keep.
+
+    Returns:
+        ``text`` unchanged when it fits, otherwise its whole lines that fit, or
+        its first ``max_chars`` characters when the first line alone is longer.
+    """
+    if len(text) <= max_chars:
+        return text
+    cut = text.rfind("\n", 0, max_chars + 1)
+    return text[: cut if cut > 0 else max_chars]
+
+
+def _limit_answer(text: str) -> str:
+    """Return an earlier answer limited in length, with its source list whole.
+
+    A follow-up may ask about any of the sources, so the text before the last
+    ``## Sources`` heading gives way first.
+
+    Args:
+        text: The earlier answer.
+
+    Returns:
+        ``text`` unchanged when it fits. Otherwise its beginning, cut at a line
+        break, and everything from that heading on. Without such a heading, or
+        when that part alone is over the limit, ``text`` cut from the end.
+    """
+    if len(text) <= _PREVIOUS_ANSWER_MAX_CHARS:
+        return text
+    headings = list(_SOURCES_HEADING_RE.finditer(text))
+    if headings:
+        start = headings[-1].start()
+        room = _PREVIOUS_ANSWER_MAX_CHARS - (len(text) - start) - len("\n\n")
+        if room >= 0:
+            return f"{_limit_text(text[:start], room).rstrip()}\n\n{text[start:]}"
+    return _limit_text(text, _PREVIOUS_ANSWER_MAX_CHARS)
+
+
 def _seed_research_state(
     messages: list[BaseMessage],
     limits: ResearchLimits,
     correlation_id: str,
     golem_md: str,
+    date_line: str = "",
+    *,
+    stream: bool = False,
 ) -> dict[str, Any]:
     """Seed the initial ``ResearchState`` for a research run.
 
@@ -678,13 +772,18 @@ def _seed_research_state(
     the prior report is carried forward as decompose context and only the new
     user turn is kept as the query, so context stays bounded. Budgets, deadline,
     round, and findings always start fresh, so each continuation is its own
-    bounded run. A request without the marker seeds a fresh run unchanged.
+    bounded run. A request without the marker seeds a fresh run; when an earlier
+    question was answered in the conversation, that question and its answer are
+    seeded too, so decompose can tell what a follow-up refers to.
 
     Args:
         messages: The converted request messages (the conversation history).
         limits: The research topology's nested limits.
         correlation_id: The request's correlation id.
         golem_md: The resolved golem.md snapshot for this run.
+        date_line: The request's date line, or ``""`` for none.
+        stream: Whether the reply is streamed. Only a streamed run can send an
+            interim report.
 
     Returns:
         A fully populated ``ResearchState`` as a plain dict.
@@ -694,8 +793,15 @@ def _seed_research_state(
     if carry_forward is not None:
         latest_user = next((m for m in reversed(messages) if isinstance(m, HumanMessage)), None)
         seeded_messages = [latest_user] if latest_user is not None else messages
+        exchange = None
     else:
         seeded_messages = messages
+        exchange = previous_exchange(messages)
+    previous_question: str | None = None
+    previous_answer: str | None = None
+    if exchange is not None:
+        previous_question = _limit_text(exchange[0], _PREVIOUS_QUESTION_MAX_CHARS)
+        previous_answer = _limit_answer(exchange[1])
     return {
         "messages": seeded_messages,
         "findings": [],
@@ -707,9 +813,16 @@ def _seed_research_state(
         "stopped_on_limit": False,
         "stop_reason": None,
         "report": None,
+        "report_outcome": None,
         "carry_forward": carry_forward,
+        "previous_question": previous_question,
+        "previous_answer": previous_answer,
+        "interim_requested": stream and limits.interim_report,
+        "query_context": None,
+        "earlier_pictures": [],
         "correlation_id": correlation_id,
         "golem_md": golem_md,
+        "date_line": date_line,
         "status_updates": [],
     }
 
@@ -720,8 +833,9 @@ def react_user_urls(messages: Sequence[BaseMessage]) -> list[str]:
     Reads every human turn, not just the latest: ReAct is multi-turn, so a URL
     pasted in turn 1 and followed up on in turn 4 must still classify as ``USER``
     when it is fetched. This deliberately differs from the research topology,
-    which seeds from the latest query plus the carried-forward report because a
-    continuation discards prior history.
+    which seeds from what its planner reads: the latest query plus the previous
+    exchange or the carried-forward report. Only the text of a turn is read: an
+    attached image's address or data is not a link the user gave.
 
     Args:
         messages: The converted request messages (full conversation history).
@@ -734,13 +848,31 @@ def react_user_urls(messages: Sequence[BaseMessage]) -> list[str]:
     for message in messages:
         if not isinstance(message, HumanMessage):
             continue
-        content = message.content
-        text = content if isinstance(content, str) else str(content)
-        for url in extract_urls(text):
+        for url in extract_user_urls(_message_text(message)):
             if url not in seen:
                 seen.add(url)
                 urls.append(url)
     return urls
+
+
+def _quick_offers_view_image(app: FastAPI, config: GolemConfig, topology: TopologyConfig) -> bool:
+    """Return whether a ReAct topology's model is offered ``view_image``.
+
+    Args:
+        app: The application, which holds the tool registry.
+        config: The loaded Golem config.
+        topology: The ReAct topology.
+
+    Returns:
+        The same answer the graph builder reached at startup.
+    """
+    backend = topology.role_backends["default"]
+    # The builder has refused a list already; this narrows the type.
+    if not isinstance(backend, str):
+        return False
+    return offers_view_image(
+        app.state.registry, vision="vision" in config.backends[backend].capabilities
+    )
 
 
 def _resolve_topology(config: GolemConfig, model_name: str) -> str:
@@ -766,6 +898,25 @@ def _resolve_topology(config: GolemConfig, model_name: str) -> str:
     raise ModelNotFoundError(f"Model '{model_name}' not found.")
 
 
+class _GraphStreamingResponse(StreamingResponse):
+    """A streaming response that closes its body when it ends, however it ends.
+
+    Starlette leaves the body generator of a client that went away to the garbage
+    collector, so the graph behind it would run on until then.
+    """
+
+    async def stream_response(self, send: Send) -> None:
+        """Send the body, then close it.
+
+        Args:
+            send: The ASGI send callable.
+        """
+        body = self.body_iterator
+        assert isinstance(body, AsyncGenerator)  # _stream_graph is the only caller's body
+        async with aclosing(body):
+            await super().stream_response(send)
+
+
 async def _stream_graph(
     graph: Any,  # noqa: ANN401
     initial_state: dict[str, Any],  # noqa: ANN401
@@ -774,16 +925,16 @@ async def _stream_graph(
     *,
     recursion_limit: int | None = None,
     user_urls: Sequence[str] | None = None,
+    view_image: bool = False,
     usage_envelope: CompletionEnvelope | None = None,
 ) -> AsyncIterator[str]:
     """Drive the graph and yield SSE chunks in real time.
 
     Status events emitted by nodes through the LangGraph custom stream are
-    formatted as visible markdown and yielded as they occur. Once the graph
-    completes, a separator is emitted (when any status was shown) so the
-    final answer renders as its own paragraph outside the status blockquote,
-    followed by the final assistant message, the usage chunk when requested,
-    and the terminal sentinel. A run that raises ends the same way, with a
+    sent as reasoning text as they occur, except an interim report, which is
+    sent as answer text. Once the graph completes, the final assistant message
+    follows as answer text, then the usage chunk when requested, and the
+    terminal sentinel. A run that raises ends the same way, with a
     fixed failure text (see :mod:`golem.api.failures`) in place of the answer;
     nothing is re-raised.
 
@@ -796,6 +947,7 @@ async def _stream_graph(
             the default (the research topology sets one sized to its round cap).
         user_urls: URLs from the user's own turns, seeding a provenance registry
             for the whole run. ``None`` for research, which seeds per worker.
+        view_image: Whether that registry says the model is offered ``view_image``.
         usage_envelope: The completion's id, created timestamp and model when
             the client asked for ``stream_options.include_usage``; the stream
             then ends with one usage chunk before ``[DONE]``. ``None`` sends no
@@ -811,19 +963,19 @@ async def _stream_graph(
         "Starting stream",
         extra={"correlation_id": correlation_id, "thread_id": thread_id},
     )
-    saw_status = False
     last_visible: tuple[str, str, str] | None = None
     # Torn down in a finally rather than after the loop, so an early client
     # disconnect (which closes this generator with GeneratorExit, not an
     # Exception) cannot leave a registry installed to misattribute a later request.
-    token = None if user_urls is None else activate(user_urls)
+    token = None if user_urls is None else activate(user_urls, view_image=view_image)
     # Installed here, in the generator body, because this body runs in the
     # response's stream task after chat_completions has returned; installing it
     # in the endpoint would not reach the graph. Held locally so the usage chunk
     # after the finally can still read it once it is deactivated.
     usage_tally, usage_token = activate_usage_tally()
+    run = GraphRun(graph, config, thread_id=thread_id, correlation_id=correlation_id)
     try:
-        async for event in graph.astream(initial_state, config, stream_mode="custom"):
+        async for event in run.events(initial_state):
             if isinstance(event, StatusEvent):
                 # One visible line per phase. A status identical to the last
                 # visible one (a heartbeat re-emitting the same line) becomes an
@@ -833,8 +985,10 @@ async def _stream_graph(
                     yield _SSE_KEEPALIVE
                     continue
                 last_visible = key
-                saw_status = True
-                yield format_status_event(event)
+                if event.event_type == "interim_report":
+                    yield format_interim_report(event.summary)
+                else:
+                    yield format_status_event(event)
         snapshot = await graph.aget_state(config)
         if tracing.is_active():
             tracing.annotate(
@@ -843,8 +997,6 @@ async def _stream_graph(
         final = snapshot.values["messages"][-1]
         content: str = final.content if hasattr(final, "content") else ""
         if content:
-            if saw_status:
-                yield format_token(_ANSWER_SEPARATOR)
             yield format_token(content)
     except (asyncio.CancelledError, GeneratorExit):
         # A client disconnect ends this generator early: by cancellation of the
@@ -865,12 +1017,11 @@ async def _stream_graph(
         tracing.record_exception(exc, scope=tracing.REQUEST_SCOPE)
         failure = classify_failure(exc)
         mark_failure_on_root(failure)
-        # A fixed text in place of the answer, sent the way an answer is: after
-        # the separator when status lines were shown, through format_token.
-        if saw_status:
-            yield format_token(_ANSWER_SEPARATOR)
+        # A fixed text in place of the answer, sent the way an answer is.
         yield format_token(failure_chat_text(failure, correlation_id))
     finally:
+        # The final state has been read, or never will be.
+        run.close()
         # Logged here, not after the finally: a client disconnect cancels this
         # generator, skipping everything below, so the log is the only record of
         # what a cancelled run consumed.

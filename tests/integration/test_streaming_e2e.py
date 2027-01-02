@@ -62,9 +62,10 @@ async def test_stream_graph_streams_status_then_final_answer(test_config: GolemC
     answer_idx = next(i for i, c in enumerate(chunks) if "The answer is 4." in c)
     assert status_idx < answer_idx
 
-    # A separator divides the status block from the final answer.
-    sep_idx = next(i for i, c in enumerate(chunks) if "---" in c)
-    assert status_idx < sep_idx < answer_idx
+    # Status and answer travel in different delta fields, so nothing divides them.
+    assert '"reasoning_content"' in chunks[status_idx]
+    assert '"content"' in chunks[answer_idx]
+    assert "---" not in body
 
 
 async def test_stream_graph_ends_with_done_sentinel(test_config: GolemConfig) -> None:

@@ -29,18 +29,23 @@ Quick is offered every registered tool and is bounded by an LLM-call, tool-call 
 
 ### Research (bounded supervisor and workers)
 
-A supervisor splits the question into non-overlapping subtasks, dispatches one isolated worker per subtask in parallel, assesses what came back, and either runs another round or writes a cited report. When the question plainly needs no fresh information it answers directly instead.
+A supervisor splits the question into non-overlapping subtasks, dispatches one isolated worker per subtask in parallel, assesses what came back, and either runs another round or writes a cited report. When the question plainly needs no fresh information it answers directly instead, and when it cannot be planned well without knowing more it asks you one question first.
 
 ```
-decompose --answer--> direct answer
+decompose --answer--> direct answer (or one clarifying question)
 decompose --plan----> run_round (one worker per subtask, in parallel)
 run_round -> assess --continue--> run_round
                     --done------> synthesize -> cited report
 ```
 
-- **Workers** are ReAct loops restricted to the `research`-tagged tools (`web_search` and `fetch_webpage`), each with its own LLM-call, tool-call and token budget.
-- **Bounds.** A round cap, a supervisor budget and a wall-clock deadline stop the research phase. A stopped run still writes its report (synthesis is exempt from the deadline) and ends it with an offer to continue. The next message in that conversation starts a fresh bounded run that carries the previous report forward.
-- **Citations.** The report cites sources inline as `[n]`, drawn only from a numbered set built from the pages workers actually fetched. A citation that does not resolve gets one repair attempt and is then stripped, and a `## Sources` list of the cited pages follows the report text (every gathered page when no citation survives). Remaining gaps (angles a worker could not cover, empty or failed subtasks) are handed to synthesis to state in the report.
+- **Workers** are ReAct loops restricted to the `research`-tagged tools (`web_search`, `fetch_webpage`, `calculator` and, with a vision backend, `view_image`), each with its own LLM-call, tool-call and token budget.
+- **Bounds.** A round cap, a supervisor budget and a wall-clock deadline stop the research phase. A stopped run still writes its report (synthesis is exempt from the deadline) and ends it with an offer to continue. A report cut off at its length limit carries a notice instead of that offer. The next message in that conversation starts a fresh bounded run that carries the previous report forward.
+- **Follow-ups.** The planner also sees the previous question and its answer, so "which of these is best?" works. It answers from the earlier report when that already holds the answer, and otherwise plans new research that names everything in full. Workers, the assessment and the report writer never see the earlier report.
+- **One question first.** When different likely answers would send the research in different directions (a purchase without a budget, a name with two meanings), the planner may ask one short question instead of guessing. Your reply is read together with the original question; "go ahead" leaves the choice to Golem. It never asks twice in a row, and `limits.clarify: false` turns it off.
+- **Interim report.** In a streamed run, the worker model writes a short interim report after the first round while the supervisor assesses the findings, so there is something to read while the full report is being made. It is not part of the report. `limits.interim_report: false` turns it off.
+- **Images.** A supervisor backend that lists `vision` sees the images attached to the question and describes what matters for the research to the workers. Without `vision` it is told that there are images it cannot see. Workers can open an attached image, and pictures on the pages they read, with `view_image`, whole or one region cut from the original at full detail; a follow-up can use the images of the question before it; the report then lists, in a section written by code, which pictures were opened and which could not be. Small things in a photo, such as an account number in the background, can be read this way, and a worker's searches go to an outside service. Workers are told not to put private details from an attached picture into a search or a web address unless their subtask asks for it. That is an instruction to the model, not a guarantee.
+- **Pages you name.** You can name a page with or without `https://`, in letters of any script (`münchen.de`). If no worker could open it, a note above the report says so.
+- **Citations.** Workers mark each claim with the page it came from, and code turns those marks into the report's source numbers. The report cites sources inline as `[n]`, drawn only from a numbered set built from the pages workers actually fetched. A citation that does not resolve gets one repair attempt and is then stripped, and a `## Sources` list of the cited pages follows the report text (every gathered page when no citation survives). Remaining gaps (angles a worker could not cover, empty or failed subtasks) are handed to synthesis to state in the report.
 - **Placement.** Every Research LLM call goes through the admission layer described below, so workers run concurrently across backends up to their free slots.
 
 ## Architecture
@@ -63,7 +68,8 @@ FastAPI: model id -> topology -> compiled LangGraph graph
                    HealthMonitor (probes backends and tools) --> GET /health, GET /
 
 Tools (ToolRegistry, loaded from tools_manifest):
-    get_current_datetime, calculator, web_search -> SearXNG, fetch_webpage -> Browserless
+    get_current_datetime, calculator, web_search -> SearXNG, fetch_webpage -> Browserless,
+    view_image -> the image's own host
 ```
 
 - **API** (`golem/api/`): the OpenAI-compatible routes, SSE streaming of status lines, `/health` and the HTML status page. It holds no agent logic.
@@ -72,7 +78,7 @@ Tools (ToolRegistry, loaded from tools_manifest):
 - **Admission layer** (`golem/llm/admission.py`): places each Research call on the first healthy backend for its role that has a free slot (a slot is one in-flight call), waits for a slot up to the run deadline, fails over to the next candidate on a transport error, and falls back to the supervisor backend when no worker backend is healthy.
 - **Tools** (`golem/tools/`): the `BaseTool` and `ExternalTool` base classes, the manifest-loaded registry, per-tool concurrency caps and URL provenance tracking.
 - **Health** (`golem/health/`): a background monitor that probes each backend by its `server_type` (liveness, plus Prometheus metrics for llama-server and vLLM to tell idle from busy and detect stalled decoding) and each external tool. It feeds `/health`, the status page and Research placement.
-- **Status streaming** (`golem/status.py`): nodes emit status events that reach the client as markdown blockquote lines, labelled `golem` for Quick and `Supervisor` or `Researcher:<label>` for Research.
+- **Status streaming** (`golem/status.py`): nodes emit status events that reach the client as reasoning text (`delta.reasoning_content`), labelled `golem` for Quick and `Supervisor` or `Researcher:<label>` for Research.
 
 ## Reference deployment
 
@@ -89,7 +95,7 @@ Host-side tooling for the vLLM worker (launch scripts, systemd units, the engine
 
 - Python 3.13+ and [uv](https://docs.astral.sh/uv/).
 - One or more OpenAI-compatible model servers that support tool calling: llama-server (launch it with `--metrics` for occupancy probes), vLLM, or a generic server (probed for liveness only).
-- Optional, for the research tools: [SearXNG](https://github.com/searxng/searxng) with its JSON output format enabled (`web_search` requests `format=json`) and [Browserless](https://github.com/browserless/browserless) (`fetch_webpage`).
+- Optional, for the research tools: [SearXNG](https://github.com/searxng/searxng) with its JSON output format enabled (`web_search` requests `format=json`; its scholarly search also needs a science engine enabled) and [Browserless](https://github.com/browserless/browserless) (`fetch_webpage`).
 - For the container workflow: Docker with the compose plugin, and `zstd` for `make save`.
 
 ## Quickstart (local)
@@ -125,20 +131,23 @@ Golem checks no API key. Each topology appears as one model whose id is its `dis
 
 **Context compaction breaks Research continuation.** Open WebUI's context compaction triggers on that reported figure. On the turn after a limit-stopped research report it can summarize the report away, and with it the continuation marker, so Golem starts a fresh run on the literal follow-up text. Keep compaction off, or leave the Usage capability off for Golem Research. If compaction is on for other models, set its Context Compaction Model to a non-Golem model; otherwise the chat model writes the summary, which on Golem Research is a full research run.
 
-What appears in the chat: status lines while the run works, then a `---` separator and the final answer in one chunk. A Quick turn looks like:
+What appears in the chat: status lines while the run works, in one collapsible block, then the final answer in one chunk. Status travels as `delta.reasoning_content` and the answer as `delta.content`. A client that ignores `reasoning_content` shows nothing until the answer starts. The status text of a Quick turn looks like:
 
 ```
-> *[thinking]* Calling LLM...
-> **[golem]** calculator({"expression": "sqrt(144)"})
-> **[golem]** calculator -> success
-> *[thinking]* Calling LLM...
+*[thinking]* Calling LLM...
 
----
+**[golem]** calculator({"expression": "sqrt(144)"})
 
-The square root of 144 is 12.
+**[golem]** calculator -> success
+
+*[thinking]* Calling LLM...
 ```
 
 In Quick, each LLM call adds a `Calling LLM...` line. `[thinking]` lines carry no agent label; in Research the other lines carry `Supervisor` or `Researcher:<label>`. A status line identical to the previous one is sent as an SSE keepalive comment instead of being repeated.
+
+A streamed Research run also sends its interim report as `delta.content`, between a line that says what it is and an end line, with the full report below it.
+
+Open WebUI sends the answer text back on the next turn, and with a connection's Provider on Default not the reasoning text. Golem removes an interim report from earlier assistant turns before any model reads them, and also the status lines that older chats still hold in their answers, and drops a turn whose run never answered.
 
 | Endpoint | Description |
 |---|---|
@@ -247,7 +256,7 @@ With `VERSION` unset, compose runs `resonantfield/golem:latest`, which the tarba
 
 ## Configuration
 
-Golem reads `golem.yaml` from its working directory at startup (`/app/golem.yaml` in the container). Start from [golem.yaml.example](golem.yaml.example), which ships both topologies and all four tools in the reference layout. A minimal config with the same shape:
+Golem reads `golem.yaml` from its working directory at startup (`/app/golem.yaml` in the container). Start from [golem.yaml.example](golem.yaml.example), which ships both topologies and all five tools in the reference layout. A minimal config with the same shape:
 
 ```yaml
 backends:
@@ -262,6 +271,7 @@ backends:
     model_name: "your-worker-model"
     capabilities: [text, vision, reasoning]
     server_type: vllm
+    max_context_tokens: 32768   # research workers wrap up when their context nears it
     slots: 4                    # concurrent calls the research admission layer places here
 
 topologies:
@@ -278,7 +288,7 @@ topologies:
       worker: [worker-llm]      # a list in priority order
     limits:
       supervisor: {max_llm_calls: 20, max_tool_calls: 0, max_total_tokens: 120000}
-      worker: {max_llm_calls: 12, max_tool_calls: 20, max_total_tokens: 32000}
+      worker: {max_llm_calls: 100, max_tool_calls: 160, max_total_tokens: 5000000}
       max_workers: 9
       max_rounds: 4
       max_wall_clock_seconds: 600
@@ -289,6 +299,7 @@ tools_manifest:
   - golem.tools.calculator.CalculatorTool
   - golem.tools.web_search.WebSearchTool
   - golem.tools.fetch_webpage.FetchWebpageTool
+  - golem.tools.view_image.ViewImageTool
 ```
 
 Top-level keys can be overridden with `GOLEM_`-prefixed environment variables (for example `GOLEM_LOG_LEVEL=DEBUG`). The research tools read `SEARXNG_URL`, `BROWSERLESS_URL` and `BROWSERLESS_TOKEN`, without the prefix. [docs/configuration.md](docs/configuration.md) lists every setting with its default and constraints, marks the few that are accepted but not yet used, and covers the environment variables, load precedence and validation.
@@ -296,9 +307,9 @@ Top-level keys can be overridden with `GOLEM_`-prefixed environment variables (f
 ## Observability
 
 - **Logging.** Golem logs through structlog, with three independent knobs, each with a `GOLEM_` override: `log_level` (the root level), `log_format` (`json`, `console`, or `auto`: console at `DEBUG`, JSON otherwise) and `log_third_party_level` (the `httpx`, `httpcore` and `uvicorn.access` loggers, default `WARNING`). In JSON output a logged exception's traceback is rendered as text under the `exception` key. The log handler replaces the query string of any logged `httpx.URL` with `?<redacted>`, so httpx's `HTTP Request:` lines do not carry the Browserless token or search queries. The page-extraction libraries are pinned to `ERROR` so their warnings do not copy fetched page text into the logs.
-- **Correlation IDs.** Each request gets a correlation ID (UUID7), reused from an inbound `x-request-id` or `x-correlation-id` header when present and returned as `x-request-id`. It is bound to every log line of the request and threaded into agent state and status events. The checkpointer thread is a separate server-generated id, so a reused client header never aliases a run. Error replies carry `x-request-id` too, the 500 for an unexpected failure included, and a failed stream prints the id as its `Reference:` line.
+- **Correlation IDs.** Each request gets a correlation ID (UUID7), reused from an inbound `x-request-id` or `x-correlation-id` header when present and returned as `x-request-id`. It is bound to every log line of the request and threaded into agent state and status events. The checkpointer thread is a separate server-generated id, so a reused client header never aliases a run, and it is deleted when the request is over. Error replies carry `x-request-id` too, the 500 for an unexpected failure included, and a failed stream prints the id as its `Reference:` line.
 - **Per-run log lines.** Every graph run logs a `graph invoke` line (thread id, topology, state keys) and a `request usage` line (summed prompt and completion tokens and call counts), including runs a client disconnect cut short.
-- **Tracing (optional).** With an OTLP/HTTP endpoint configured under `observability.tracing`, Golem exports an OpenTelemetry trace per chat request to a trace store such as Phoenix: one root span, and beneath it a span for every graph node, research worker, admission decision, LLM call (the request as sent, the reply, reasoning and token counts) and tool call. A switch on the status page turns tracing on for ordinary traffic, and a request carrying `x-golem-trace: 1` is always traced, into a separate eval project. Export runs in the background and never fails a request. Spans carry a status: OK when their work finished, ERROR when an exception left them, the reply status was 400 or above, the run failed (the root span then also carries `golem.failure.kind`) or a tool reported failure; a failed tool marks only its own span, and a client disconnect leaves the root unset. A traced reply, error replies included, carries the trace id in `x-golem-trace-id`. Research spans also record the wall clock left when each assessment starts (`golem.assess.*`) and what the worker finalize trim removed (`golem.finalize.transcript.*`). Traces hold full request content, client system prompts included. Setup, the per-request rules and the privacy note are in [docs/configuration.md](docs/configuration.md#tracing).
+- **Tracing (optional).** With an OTLP/HTTP endpoint configured under `observability.tracing`, Golem exports an OpenTelemetry trace per chat request to a trace store such as Phoenix: one root span, and beneath it a span for every graph node, research worker, admission decision, LLM call (the request as sent, the reply, reasoning and token counts) and tool call. A switch on the status page turns tracing on for ordinary traffic, and a request carrying `x-golem-trace: 1` is always traced, into a separate eval project. Export runs in the background and never fails a request. Spans carry a status: OK when their work finished, ERROR when an exception left them, the reply status was 400 or above, the run failed (the root span then also carries `golem.failure.kind`) or a tool reported failure; a failed tool marks only its own span, and a client disconnect leaves the root unset. A traced reply, error replies included, carries the trace id in `x-golem-trace-id`. Research spans also record whether the planner was shown a previous exchange (`golem.follow_up`), the wall clock left when each assessment starts (`golem.assess.*`) and what the worker finalize trim removed (`golem.finalize.transcript.*`). Traces hold full request content, client system prompts included. Setup, the per-request rules and the privacy note are in [docs/configuration.md](docs/configuration.md#tracing).
 - **Health.** The monitor probes backends and tools at startup and then every `health_interval` seconds (`health_timeout` per probe). Only a down backend marks the system `degraded`; a down tool is shown but does not. A request-path transport failure marks a backend down until the next probe sees it answer.
 
 ## Adding tools
@@ -331,7 +342,7 @@ class ReverseTextTool(BaseTool[ReverseArgs]):
         return ToolResult(success=True, data=args.text[::-1])
 ```
 
-Use `ExternalTool[ArgsT]` for a tool backed by an HTTP service. Set `health_path`, resolve connection config from the environment in `__init__`, and implement `_execute()` (not `execute()`), which returns the text for the agent and the citable sources it read. The base class adds a health check that feeds the monitor and `/health`, an invoke-time availability gate with readable "currently unavailable" messages, and a concurrency cap (`max_concurrency`, default 64; `web_search` and `fetch_webpage` use 3).
+Use `ExternalTool[ArgsT]` for a tool backed by an HTTP service. Set `health_path`, resolve connection config from the environment in `__init__`, and implement `_execute()` (not `execute()`), which returns the text for the agent and the citable sources it read. The base class adds a health check that feeds the monitor and `/health`, an invoke-time availability gate with readable "currently unavailable" messages, and a concurrency cap (`max_concurrency`, default 64; `web_search` and `fetch_webpage` use 3, and scholarly searches run one at a time).
 
 ```python
 import os
@@ -397,7 +408,7 @@ Notes:
 
 - Quick is offered every registered tool; Research workers only those whose tags include `research`.
 - Soft results (an unavailable service, a known HTTP failure, an informational empty result) return as `success=True` text the agent reads as content. Raise `ToolError` for a failure the agent should see as one.
-- A tool that shows the agent URLs it may want to read next should record them with `golem.tools.provenance.record_searched`, as `web_search` does; otherwise `fetch_webpage` refuses them as model-invented.
+- A tool that shows the agent URLs it may want to read next should record them with `golem.tools.provenance.record_searched`, as `web_search` does; otherwise `fetch_webpage` and `view_image` refuse them as model-invented.
 - The image installs only `src/golem`, so for a container deployment the tool must live in the package (for example `src/golem/tools/`) or in a custom image.
 - [calculator.py](src/golem/tools/calculator.py) and [web_search.py](src/golem/tools/web_search.py) are the reference implementations.
 
@@ -430,13 +441,13 @@ Notes:
 
 - **Quick bypasses the admission layer.** Quick calls its backend directly, so its calls are not counted against any backend's `slots`. If Quick shares a single-slot backend with the Research supervisor, a Quick request during a research run takes that backend's only slot unannounced and one of the two calls queues inside the server; the status page flags a waiting count on supervisor backends for this reason.
 - **Request `temperature` and `max_tokens` are ignored.** They are accepted for compatibility; Golem applies its own sampling settings.
-- **Research reads only the latest user turn**, plus the carried-forward report on a continuation. Earlier turns and client system prompts (such as Open WebUI's) do not reach it. Quick receives the whole history and merges client system prompts beneath its own.
+- **Research reads only the latest user turn and the previous exchange** (the question before it and its answer), or the carried-forward report on a continuation. Of the earlier research it knows only what the report says: findings that did not reach the report are not available. Older turns and client system prompts (such as Open WebUI's) do not reach it. Quick receives the whole history and merges client system prompts beneath its own.
+- **Images need `vision` in the config.** A backend that does not list it under `capabilities` gets no images, Quick's included.
 - **The final answer is not token-streamed.** Status lines stream live; the answer arrives as one chunk when the run finishes.
 - **A failed stream ends with a fixed message, not an HTTP error.** A streamed request has already answered 200 when the run starts, so a failure arrives as a short text and a reference id in place of the answer (see [Error replies](#error-replies)). The stream carries no machine-readable error, and the text becomes part of the chat history the client resends.
 - **A llama-server context overflow is not recognized as one.** Only vLLM's context-length error text is matched today; other servers' overflows are reported as `backend_rejected`.
-- **Checkpoints accumulate.** Both graphs use LangGraph's in-memory `MemorySaver` with a fresh thread per request, and nothing deletes old threads, so memory use grows for the life of the process. This is inferred from the code, not measured.
 - **No authentication.** Run Golem on a trusted network or behind a proxy that adds auth.
-- **`fetch_webpage` refuses URLs the model invented.** A fetchable URL must come from a user message, a `web_search` result or a link on a page already fetched in the same run (in Research, by the same worker). Asking for a page by a URL the model has to guess gets a refusal telling it to search instead.
+- **`fetch_webpage` and `view_image` refuse URLs the model invented.** A fetchable URL must come from a user message, a `web_search` result or a link or picture on a page already fetched in the same run (in Research, by the same worker, or one that an earlier round opened). Asking for a page by a URL the model has to guess gets a refusal telling it to search instead.
 - **Open WebUI context compaction breaks Research continuation** when usage is reported; see [Using with Open WebUI](#using-with-open-webui).
 - **uvicorn's own log lines stay plain text in the container.** Under the container command and `make serve` (the uvicorn CLI), uvicorn's startup, access and error lines keep uvicorn's format. Everything else follows `log_format`. `python -m golem` routes uvicorn's lines through structlog too.
 
@@ -446,7 +457,7 @@ Golem is developed with AI assistance. Claude Code implements each change from a
 
 ## Roadmap
 
-The milestone history and what comes next are in the Roadmap section of [docs/architecture.md](docs/architecture.md). Shipped in v0.2.1 (M2.5): OpenTelemetry tracing to Phoenix, and clear replies for failed requests. Planned: measuring `MemorySaver` checkpoint growth (0.2.x) and final-answer token streaming.
+The milestone history and what comes next are in the Roadmap section of [docs/architecture.md](docs/architecture.md). Shipped in v0.2.1 (M2.5): OpenTelemetry tracing to Phoenix, and clear replies for failed requests. Planned: final-answer token streaming.
 
 ## License
 

@@ -16,8 +16,9 @@ backends:
     # Sent as each request's `model` field and compared on the status page
     # with the model the server reports.
     model_name: "your-supervisor-model-id"
-    # Required. Only `vision` is read: the status page compares it with what
-    # the server reports.
+    # Required. Only `vision` has an effect: images are sent to a backend only
+    # when it is listed. The status page compares it with what the server
+    # reports.
     capabilities: [text, vision, reasoning]
     # server_type selects the health-probe strategy. llama-server must be
     # launched with --metrics for rich probing (occupancy, token progress);
@@ -37,15 +38,30 @@ backends:
     # bounded by limits.supervisor_stall_timeout_seconds (silence, default
     # 90 s); for them this value caps only connect, write and pool waits.
     llm_request_timeout_seconds: 900.0
+    # Set true when this llama-server honors a per-request thinking cap (the
+    # reasoning_budget_tokens and reasoning_budget_message request fields).
+    # Only then are limits.synthesis / limits.decision thinking_budget_tokens
+    # sent. Allowed only with server_type llama-server.
+    supports_thinking_budget: false
+    # Most images one request may carry. The newest are kept; each older one is
+    # replaced by a short text. Lower it if the server allows fewer.
+    max_images_per_request: 4
+    # Whether Quick and the research workers send the model's own thinking from
+    # earlier steps of the same request back to this backend. The supervisor
+    # steps never do.
+    keep_thinking: true
 
   worker-llm:
     # Quick and the research workers: a batching server (vLLM) that serves
     # several calls at once.
     url: "http://worker-host:8000/v1"
     model_name: "your-worker-model-id"
-    # List `vision` only if the server accepts images.
+    # List `vision` only if the server accepts images. Without it Quick drops
+    # attached images, and neither Quick nor the workers get view_image.
     capabilities: [text, vision, reasoning]
     server_type: vllm
+    # On a worker backend this also times the reminder to wrap up: it comes once
+    # a worker's prompt fills three quarters of the window.
     max_context_tokens: 32768
     # null: vLLM's reasoning parser returns reasoning in its own field, which
     # Golem reads without this setting.
@@ -63,6 +79,10 @@ backends:
     # backend cannot disable thinking per request; the retry then runs
     # without the field.
     thinking_off_kwargs: {enable_thinking: false}
+    # As above. Keep it at or below vLLM's own image limit per prompt.
+    max_images_per_request: 4
+    # As above. It makes the prompts of later steps longer.
+    keep_thinking: true
 
 topologies:
   quick:
@@ -74,9 +94,10 @@ topologies:
       default: "worker-llm"
     # Per-request budget: LLM calls, tool calls and total tokens.
     limits:
-      max_llm_calls: 10
-      max_tool_calls: 20
-      max_total_tokens: 50000
+      max_llm_calls: 50
+      max_tool_calls: 80
+      max_total_tokens: 1000000
+      max_wall_clock_seconds: 300   # shown on the status page; Quick does not enforce it
 
   research:
     display_name: "Golem Research"
@@ -93,7 +114,7 @@ topologies:
       # rolls up). The supervisor calls no tools; its max_tool_calls is not
       # checked.
       supervisor: {max_llm_calls: 20, max_tool_calls: 0, max_total_tokens: 120000}
-      worker: {max_llm_calls: 12, max_tool_calls: 20, max_total_tokens: 32000}
+      worker: {max_llm_calls: 100, max_tool_calls: 160, max_total_tokens: 5000000}
       max_workers: 9            # breadth cap per round; static, not derived from slots
       max_rounds: 4             # iteration depth cap
       # Wall-clock deadline (s) for the research phase. Synthesis is exempt and
@@ -110,7 +131,8 @@ topologies:
       # The worker finalize call: sampling matched to Qwen3 thinking mode, a
       # completion cap that reasoning tokens also count against, and one
       # salvage retry with thinking off when attempt 1 produced no usable
-      # content (reasoning_only) or a stub.
+      # content (reasoning_only) or a stub. It runs only when a worker's own
+      # draft cannot be used as it is (accept_valid_draft).
       finalize:
         max_tokens: 8192
         temperature: 0.7
@@ -119,20 +141,56 @@ topologies:
         presence_penalty: 1.0        # Qwen3 thinking-mode guidance against repetition
         content_floor_chars: 400     # below this an OK-shaped result is a stub
         salvage_retry: true
+        # Use a complete draft that already follows the JSON shape as the
+        # finding, without a finalize call that would rewrite it.
+        accept_valid_draft: true
+        # Characters of the worker's transcript a finalize call is given; the
+        # oldest turns go first. 48000 suits a 32K-token context, so raise it for
+        # a larger one (about 4 characters per token). Each picture that is sent,
+        # at most four, takes 20000 of them, so 48000 has room for two.
+        transcript_max_chars: 48000
+      # The synthesis call (and its citation repair). max_tokens covers thinking
+      # plus the report. thinking_budget_tokens caps the thinking alone, so a
+      # long reasoning trace cannot leave the report cut off or empty; it must
+      # be below max_tokens and is sent only when the supervisor backend sets
+      # supports_thinking_budget (null: no separate cap). A report that still
+      # reaches max_tokens is trimmed to its last full sentence and marked as
+      # cut.
+      synthesis:
+        max_tokens: 16384
+        thinking_budget_tokens: null
+      # The decompose and assess calls, same meaning. Their JSON repair call
+      # keeps a fixed 3072-token cap and sends at most half of it as budget.
+      decision:
+        max_tokens: 8192
+        thinking_budget_tokens: null
+      # Let the supervisor ask the user one question before planning, when the
+      # query cannot be planned well without the answer.
+      clarify: true
+      # In streamed runs, send a short interim report after the first round,
+      # written by the worker model while the supervisor assesses the findings.
+      interim_report: true
 
 # Tool classes to register, by dotted path. Quick offers every registered tool;
-# research workers get the research-tagged ones (web_search, fetch_webpage).
+# research workers get the research-tagged ones (calculator, web_search,
+# fetch_webpage, view_image). view_image is offered only to a model whose
+# backend lists `vision`.
 tools_manifest:
   - "golem.tools.datetime_tool.DatetimeTool"
   - "golem.tools.calculator.CalculatorTool"
   - "golem.tools.web_search.WebSearchTool"
   - "golem.tools.fetch_webpage.FetchWebpageTool"
+  - "golem.tools.view_image.ViewImageTool"
 
 # Optional project context added to the system prompts, relative to the working
 # directory; a missing file means no extra context. Research picks up edits on
 # its next run, Quick at startup. In the container the working directory is
 # /app and compose.yaml mounts only golem.yaml, so add a mount to use one.
 project_context_file: "golem.md"
+
+# The timezone (IANA name, for example "America/New_York") whose date Golem
+# states in its system prompts. An unknown name stops startup.
+timezone: "UTC"
 
 # Root log level (GOLEM_LOG_LEVEL): Golem's loggers and every library logger
 # without a level of its own. httpx, httpcore and uvicorn.access follow

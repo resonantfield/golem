@@ -16,9 +16,10 @@ import pytest
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage
 
 from golem.agent.research.graph import (
-    _DECOMPOSE_ASSESS_MAX_TOKENS,
+    _DECISION_THINKING_CLOSE,
+    _STOP_SYNTHESIS_FAILED,
     _SUPERVISOR_REPAIR_MAX_TOKENS,
-    _SYNTHESIZE_MAX_TOKENS,
+    _SYNTHESIS_THINKING_CLOSE,
     CONTINUATION_MARKER,
     _finding_census,
     assess,
@@ -38,11 +39,12 @@ from golem.agent.research.models import (
     Source,
     SubtaskSpec,
 )
+from golem.agent.research.report import TRUNCATION_NOTICE
 from golem.agent.research.state import ResearchState
 from golem.agent.state import AgentState
 from golem.config import ResearchLimits, ResearchRoleBudget
 from golem.exceptions import BackendsExhaustedError, LLMClientError
-from golem.llm.models import TokenUsage
+from golem.llm.models import ThinkingBudget, TokenUsage
 from golem.status import CollectingStatusEmitter, StatusEvent
 from golem.tools.provenance import SourceOrigin
 
@@ -63,6 +65,7 @@ class FakeAdmission:
         self._responses = list(responses)
         self.calls: list[tuple[str, list[BaseMessage]]] = []
         self.max_tokens_seen: list[int | None] = []
+        self.thinking_budgets_seen: list[object] = []
 
     async def chat(
         self,
@@ -78,9 +81,12 @@ class FakeAdmission:
         top_k: int | None = None,
         presence_penalty: float | None = None,
         thinking: bool = True,
+        thinking_budget: object = None,
+        keep_thinking: bool = False,
     ) -> tuple[AIMessage, TokenUsage]:
         self.calls.append((role, list(messages)))
         self.max_tokens_seen.append(max_tokens)
+        self.thinking_budgets_seen.append(thinking_budget)
         return self._responses.pop(0), TokenUsage(total_tokens=7)
 
 
@@ -102,6 +108,28 @@ class _RaisingWorker:
 
     async def ainvoke(self, state: AgentState, config: object = None) -> AgentState:
         raise self._error
+
+
+class _ScriptedAdmission:
+    """An admission stand-in that plays a fixed script of replies and errors."""
+
+    def __init__(self, script: list[AIMessage | Exception]) -> None:
+        self._script = list(script)
+        self.calls = 0
+
+    async def chat(
+        self,
+        role: str,
+        messages: list[BaseMessage],
+        *,
+        deadline: float | None,
+        **kwargs: object,
+    ) -> tuple[AIMessage, TokenUsage]:
+        self.calls += 1
+        step = self._script.pop(0)
+        if isinstance(step, Exception):
+            raise step
+        return step, TokenUsage(prompt_tokens=5, completion_tokens=2, total_tokens=7)
 
 
 class _RaisingAdmission:
@@ -130,6 +158,8 @@ class _RaisingAdmission:
         top_k: int | None = None,
         presence_penalty: float | None = None,
         thinking: bool = True,
+        thinking_budget: object = None,
+        keep_thinking: bool = False,
     ) -> tuple[AIMessage, TokenUsage]:
         self.calls += 1
         self.deadlines.append(deadline)
@@ -159,6 +189,8 @@ class _SleepingAdmission:
         top_k: int | None = None,
         presence_penalty: float | None = None,
         thinking: bool = True,
+        thinking_budget: object = None,
+        keep_thinking: bool = False,
     ) -> tuple[AIMessage, TokenUsage]:
         self.deadlines.append(deadline)
         await asyncio.sleep(self._sleep)
@@ -192,9 +224,16 @@ def _state(**overrides: object) -> ResearchState:
         "stopped_on_limit": False,
         "stop_reason": None,
         "report": None,
+        "report_outcome": None,
         "carry_forward": None,
+        "previous_question": None,
+        "previous_answer": None,
+        "interim_requested": False,
+        "query_context": None,
+        "earlier_pictures": [],
         "correlation_id": "c",
         "golem_md": "",
+        "date_line": "",
         "status_updates": [],
     }
     base.update(overrides)  # type: ignore[typeddict-item]
@@ -682,7 +721,9 @@ async def test_synthesize_returns_report_with_no_sources_unchanged() -> None:
     # sources section, and (with no limit stop) no continuation offer.
     admission = FakeAdmission([AIMessage(content="The report.")])
     finding = Finding(subtask_id="s", subtask="o", content="x", status=FindingStatus.OK)
-    result = await synthesize(_state(findings=[finding]), admission=admission, emitter=_emitter())
+    result = await synthesize(
+        _state(findings=[finding]), admission=admission, limits=_limits(), emitter=_emitter()
+    )
 
     assert result["report"] == "The report."
     assert result["messages"][-1].content == "The report."
@@ -694,7 +735,9 @@ async def test_synthesize_appends_only_the_cited_sources() -> None:
     # uncited page backed no claim and is not a reference.
     admission = FakeAdmission([AIMessage(content="Finding rests on [1].")])
     finding = _finding_with_sources("https://a.test/", "https://b.test/")
-    result = await synthesize(_state(findings=[finding]), admission=admission, emitter=_emitter())
+    result = await synthesize(
+        _state(findings=[finding]), admission=admission, limits=_limits(), emitter=_emitter()
+    )
 
     report = result["report"]
     assert "## Sources" in report
@@ -712,7 +755,9 @@ async def test_synthesize_lists_all_sources_when_the_report_cited_none() -> None
     """
     admission = FakeAdmission([AIMessage(content="A report with no citation markers.")])
     finding = _finding_with_sources("https://a.test/", "https://b.test/")
-    result = await synthesize(_state(findings=[finding]), admission=admission, emitter=_emitter())
+    result = await synthesize(
+        _state(findings=[finding]), admission=admission, limits=_limits(), emitter=_emitter()
+    )
 
     report = result["report"]
     assert "## Sources" in report
@@ -740,7 +785,9 @@ async def test_synthesize_logs_the_citable_origin_distribution(
     )
 
     with caplog.at_level(logging.INFO, logger="golem.agent.research.graph"):
-        await synthesize(_state(findings=[finding]), admission=admission, emitter=_emitter())
+        await synthesize(
+            _state(findings=[finding]), admission=admission, limits=_limits(), emitter=_emitter()
+        )
 
     record = next(r for r in caplog.records if r.getMessage() == "citable source provenance")
     assert record.sources_total == 3
@@ -761,7 +808,9 @@ async def test_synthesize_integrity_guard_repairs_once_on_out_of_range_citation(
         ]
     )
     finding = _finding_with_sources("https://a.test/")
-    result = await synthesize(_state(findings=[finding]), admission=admission, emitter=_emitter())
+    result = await synthesize(
+        _state(findings=[finding]), admission=admission, limits=_limits(), emitter=_emitter()
+    )
 
     assert len(admission.calls) == 2  # the single repair retry happened
     assert "[2]" not in result["report"]  # the invalid citation is gone
@@ -784,7 +833,9 @@ async def test_synthesize_strips_dangling_citation_when_repair_still_invalid() -
         ]
     )
     finding = _finding_with_sources("https://a.test/")
-    result = await synthesize(_state(findings=[finding]), admission=admission, emitter=_emitter())
+    result = await synthesize(
+        _state(findings=[finding]), admission=admission, limits=_limits(), emitter=_emitter()
+    )
 
     assert len(admission.calls) == 2
     assert "[5]" not in result["report"]  # the dangling marker is stripped
@@ -803,7 +854,9 @@ async def test_synthesize_surfaces_gaps_in_the_prompt() -> None:
             content="", status=FindingStatus.ERRORED, subtask="reach the paywalled study"
         ),
     ]
-    await synthesize(_state(findings=findings), admission=admission, emitter=_emitter())
+    await synthesize(
+        _state(findings=findings), admission=admission, limits=_limits(), emitter=_emitter()
+    )
 
     human = admission.calls[0][1][-1].content
     assert "the 2025 figures" in human  # the uncovered angle is surfaced
@@ -814,7 +867,10 @@ async def test_synthesize_appends_continuation_offer_on_limit_stop() -> None:
     admission = FakeAdmission([AIMessage(content="A report citing [1].")])
     finding = _finding_with_sources("https://a.test/")
     result = await synthesize(
-        _state(findings=[finding], stopped_on_limit=True), admission=admission, emitter=_emitter()
+        _state(findings=[finding], stopped_on_limit=True),
+        admission=admission,
+        limits=_limits(),
+        emitter=_emitter(),
     )
 
     assert CONTINUATION_MARKER in result["report"]
@@ -825,7 +881,10 @@ async def test_synthesize_no_continuation_offer_on_model_finish() -> None:
     admission = FakeAdmission([AIMessage(content="A report citing [1].")])
     finding = _finding_with_sources("https://a.test/")
     result = await synthesize(
-        _state(findings=[finding], stopped_on_limit=False), admission=admission, emitter=_emitter()
+        _state(findings=[finding], stopped_on_limit=False),
+        admission=admission,
+        limits=_limits(),
+        emitter=_emitter(),
     )
 
     assert CONTINUATION_MARKER not in result["report"]
@@ -850,14 +909,14 @@ async def test_synthesize_raise_through_is_contained_with_modelless_report() -> 
     result = await synthesize(
         _state(findings=findings, stopped_on_limit=False),
         admission=admission,  # type: ignore[arg-type]
+        limits=_limits(),
         emitter=_emitter(),
     )
 
     report = result["report"]
     assert "finding one content" in report  # the findings' content is compiled in
     assert "https://ex.test/a" in report  # numbered sources listed
-    assert "could not be generated" in report  # honest degradation preamble
-    assert "unreachable after a retry" in report  # names the degradation cause
+    assert report.startswith(_COMPILED_PREAMBLE)  # honest degradation preamble
     assert CONTINUATION_MARKER in report  # continuation offer present
     assert admission.calls == 2  # one retry: two attempts before degrading
     # The node returned a report and a final message; it never raised.
@@ -879,6 +938,7 @@ async def test_modelless_report_lists_every_source_under_one_heading() -> None:
     result = await synthesize(
         _state(findings=findings, stopped_on_limit=False),
         admission=_RaisingAdmission(),  # type: ignore[arg-type]
+        limits=_limits(),
         emitter=_emitter(),
     )
 
@@ -898,6 +958,7 @@ async def test_synthesize_passes_no_run_deadline() -> None:
     await synthesize(
         _state(findings=[finding]),
         admission=admission,  # type: ignore[arg-type]
+        limits=_limits(),
         emitter=_emitter(),
     )
 
@@ -919,6 +980,7 @@ async def test_synthesize_emits_heartbeats_under_throttle(
     await synthesize(
         _state(findings=[finding]),
         admission=admission,  # type: ignore[arg-type]
+        limits=_limits(),
         emitter=emitter,
     )
 
@@ -966,23 +1028,25 @@ async def test_continuation_footer_names_the_round_cap_stop() -> None:
     result = await synthesize(
         _state(findings=[finding], stopped_on_limit=True, stop_reason="the round cap was reached"),
         admission=admission,
+        limits=_limits(),
         emitter=_emitter(),
     )
     assert CONTINUATION_MARKER in result["report"]
     assert "the round cap was reached" in result["report"]
 
 
-async def test_continuation_footer_names_backend_death_on_modelless_report() -> None:
-    """Stop-reason footer: the modelless footer names the same cause as its preamble (unreachable),
+async def test_continuation_footer_names_the_synthesis_failure_on_modelless_report() -> None:
+    """Stop-reason footer: the modelless footer names the same cause as its preamble,
     even when a limit flag with a different stop_reason is also set."""
     admission = _RaisingAdmission()
     finding = _finding_with_sources("https://a.test/", content="found")
     result = await synthesize(
         _state(findings=[finding], stopped_on_limit=True, stop_reason="the round cap was reached"),
         admission=admission,  # type: ignore[arg-type]
+        limits=_limits(),
         emitter=_emitter(),
     )
-    assert "the report-writing model was unreachable" in result["report"]
+    assert _STOP_SYNTHESIS_FAILED in result["report"]
     assert "the round cap was reached" not in result["report"]  # no disagreement
 
 
@@ -1010,14 +1074,14 @@ async def test_decompose_call_carries_its_max_tokens_cap() -> None:
     must carry the decompose/assess cap."""
     admission = FakeAdmission([AIMessage(content=_plan_json("a"))])
     await decompose(_state(), admission=admission, limits=_limits(), emitter=_emitter())
-    assert admission.max_tokens_seen == [_DECOMPOSE_ASSESS_MAX_TOKENS]
+    assert admission.max_tokens_seen == [_limits().decision.max_tokens]
 
 
 async def test_assess_call_carries_its_max_tokens_cap() -> None:
     """Runaway caps (red-first): assess's supervisor call must carry the decompose/assess cap."""
     admission = FakeAdmission([AIMessage(content='{"kind": "done"}')])
     await assess(_state(round=1), admission=admission, limits=_limits(), emitter=_emitter())
-    assert admission.max_tokens_seen == [_DECOMPOSE_ASSESS_MAX_TOKENS]
+    assert admission.max_tokens_seen == [_limits().decision.max_tokens]
 
 
 async def test_supervisor_repair_call_carries_the_repair_cap() -> None:
@@ -1026,7 +1090,7 @@ async def test_supervisor_repair_call_carries_the_repair_cap() -> None:
     admission = FakeAdmission([AIMessage(content="not json"), AIMessage(content=_plan_json("a"))])
     await decompose(_state(), admission=admission, limits=_limits(), emitter=_emitter())
     assert admission.max_tokens_seen == [
-        _DECOMPOSE_ASSESS_MAX_TOKENS,
+        _limits().decision.max_tokens,
         _SUPERVISOR_REPAIR_MAX_TOKENS,
     ]
 
@@ -1035,8 +1099,10 @@ async def test_synthesize_call_carries_its_max_tokens_cap() -> None:
     """Runaway caps (red-first): synthesize's supervisor call must carry the synthesize cap."""
     admission = FakeAdmission([AIMessage(content="A report.")])
     finding = _finding_with_sources("https://a.test/")
-    await synthesize(_state(findings=[finding]), admission=admission, emitter=_emitter())
-    assert admission.max_tokens_seen == [_SYNTHESIZE_MAX_TOKENS]
+    await synthesize(
+        _state(findings=[finding]), admission=admission, limits=_limits(), emitter=_emitter()
+    )
+    assert admission.max_tokens_seen == [_limits().synthesis.max_tokens]
 
 
 # ---------------------------------------------------------------------------
@@ -1136,3 +1202,408 @@ def test_routers_read_the_plan_slot() -> None:
 def test_recursion_limit_scales_with_max_rounds() -> None:
     assert research_recursion_limit(_limits()) == 2 * 4 + 5
     assert research_recursion_limit(_limits().model_copy(update={"max_rounds": 7})) == 2 * 7 + 5
+
+
+# ---------------------------------------------------------------------------
+# Research reliability, stage 1: thinking budgets, report outcome, truncation
+# ---------------------------------------------------------------------------
+
+
+def _budget_limits() -> ResearchLimits:
+    limits = _limits()
+    limits.synthesis.thinking_budget_tokens = 4096
+    limits.decision.thinking_budget_tokens = 2048
+    return limits
+
+
+def _cut(content: str) -> AIMessage:
+    """A reply the backend stopped at the token cap."""
+    return AIMessage(content=content, response_metadata={"finish_reason": "length"})
+
+
+async def test_supervisor_calls_send_no_thinking_budget_by_default() -> None:
+    admission = FakeAdmission([AIMessage(content=_plan_json("a")), AIMessage(content="A report.")])
+    await decompose(_state(), admission=admission, limits=_limits(), emitter=_emitter())
+    await synthesize(_state(), admission=admission, limits=_limits(), emitter=_emitter())
+    assert admission.thinking_budgets_seen == [None, None]
+
+
+async def test_decompose_and_assess_send_the_decision_thinking_budget() -> None:
+    admission = FakeAdmission(
+        [AIMessage(content=_plan_json("a")), AIMessage(content='{"kind": "done"}')]
+    )
+    limits = _budget_limits()
+    await decompose(_state(), admission=admission, limits=limits, emitter=_emitter())
+    await assess(_state(round=1), admission=admission, limits=limits, emitter=_emitter())
+
+    expected = ThinkingBudget(tokens=2048, message=_DECISION_THINKING_CLOSE)
+    assert admission.thinking_budgets_seen == [expected, expected]
+    assert _DECISION_THINKING_CLOSE == (
+        "\n\nI have planned enough. I will write the JSON object now.\n"
+    )
+
+
+async def test_decision_repair_budget_is_limited_to_half_the_repair_cap() -> None:
+    admission = FakeAdmission([AIMessage(content="not json"), AIMessage(content=_plan_json("a"))])
+    await decompose(_state(), admission=admission, limits=_budget_limits(), emitter=_emitter())
+
+    repair = admission.thinking_budgets_seen[1]
+    assert repair == ThinkingBudget(
+        tokens=_SUPERVISOR_REPAIR_MAX_TOKENS // 2, message=_DECISION_THINKING_CLOSE
+    )
+
+    small = _budget_limits()
+    small.decision.thinking_budget_tokens = 100  # under half the repair cap: kept as is
+    admission = FakeAdmission([AIMessage(content="not json"), AIMessage(content=_plan_json("a"))])
+    await decompose(_state(), admission=admission, limits=small, emitter=_emitter())
+    assert admission.thinking_budgets_seen[1] == ThinkingBudget(
+        tokens=100, message=_DECISION_THINKING_CLOSE
+    )
+
+
+async def test_synthesis_and_citation_repair_send_the_synthesis_thinking_budget() -> None:
+    admission = FakeAdmission(
+        [AIMessage(content="Claim grounded in [2]."), AIMessage(content="Claim grounded in [1].")]
+    )
+    finding = _finding_with_sources("https://a.test/")
+    await synthesize(
+        _state(findings=[finding]),
+        admission=admission,
+        limits=_budget_limits(),
+        emitter=_emitter(),
+    )
+
+    expected = ThinkingBudget(tokens=4096, message=_SYNTHESIS_THINKING_CLOSE)
+    assert admission.thinking_budgets_seen == [expected, expected]
+    assert _SYNTHESIS_THINKING_CLOSE == "\n\nPlanning is done. I will write the report now.\n"
+
+
+async def test_synthesize_complete_report_records_the_outcome() -> None:
+    admission = FakeAdmission([AIMessage(content="The report.")])
+    result = await synthesize(_state(), admission=admission, limits=_limits(), emitter=_emitter())
+    assert result["report_outcome"] == "complete"
+
+
+async def test_synthesize_empty_then_complete_uses_the_second(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # Thinking used the whole cap: the first reply has no report text.
+    admission = FakeAdmission([_cut("   "), AIMessage(content="The second report.")])
+    with caplog.at_level(logging.WARNING):
+        result = await synthesize(
+            _state(), admission=admission, limits=_limits(), emitter=_emitter()
+        )
+
+    assert len(admission.calls) == 2
+    assert result["report"] == "The second report."
+    assert result["report_outcome"] == "complete"
+    # Both calls were served, so both count against the supervisor budget.
+    assert result["budget_usage"] == {"llm_calls": 2, "tool_calls": 0, "total_tokens": 14}
+    empties = [r for r in caplog.records if r.getMessage() == "synthesis reply was empty"]
+    assert len(empties) == 1
+    assert empties[0].__dict__["total_tokens"] == 7
+    assert empties[0].__dict__["finish_reason"] == "length"
+
+
+async def test_synthesize_empty_twice_gives_the_compiled_report() -> None:
+    admission = FakeAdmission([AIMessage(content=""), _cut("")])
+    finding = _finding_with_sources("https://a.test/", content="what the worker found")
+    result = await synthesize(
+        _state(findings=[finding]), admission=admission, limits=_limits(), emitter=_emitter()
+    )
+
+    assert len(admission.calls) == 2  # the existing single retry, no third call
+    assert result["report_outcome"] == "modelless"
+    assert "what the worker found" in result["report"]
+    assert "[1] https://a.test/" in result["report"]
+    assert result["budget_usage"]["total_tokens"] == 14
+    assert result["budget_usage"]["llm_calls"] == 2  # both empty replies were served
+
+
+_COMPILED_PREAMBLE = (
+    "Note: the report-writing model could not produce a usable report after two attempts. "
+    "The findings gathered during this run are compiled below directly, without model "
+    "synthesis."
+)
+
+_EMPTY_REPLY = AIMessage(content="")
+_CALL_FAILED = BackendsExhaustedError("no reachable backend")
+_STREAM_ERROR = LLMClientError("Error in the stream from 'sup'", backend_name="sup")
+
+
+@pytest.mark.parametrize(
+    ("script", "served"),
+    [
+        ([_EMPTY_REPLY, _EMPTY_REPLY], 2),
+        ([_CALL_FAILED, _CALL_FAILED], 0),
+        ([_CALL_FAILED, _EMPTY_REPLY], 1),
+        ([_EMPTY_REPLY, _CALL_FAILED], 1),
+        ([_STREAM_ERROR, _STREAM_ERROR], 0),
+    ],
+)
+async def test_compiled_report_wording_is_the_same_for_every_cause(
+    script: list[AIMessage | Exception], served: int
+) -> None:
+    admission = _ScriptedAdmission(script)
+    result = await synthesize(
+        _state(),
+        admission=admission,  # type: ignore[arg-type]
+        limits=_limits(),
+        emitter=_emitter(),
+    )
+
+    assert admission.calls == 2
+    assert result["report_outcome"] == "modelless"
+    assert result["report"].startswith(_COMPILED_PREAMBLE + "\n\n")
+    assert _STOP_SYNTHESIS_FAILED == (
+        "the report-writing model could not produce a usable report after two attempts"
+    )
+    offer = result["report"].removeprefix(_COMPILED_PREAMBLE)
+    assert _STOP_SYNTHESIS_FAILED in offer
+    assert "unreachable" not in result["report"]
+    # Only the replies the backend served count against the budget.
+    assert result["budget_usage"]["llm_calls"] == served
+    assert result["budget_usage"]["total_tokens"] == 7 * served
+
+
+async def test_synthesize_failed_then_complete_counts_one_call() -> None:
+    # Also the retry after an error event in the stream (an LLMClientError).
+    admission = _ScriptedAdmission([_STREAM_ERROR, AIMessage(content="The report.")])
+    result = await synthesize(
+        _state(),
+        admission=admission,  # type: ignore[arg-type]
+        limits=_limits(),
+        emitter=_emitter(),
+    )
+
+    assert admission.calls == 2
+    assert result["report"] == "The report."
+    assert result["report_outcome"] == "complete"
+    assert result["budget_usage"] == {"llm_calls": 1, "tool_calls": 0, "total_tokens": 7}
+
+
+async def test_synthesize_failure_twice_records_the_modelless_outcome() -> None:
+    result = await synthesize(
+        _state(),
+        admission=_RaisingAdmission(),  # type: ignore[arg-type]
+        limits=_limits(),
+        emitter=_emitter(),
+    )
+    assert result["report_outcome"] == "modelless"
+
+
+async def test_synthesize_truncated_report_is_trimmed_and_carries_the_notice(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # Cut mid-sentence, with a dangling citation: no repair call, the marker is
+    # stripped directly, and no continuation offer even on a limit stop.
+    admission = FakeAdmission([_cut("Settled claim [1]. Dangling claim [7]. The coalition is")])
+    finding = _finding_with_sources("https://a.test/")
+    with caplog.at_level(logging.WARNING):
+        result = await synthesize(
+            _state(
+                findings=[finding], stopped_on_limit=True, stop_reason="the round cap was reached"
+            ),
+            admission=admission,
+            limits=_limits(),
+            emitter=_emitter(),
+        )
+
+    report = result["report"]
+    assert len(admission.calls) == 1  # no citation repair call
+    assert report.startswith(TRUNCATION_NOTICE + "\n\n")
+    assert "Settled claim [1]. Dangling claim." in report
+    assert "The coalition is" not in report
+    assert "[7]" not in report
+    assert "[1] https://a.test/" in report  # the sources section still follows
+    assert CONTINUATION_MARKER not in report
+    assert result["report_outcome"] == "truncated"
+    assert result["messages"][-1].content == report
+    cut = [r for r in caplog.records if r.getMessage() == "synthesis report was truncated"]
+    assert len(cut) == 1
+    assert cut[0].__dict__["total_tokens"] == 7
+
+
+async def test_synthesize_truncated_repair_reply_is_discarded() -> None:
+    # The repair reply was cut off: keep the original and strip its markers.
+    admission = FakeAdmission(
+        [AIMessage(content="Good claim [1]. Bad claim [5]. The end."), _cut("Good claim [1]. Bad")]
+    )
+    finding = _finding_with_sources("https://a.test/")
+    result = await synthesize(
+        _state(findings=[finding]), admission=admission, limits=_limits(), emitter=_emitter()
+    )
+
+    report = result["report"]
+    assert len(admission.calls) == 2
+    assert "Good claim [1]. Bad claim. The end." in report
+    assert "[5]" not in report
+    assert TRUNCATION_NOTICE not in report
+    assert result["report_outcome"] == "complete"
+    assert result["budget_usage"]["llm_calls"] == 2  # the discarded call was still served
+
+
+async def test_synthesize_empty_repair_reply_is_discarded() -> None:
+    admission = FakeAdmission(
+        [AIMessage(content="Good claim [1]. Bad claim [5]."), AIMessage(content="  ")]
+    )
+    finding = _finding_with_sources("https://a.test/")
+    result = await synthesize(
+        _state(findings=[finding]), admission=admission, limits=_limits(), emitter=_emitter()
+    )
+
+    assert "Good claim [1]. Bad claim." in result["report"]
+    assert result["report_outcome"] == "complete"
+
+
+_LONG_REPORT = "Good claim [1]. Bad claim [5]." + " The coalition holds a majority." * 10
+
+
+@pytest.mark.parametrize(
+    "repair",
+    [
+        pytest.param("[5] [6]", id="only-invalid-markers"),
+        pytest.param("Bad claim [1].", id="one-corrected-sentence"),
+        # Markers do not count toward the length, so citations cannot pad a stub.
+        pytest.param("Bad claim [1]." + " [1]" * 200, id="padded-with-markers"),
+    ],
+)
+async def test_synthesize_repair_that_shrinks_the_report_is_rejected(
+    repair: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    admission = FakeAdmission([AIMessage(content=_LONG_REPORT), AIMessage(content=repair)])
+    finding = _finding_with_sources("https://a.test/")
+    with caplog.at_level(logging.WARNING):
+        result = await synthesize(
+            _state(findings=[finding]), admission=admission, limits=_limits(), emitter=_emitter()
+        )
+
+    original = _LONG_REPORT.replace(" [5]", "")
+    assert result["report"].startswith(original)
+    assert "[5]" not in result["report"]
+    assert result["report_outcome"] == "complete"
+    # The rejected reply was served, so it still counts, tokens included.
+    assert result["budget_usage"] == {"llm_calls": 2, "tool_calls": 0, "total_tokens": 14}
+    rejected = [
+        r
+        for r in caplog.records
+        if r.getMessage() == "citation repair reply unusable; keeping the original report"
+    ]
+    assert len(rejected) == 1
+    fields = rejected[0].__dict__
+    assert fields["original_chars"] == len(original.replace(" [1]", "").strip())
+    assert fields["repair_chars"] < 0.8 * fields["original_chars"]
+
+
+async def test_synthesize_full_length_repair_is_accepted_and_stripped() -> None:
+    # The repair fixed one marker and left another dangling: accepted, then stripped.
+    repair = _LONG_REPORT.replace("[5]", "[1]") + " One more [9]."
+    admission = FakeAdmission([AIMessage(content=_LONG_REPORT), AIMessage(content=repair)])
+    finding = _finding_with_sources("https://a.test/")
+    result = await synthesize(
+        _state(findings=[finding]), admission=admission, limits=_limits(), emitter=_emitter()
+    )
+
+    assert "Bad claim [1]." in result["report"]
+    assert "One more." in result["report"]
+    assert "[9]" not in result["report"]
+
+
+@pytest.mark.parametrize(("repair_chars", "accepted"), [(80, True), (79, False)])
+async def test_synthesize_repair_length_threshold(repair_chars: int, accepted: bool) -> None:
+    admission = FakeAdmission(
+        [AIMessage(content="a" * 100 + " [5]"), AIMessage(content="b" * repair_chars + " [1]")]
+    )
+    finding = _finding_with_sources("https://a.test/")
+    result = await synthesize(
+        _state(findings=[finding]), admission=admission, limits=_limits(), emitter=_emitter()
+    )
+
+    assert result["report"].startswith("b" if accepted else "a" * 100)
+
+
+async def test_direct_path_leaves_the_report_outcome_unset() -> None:
+    admission = FakeAdmission([AIMessage(content='{"kind": "answer", "answer": "Four."}')])
+    result = await decompose(_state(), admission=admission, limits=_limits(), emitter=_emitter())
+    assert "report_outcome" not in result
+
+
+# ---------------------------------------------------------------------------
+# Planner background
+# ---------------------------------------------------------------------------
+
+_NO_BACKGROUND = "plan has no background for its workers"
+
+
+def _with_background(decision_json: str, background: str) -> AIMessage:
+    return AIMessage(content=json.dumps({**json.loads(decision_json), "background": background}))
+
+
+async def test_background_survives_subtask_capping(caplog: pytest.LogCaptureFixture) -> None:
+    labels = [f"s{n}" for n in range(12)]
+    admission = FakeAdmission([_with_background(_plan_json(*labels), " About Freedonia. ")])
+    limits = _limits()
+    with caplog.at_level(logging.WARNING):
+        result = await decompose(_state(), admission=admission, limits=limits, emitter=_emitter())
+
+    assert len(result["plan"].subtasks) == limits.max_workers < len(labels)
+    assert result["plan"].background == "About Freedonia."
+    assert _NO_BACKGROUND not in [r.getMessage() for r in caplog.records]
+
+
+async def test_plan_without_background_costs_no_repair_call_and_warns(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    admission = FakeAdmission([AIMessage(content=_plan_json("a"))])
+    with caplog.at_level(logging.WARNING):
+        result = await decompose(
+            _state(), admission=admission, limits=_limits(), emitter=_emitter()
+        )
+
+    assert len(admission.calls) == 1
+    assert result["plan"].background == ""
+    assert _NO_BACKGROUND in [r.getMessage() for r in caplog.records]
+
+
+@pytest.mark.parametrize(
+    ("written", "kept"),
+    [
+        (None, "The first background."),
+        ("  ", "The first background."),
+        ("A new background.", "A new background."),
+    ],
+)
+async def test_assess_continue_reuses_the_previous_background_when_omitted(
+    written: str | None, kept: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    reply = _continue_json("b")
+    message = AIMessage(content=reply) if written is None else _with_background(reply, written)
+    previous = ResearchPlan(plan="p", background="The first background.", subtasks=[_subtask()])
+    with caplog.at_level(logging.WARNING):
+        result = await assess(
+            _state(plan=previous, round=1),
+            admission=FakeAdmission([message]),
+            limits=_limits(),
+            emitter=_emitter(),
+        )
+
+    assert result["plan"].background == kept
+    warned = _NO_BACKGROUND in [r.getMessage() for r in caplog.records]
+    assert warned is (kept != written)
+
+
+async def test_background_is_cut_at_a_sentence_end() -> None:
+    sentence = "Freedonia held an election in October 2026. "
+    admission = FakeAdmission([_with_background(_plan_json("a"), sentence * 60)])
+    result = await decompose(_state(), admission=admission, limits=_limits(), emitter=_emitter())
+
+    background = result["plan"].background
+    assert len(background) <= 1200
+    assert len(background) > 1200 - len(sentence)
+    assert background.endswith("October 2026.")
+
+
+async def test_background_with_no_sentence_end_is_still_limited() -> None:
+    admission = FakeAdmission([_with_background(_plan_json("a"), "word " * 500)])
+    result = await decompose(_state(), admission=admission, limits=_limits(), emitter=_emitter())
+    assert 0 < len(result["plan"].background) <= 1200

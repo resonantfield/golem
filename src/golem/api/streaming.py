@@ -1,7 +1,8 @@
 """SSE streaming helpers for the Golem API.
 
-Status events are formatted as visible markdown inline in the response
-stream, making them readable in Open WebUI without any frontend changes.
+Status events are sent as ``delta.reasoning_content``, which Open WebUI shows in
+one collapsible block. The answer, an interim report and a failure text are sent
+as ``delta.content``.
 
 This module is also the output boundary's only sanitization. Open WebUI
 opens a collapsed reasoning block when streamed assistant content contains
@@ -9,18 +10,31 @@ opens a collapsed reasoning block when streamed assistant content contains
 inside it until the end tag arrives, so status text is angle-bracket escaped
 (:func:`escape_status_text`) and streamed content has those tags neutralized
 (:func:`neutralize_reasoning_tags`), whatever a model or engine emits.
+
+A chat client stores everything sent as content and sends it back on the next
+turn. That includes an interim report and, in chats from before status moved to
+``reasoning_content``, the status lines. :func:`final_answer_text` takes the
+answer out again.
 """
 
 import json
 import logging
 import re
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Literal
 
+from golem.agent.research.interim import frame_interim_report, strip_interim_report
 from golem.api.models import ChatCompletionUsageChunk, CompletionUsage
 from golem.status import StatusEvent
 
 logger = logging.getLogger(__name__)
+
+# Older chats only: status lines used to be sent as content, as blockquote lines,
+# with this between them and the answer. Nothing sends either any more.
+ANSWER_SEPARATOR = "\n\n---\n\n"
+
+# The start of a status line in both of its old forms.
+_STATUS_LINE_RE = re.compile(r"> (?:\*\*\[.*?\]\*\*|\*\[thinking\]\*) ")
 
 # The tags Open WebUI interprets in streamed assistant content: its
 # DEFAULT_REASONING_TAGS and DEFAULT_SOLUTION_TAGS (backend/open_webui/utils/
@@ -97,43 +111,88 @@ def neutralize_reasoning_tags(text: str) -> str:
     return _REASONING_TAG_RE.sub(_neutralize, text)
 
 
-def _sse_chunk(content: str) -> str:
+def _sse_chunk(text: str, *, field: Literal["content", "reasoning_content"] = "content") -> str:
     """Format a single SSE data line with an OpenAI-compatible delta payload.
 
     Args:
-        content: Text to include in the delta content field.
+        text: The text to send.
+        field: The delta field that carries it.
 
     Returns:
         A ``data: {...}\\n\\n`` SSE line ready to send.
     """
     payload: dict[str, Any] = {  # noqa: ANN401
-        "choices": [{"delta": {"content": content}}]
+        "choices": [{"delta": {field: text}}]
     }
     return f"data: {json.dumps(payload)}\n\n"
 
 
 def format_status_event(event: StatusEvent) -> str:
-    """Format a StatusEvent as a visible markdown SSE chunk.
+    """Format a StatusEvent as a reasoning SSE chunk.
 
     Thinking events use italic formatting; all others use bold agent name. The
     summary and the agent name are both angle-bracket escaped via
     :func:`escape_status_text` for every event type (worker labels are
     model-chosen, so the name is model-derived text too): this is the single
-    point every status line passes through.
+    point every status line passes through. The entry ends with a blank line, so
+    each renders as its own paragraph.
 
     Args:
         event: The status event to format.
 
     Returns:
-        An SSE ``data:`` line with markdown-formatted content.
+        An SSE ``data:`` line whose delta carries ``reasoning_content`` only.
     """
     summary = escape_status_text(event.summary)
-    agent_name = escape_status_text(event.agent_name)
     if event.event_type == "thinking":
-        text = f"> *[thinking]* {summary}\n"
+        text = f"*[thinking]* {summary}\n\n"
     else:
-        text = f"> **[{agent_name}]** {summary}\n"
-    return _sse_chunk(text)
+        text = f"**[{escape_status_text(event.agent_name)}]** {summary}\n\n"
+    return _sse_chunk(text, field="reasoning_content")
+
+
+def format_interim_report(text: str) -> str:
+    """Format an interim report as an SSE content chunk, in its fixed frame.
+
+    Args:
+        text: The interim report.
+
+    Returns:
+        An SSE ``data:`` line, neutralized the way the answer is.
+    """
+    return format_token(frame_interim_report(text))
+
+
+def final_answer_text(text: str) -> str:
+    """Return the answer from a streamed reply.
+
+    Drops a leading interim report with its frame, and the status lines an older
+    chat holds in front of the answer. There the answer follows the first
+    separator, which was kept out of the status block. A model that has seen status
+    lines may imitate them, so a further block made up only of status lines and
+    closed by a separator is dropped too. Status-like lines anywhere else belong
+    to the answer and are kept. A chat from before the separator was kept out of
+    status blocks can keep some old thinking text.
+
+    Args:
+        text: An assistant turn as the client stored it.
+
+    Returns:
+        ``text`` unchanged when it starts with neither, otherwise
+        the stripped answer, or ``""`` when the run never answered.
+    """
+    after_interim = strip_interim_report(text)
+    if after_interim is not None:
+        return after_interim
+    if _STATUS_LINE_RE.match(text) is None:
+        return text
+    _status, _separator, answer = text.partition(ANSWER_SEPARATOR)
+    while True:
+        block, separator, rest = answer.partition(ANSWER_SEPARATOR)
+        lines = [line for line in block.splitlines() if line.strip()]
+        if not separator or not all(_STATUS_LINE_RE.match(line) for line in lines):
+            return answer.strip()
+        answer = rest
 
 
 def format_token(token: str) -> str:
@@ -143,8 +202,8 @@ def format_token(token: str) -> str:
     reasoning tag in the final answer cannot open a block on the client.
 
     Args:
-        token: Response text: the status separator or the complete final
-            answer, which is sent as one chunk.
+        token: Response text, for example the complete final answer, which is
+            sent as one chunk.
 
     Returns:
         An SSE ``data:`` line containing the neutralized text.

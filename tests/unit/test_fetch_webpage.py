@@ -435,6 +435,7 @@ async def test_second_attempt_at_the_same_url_gets_the_repeat_message() -> None:
 
     assert first.error == PROVENANCE_REJECTION
     assert second.error == PROVENANCE_REPEAT_REJECTION
+    assert second.error.endswith("Use a URL from your search results, or move on.")
     assert respx.calls.call_count == 0  # neither attempt reached the wire
 
 

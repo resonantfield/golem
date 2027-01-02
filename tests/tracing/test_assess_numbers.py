@@ -48,6 +48,7 @@ async def _guarded_assess(
         "messages": [],
         "findings": [],
         "golem_md": "",
+        "date_line": "",
     }
     with mem.request(), tracing.span("research.assess", kind=tracing.CHAIN):
         update = await assess(

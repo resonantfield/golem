@@ -33,6 +33,8 @@ class AgentState(TypedDict):
         status_updates: Intermediate status events emitted during execution.
             Uses ``operator.add`` so each node's updates are concatenated.
         correlation_id: Request-scoped identifier for log correlation.
+        date_line: The line stating today's date, computed once per request in
+            the API layer so every call of a run sends the same text.
         budget_usage: Running tally of resource consumption.
         sources: Pages fetched during the run that may be cited. Uses
             ``operator.add`` to accumulate. Only ``fetch_webpage`` adds any. A
@@ -44,5 +46,6 @@ class AgentState(TypedDict):
     messages: Annotated[list[BaseMessage], add_messages]
     status_updates: Annotated[list[StatusEvent], operator.add]
     correlation_id: str
+    date_line: str
     budget_usage: BudgetUsage
     sources: Annotated[list[Source], operator.add]

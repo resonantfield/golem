@@ -151,6 +151,10 @@ class GolemRunSummary(BaseModel):
         stop_reason: Research: the limit that stopped the run, if one did.
         stopped_on_limit: Research: a hard limit stopped the run. Quick: the
             loop ended on its LLM-call or token budget.
+        report_outcome: Research: how the report came to be: ``"complete"``,
+            ``"truncated"`` (cut at its token cap, trimmed and marked) or
+            ``"modelless"`` (compiled from the findings). ``None`` for Quick
+            and for a research run that answered directly.
         findings: Research: finding counts by status. ``None`` for Quick.
         usage: The request's summed token usage.
         llm_calls: Backend calls that returned a response.
@@ -164,6 +168,7 @@ class GolemRunSummary(BaseModel):
     rounds: int | None
     stop_reason: str | None
     stopped_on_limit: bool
+    report_outcome: str | None
     findings: dict[str, int] | None
     usage: CompletionUsage | None
     llm_calls: int

@@ -33,8 +33,9 @@ class LLMClientError(GolemError):
         backend_name: Name of the backend that produced the error.
         status_code: HTTP status code, if applicable.
         response_body: The backend's error body, truncated by the client, when
-            the backend answered with an error status. It is backend text: for
-            logs, traces and classification only, never for a caller.
+            the backend answered with an error status or reported an error
+            inside a stream. It is backend text: for logs, traces and
+            classification only, never for a caller.
     """
 
     def __init__(
@@ -89,6 +90,33 @@ class LLMStallError(LLMClientError):
     ) -> None:
         super().__init__(message, backend_name)
         self.seconds_since_last_event = seconds_since_last_event
+        self.events_received = events_received
+        self.chars_aggregated = chars_aggregated
+
+
+class LLMIncompleteStreamError(LLMClientError):
+    """A streaming LLM call ended without saying it was finished.
+
+    Raised by the streaming client path when the stream closes with neither a
+    ``finish_reason`` nor the ``[DONE]`` sentinel, so the text received may be
+    a fragment of the reply.
+
+    Args:
+        message: Human-readable description of the incomplete stream.
+        backend_name: The backend whose stream ended early.
+        events_received: Number of SSE events received before the stream ended.
+        chars_aggregated: Characters aggregated (content plus reasoning) so far.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        backend_name: str,
+        *,
+        events_received: int,
+        chars_aggregated: int,
+    ) -> None:
+        super().__init__(message, backend_name)
         self.events_received = events_received
         self.chars_aggregated = chars_aggregated
 

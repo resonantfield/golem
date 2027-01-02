@@ -9,6 +9,8 @@ directly from :mod:`golem.agent.research.state` where it is needed.
 
 from golem.agent.research.models import (
     AssessDecision,
+    ClarifiableDecision,
+    ClarifyingQuestion,
     ContinueResearch,
     DirectAnswer,
     Finding,
@@ -23,6 +25,8 @@ from golem.agent.research.models import (
 
 __all__ = [
     "AssessDecision",
+    "ClarifiableDecision",
+    "ClarifyingQuestion",
     "ContinueResearch",
     "DirectAnswer",
     "Finding",
