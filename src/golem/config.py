@@ -201,7 +201,8 @@ class FinalizeSettings(BaseModel):
             is, without a finalize call. Rewriting a valid draft loses detail.
         transcript_max_chars: Character limit for the transcript a finalize call
             is given; a longer one loses its oldest turns first. The default
-            suits a 32K-token context window.
+            suits a 32K-token context window. Each picture that is sent, at most
+            four, takes 20000 of them.
     """
 
     model_config = ConfigDict(extra="forbid")

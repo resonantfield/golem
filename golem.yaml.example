@@ -94,9 +94,10 @@ topologies:
       default: "worker-llm"
     # Per-request budget: LLM calls, tool calls and total tokens.
     limits:
-      max_llm_calls: 10
-      max_tool_calls: 20
-      max_total_tokens: 50000
+      max_llm_calls: 50
+      max_tool_calls: 80
+      max_total_tokens: 1000000
+      max_wall_clock_seconds: 300   # shown on the status page; Quick does not enforce it
 
   research:
     display_name: "Golem Research"
@@ -113,7 +114,7 @@ topologies:
       # rolls up). The supervisor calls no tools; its max_tool_calls is not
       # checked.
       supervisor: {max_llm_calls: 20, max_tool_calls: 0, max_total_tokens: 120000}
-      worker: {max_llm_calls: 12, max_tool_calls: 20, max_total_tokens: 32000}
+      worker: {max_llm_calls: 100, max_tool_calls: 160, max_total_tokens: 5000000}
       max_workers: 9            # breadth cap per round; static, not derived from slots
       max_rounds: 4             # iteration depth cap
       # Wall-clock deadline (s) for the research phase. Synthesis is exempt and
@@ -145,7 +146,8 @@ topologies:
         accept_valid_draft: true
         # Characters of the worker's transcript a finalize call is given; the
         # oldest turns go first. 48000 suits a 32K-token context, so raise it for
-        # a larger one (about 4 characters per token).
+        # a larger one (about 4 characters per token). Each picture that is sent,
+        # at most four, takes 20000 of them, so 48000 has room for two.
         transcript_max_chars: 48000
       # The synthesis call (and its citation repair). max_tokens covers thinking
       # plus the report. thinking_budget_tokens caps the thinking alone, so a

@@ -12,6 +12,7 @@ from golem.config import (
     BackendConfig,
     GolemConfig,
     ResearchLimits,
+    ResearchRoleBudget,
     TopologyLimits,
     describe_config_source,
     load_config,
@@ -533,6 +534,22 @@ class TestFinalizeSettings:
         assert limits.worker_turn_max_tokens == 8192
         assert limits.finalize.max_tokens == 8192
         assert limits.finalize.salvage_retry is True
+
+    def test_example_yaml_has_limits_that_real_runs_need(self) -> None:
+        """One request of a worker can be longer than its whole former budget."""
+        example = Path(__file__).resolve().parents[2] / "golem.yaml.example"
+        topologies = load_config(example).topologies
+        quick, research = topologies["quick"].limits, topologies["research"].limits
+        assert quick == TopologyLimits(
+            max_llm_calls=50,
+            max_tool_calls=80,
+            max_total_tokens=1_000_000,
+            max_wall_clock_seconds=300,
+        )
+        assert isinstance(research, ResearchLimits)
+        assert research.worker == ResearchRoleBudget(
+            max_llm_calls=100, max_tool_calls=160, max_total_tokens=5_000_000
+        )
 
     def test_example_yaml_probes_every_ten_seconds(self) -> None:
         """The example config sets the faster interval explicitly."""

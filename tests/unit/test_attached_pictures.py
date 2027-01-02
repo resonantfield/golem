@@ -10,6 +10,7 @@ from collections.abc import Iterator
 from typing import Any
 from urllib.parse import quote
 
+import httpx
 import pytest
 import respx
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage
@@ -124,6 +125,8 @@ def names(monkeypatch: pytest.MonkeyPatch) -> None:
         return ["10.0.0.5" if host == "inside.test" else "93.184.216.34"]
 
     monkeypatch.setattr(view_image, "_resolve", resolve)
+    # respx matches by host name, which the checked transport replaces by an address.
+    monkeypatch.setattr(view_image, "_CheckedTransport", httpx.AsyncHTTPTransport)
 
 
 @pytest.fixture(autouse=True)
@@ -265,6 +268,10 @@ WORKER_NOTE = (
     "needs a look at it. In your answer, call it the attached picture and give it no source "
     "number."
 )
+PRIVATE_NOTE = (
+    "Do not put private details from an attached picture, such as account numbers, addresses or "
+    "names of private people, into a search or a web address unless your subtask asks for it."
+)
 BLIND = "\n\nThe user attached 2 image(s) that you cannot see. Say so in your answer."
 
 
@@ -329,14 +336,15 @@ def test_the_names_are_listed_when_a_number_is_missing(
     assert WORKER_NOTE.format(n=len(numbers), names=names) in prompt
 
 
-def test_the_worker_text_stands_at_the_end_of_the_view_image_item() -> None:
+def test_the_worker_texts_stand_after_the_view_image_item() -> None:
     plain = worker_system_prompt(view_image=True)
     note = WORKER_NOTE.format(n=1, names="attachment:1 and so on")
     item_end = "if you say how old it is."
     assert worker_system_prompt(view_image=True, pictures=["attachment:1"]) == plain.replace(
-        f"{item_end}\n\n", f"{item_end}{note}\n\n"
+        f"{item_end}\n\n", f"{item_end}{note}\n\n{PRIVATE_NOTE}\n\n"
     )
     assert "attached" not in plain
+    assert "private" not in plain
     assert worker_system_prompt(view_image=False, pictures=["attachment:1"]) == (
         worker_system_prompt(view_image=False)
     )

@@ -43,8 +43,8 @@ run_round -> assess --continue--> run_round
 - **Follow-ups.** The planner also sees the previous question and its answer, so "which of these is best?" works. It answers from the earlier report when that already holds the answer, and otherwise plans new research that names everything in full. Workers, the assessment and the report writer never see the earlier report.
 - **One question first.** When different likely answers would send the research in different directions (a purchase without a budget, a name with two meanings), the planner may ask one short question instead of guessing. Your reply is read together with the original question; "go ahead" leaves the choice to Golem. It never asks twice in a row, and `limits.clarify: false` turns it off.
 - **Interim report.** In a streamed run, the worker model writes a short interim report after the first round while the supervisor assesses the findings, so there is something to read while the full report is being made. It is not part of the report. `limits.interim_report: false` turns it off.
-- **Images.** A supervisor backend that lists `vision` sees the images attached to the question and describes what matters for the research to the workers. Without `vision` it is told that there are images it cannot see. Workers can open an attached image, and pictures on the pages they read, with `view_image`; a follow-up can use the images of the question before it; the report then lists, in a section written by code, which pictures were opened and which could not be.
-- **Pages you name.** You can name a page with or without `https://`. If no worker could open it, a note above the report says so.
+- **Images.** A supervisor backend that lists `vision` sees the images attached to the question and describes what matters for the research to the workers. Without `vision` it is told that there are images it cannot see. Workers can open an attached image, and pictures on the pages they read, with `view_image`, whole or one region cut from the original at full detail; a follow-up can use the images of the question before it; the report then lists, in a section written by code, which pictures were opened and which could not be. Small things in a photo, such as an account number in the background, can be read this way, and a worker's searches go to an outside service. Workers are told not to put private details from an attached picture into a search or a web address unless their subtask asks for it. That is an instruction to the model, not a guarantee.
+- **Pages you name.** You can name a page with or without `https://`, in letters of any script (`münchen.de`). If no worker could open it, a note above the report says so.
 - **Citations.** Workers mark each claim with the page it came from, and code turns those marks into the report's source numbers. The report cites sources inline as `[n]`, drawn only from a numbered set built from the pages workers actually fetched. A citation that does not resolve gets one repair attempt and is then stripped, and a `## Sources` list of the cited pages follows the report text (every gathered page when no citation survives). Remaining gaps (angles a worker could not cover, empty or failed subtasks) are handed to synthesis to state in the report.
 - **Placement.** Every Research LLM call goes through the admission layer described below, so workers run concurrently across backends up to their free slots.
 
@@ -288,7 +288,7 @@ topologies:
       worker: [worker-llm]      # a list in priority order
     limits:
       supervisor: {max_llm_calls: 20, max_tool_calls: 0, max_total_tokens: 120000}
-      worker: {max_llm_calls: 12, max_tool_calls: 20, max_total_tokens: 32000}
+      worker: {max_llm_calls: 100, max_tool_calls: 160, max_total_tokens: 5000000}
       max_workers: 9
       max_rounds: 4
       max_wall_clock_seconds: 600

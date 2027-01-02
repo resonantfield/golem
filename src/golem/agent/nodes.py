@@ -289,12 +289,13 @@ def _image_message(images: Sequence[ToolImage]) -> HumanMessage:
         images: The pictures, in the order of the tool calls.
 
     Returns:
-        One user message with, for each picture, a text part naming its address
-        and the picture itself.
+        One user message with, for each picture, a text part naming its address,
+        and the region if only a part is shown, and the picture itself.
     """
     parts: list[str | dict[str, Any]] = []
     for image in images:
-        parts.append({"type": "text", "text": f"{TOOL_IMAGE_MARKER} {image.url}"})
+        shown = image.url if image.region is None else f"{image.url}, {image.region}"
+        parts.append({"type": "text", "text": f"{TOOL_IMAGE_MARKER} {shown}"})
         parts.append({"type": "image_url", "image_url": {"url": image.data_uri}})
     return HumanMessage(content=parts)
 

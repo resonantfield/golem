@@ -18,7 +18,7 @@ from PIL import Image
 
 from golem.agent.research.conversation import ResearchQuery, previous_exchange, research_query
 from golem.agent.research.worker import _message_images, _message_text
-from golem.config import GolemConfig
+from golem.config import FinalizeSettings, GolemConfig
 from golem.tools import view_image
 from tests.integration.test_research_chat import (
     ASKED,
@@ -257,6 +257,8 @@ def picture(monkeypatch: pytest.MonkeyPatch) -> bytes:
         return ["93.184.216.34"]
 
     monkeypatch.setattr(view_image, "_resolve", resolve)
+    # respx matches by host name, which the checked transport replaces by an address.
+    monkeypatch.setattr(view_image, "_CheckedTransport", httpx.AsyncHTTPTransport)
     out = io.BytesIO()
     Image.effect_noise((300, 200), 60).save(out, "PNG")
     return out.getvalue()
@@ -310,11 +312,10 @@ async def test_a_worker_looks_at_a_picture(picture: bytes) -> None:
     text, image = shown["content"]
     assert (shown["role"], text) == ("user", _part(f"[tool image] {PICTURE_URL}"))
     assert _is_picture(image)
-    # The finalize call reads about the picture without getting it.
+    # The finalize call sees the picture as well.
     assert "tools" not in finalize
-    assert f"[tool image] {PICTURE_URL}" in [m["content"] for m in finalize["messages"]]
+    assert shown in finalize["messages"]
     data = image["image_url"]["url"].split(",")[1][:60]
-    assert data not in json.dumps(finalize)
     assert data not in spans
 
 
@@ -354,6 +355,105 @@ async def test_an_unregistered_tool_is_not_described_to_workers() -> None:
     async with _open_app(_vision_config("wrk", interim_report=False)) as app:
         await backends.ask(app, [_user("q")])
     assert "view_image" not in backends.to_workers[0][0]["content"]
+
+
+def _zoom(*edges: float, url: str = PICTURE_URL) -> dict[str, Any]:
+    names = ("left", "top", "right", "bottom")
+    return _call("view_image", {"url": url, **dict(zip(names, edges, strict=True))}, f"z{edges}")
+
+
+def _roomy_config() -> GolemConfig:
+    """Workers with vision, and a finalize transcript with room for four pictures."""
+    finalize = FinalizeSettings(transcript_max_chars=320_000)
+    return _with_tool(_vision_config("wrk", interim_report=False, finalize=finalize))
+
+
+async def test_a_worker_zooms_and_finalize_sees_it_twice(
+    picture: bytes, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.DEBUG)
+    backends = _Backends(
+        [_plan("alpha"), DONE, "The report."],
+        workers={
+            "find alpha": [
+                _look(),
+                _reply(tool_calls=[_zoom(0, 0, 50, 50), _zoom(50, 50, 100, 100)]),
+                _reply("A draft in prose about the chart."),
+                _reply('{"content": "short"}'),  # a stub, so the second attempt runs
+                _reply(_finalize_json("The chart shows noise.")),
+            ]
+        },
+    )
+    async with _open_app(_roomy_config()) as app:
+        with respx.mock:
+            route = respx.get(PICTURE_URL).respond(200, content=picture)
+            response = await backends.ask(app, [_user(ASK)])
+        spans = str([dict(span.attributes or {}) for span in app.mem.spans()])
+    assert route.call_count == 1
+    *_, after_zoom, finalize, salvage = backends.to_workers
+    shown = after_zoom[-1]["content"]
+    assert [shown[0], shown[2]] == [
+        _part(f"[tool image] {PICTURE_URL}, left 0, top 0, right 50, bottom 50"),
+        _part(f"[tool image] {PICTURE_URL}, left 50, top 50, right 100, bottom 100"),
+    ]
+    assert after_zoom[-3]["content"] == (
+        f"Image shown below: {PICTURE_URL} (600 x 400). One region: left 0, top 0, right 50, "
+        "bottom 50. It is shown 4.0 times as large as in the whole picture."
+    )
+    for attempt in (finalize, salvage):
+        assert after_zoom[-1] in attempt
+        assert sum(str(m["content"]).count("data:image/jpeg") for m in attempt) == 3
+    content = _content(_chunks(response))
+    assert content.endswith(f"## Pictures Golem looked at\n- {PICTURE_URL}")
+    records = " ".join(str(record.__dict__) for record in caplog.records)
+    for image in (shown[1], shown[3]):
+        data = image["image_url"]["url"].split(",")[1][:60]
+        for text in (spans, records, response.text, str(backends.to_supervisor)):
+            assert data not in text
+
+
+async def test_finalize_gets_the_newest_four_of_five_pictures(picture: bytes) -> None:
+    looks = [_zoom(0, 0, right, 50) for right in (10, 20, 30, 40, 50)]
+    backends = _Backends(
+        [_plan("alpha"), DONE, "The report."],
+        workers={
+            "find alpha": [
+                _reply(tool_calls=looks),
+                _reply("A draft in prose."),
+                _reply(_finalize_json("The chart shows noise.")),
+            ]
+        },
+    )
+    async with _open_app(_roomy_config()) as app:
+        with respx.mock:
+            respx.get(PICTURE_URL).respond(200, content=picture)
+            await backends.ask(app, [_user(ASK)])
+    [shown] = [m["content"] for m in backends.to_workers[-1] if isinstance(m["content"], list)]
+    assert shown[1] == _part("[image no longer shown]")
+    assert [_is_picture(part) for part in shown[3::2]] == [True] * 4
+
+
+async def test_quick_zooms_with_one_download(picture: bytes) -> None:
+    sent: list[dict[str, Any]] = []
+    replies = [
+        _look(),
+        _reply(tool_calls=[_zoom(0, 60, 40, 100)]),
+        _reply("It shows noise."),
+    ]
+
+    def server(request: httpx.Request) -> httpx.Response:
+        sent.append(json.loads(request.content))
+        return replies[len(sent) - 1]
+
+    async with _open_app(_with_tool(_vision_config("wrk"))) as app:
+        with respx.mock:
+            respx.post(WRK_URL).mock(side_effect=server)
+            route = respx.get(PICTURE_URL).respond(200, content=picture)
+            await app.chat("quick", ASK)
+    assert route.call_count == 1
+    marker, image = sent[2]["messages"][-1]["content"]
+    assert marker == _part(f"[tool image] {PICTURE_URL}, left 0, top 60, right 40, bottom 100")
+    assert _is_picture(image)
 
 
 async def test_quick_looks_at_a_picture(picture: bytes) -> None:

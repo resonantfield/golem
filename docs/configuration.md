@@ -216,7 +216,7 @@ A worker's own last message becomes its result when it is complete and already f
 | `content_floor_chars` | int | `400` | A result whose content is shorter than this is classed as a stub (so is one ending in a colon or a bullet opener, whatever its length). |
 | `salvage_retry` | bool | `true` | When the first attempt produced no answer text, did not follow the JSON shape, or is a stub, make exactly one more finalize call with thinking off, sending the serving backend's `thinking_off_kwargs`. |
 | `accept_valid_draft` | bool | `true` | Use the worker's last message as its result, without a finalize call, when it was not cut off, is JSON of the right shape (bare or in a code fence) and is not a stub by `content_floor_chars`. `false` always makes the finalize call. |
-| `transcript_max_chars` | int | `48000` | Characters of the worker's transcript sent to a finalize call; must be positive. Over it, whole turns (a model message with its tool results) that do not fit are left out, the newest considered first; the subtask is always kept, and the newest turn is kept with its longest tool results shortened. The default suits a 32K-token context window; raise it for a larger one, at about 4 characters per token. |
+| `transcript_max_chars` | int | `48000` | Characters of the worker's transcript sent to a finalize call; must be positive. Over it, whole turns (a model message with its tool results) that do not fit are left out, the newest considered first; the subtask is always kept, and the newest turn is kept with its longest tool results shortened. Each picture that is sent, at most four, takes 20000 characters from the limit; picture data itself does not count. The default suits a 32K-token context window and has room for two pictures; raise it for a larger one, at about 4 characters per token. |
 
 The synthesis call writes the report. `limits.synthesis`:
 
@@ -332,7 +332,7 @@ curl -s http://localhost:8100/v1/chat/completions \
 | `golem.tools.fetch_webpage.FetchWebpageTool` | `research` | `BROWSERLESS_URL`, `BROWSERLESS_TOKEN` |
 | `golem.tools.view_image.ViewImageTool` | `research` | nothing |
 
-`view_image` shows the model one picture from a web page or, in Research, one the user attached. Quick is offered it only when its backend lists `vision`, and research workers only when at least one configured `worker` backend does. It downloads a picture from the web itself, not through Browserless, so the Golem host needs outbound HTTP and HTTPS access. It connects directly and ignores proxy environment variables.
+`view_image` shows the model one picture from a web page or, in Research, one the user attached. With `left`, `top`, `right` and `bottom` (0 to 100) it shows one region, cut from the original and enlarged. Quick is offered it only when its backend lists `vision`, and research workers only when at least one configured `worker` backend does. It downloads a picture from the web itself, not through Browserless, so the Golem host needs outbound HTTP and HTTPS access. It connects directly, to an address it has checked to be public, and ignores proxy environment variables.
 
 `web_search` requests results with `format=json`, so the SearXNG instance must allow JSON output. A search with `category: science` also sends `categories=science`, which needs at least one science engine enabled in SearXNG. Golem runs one such search at a time, because SearXNG suspends the science engines quickly under load. To write your own tool, see "Adding tools" in the [README](../README.md).
 
@@ -353,7 +353,7 @@ Golem computes it once per request, so a research run that passes midnight keeps
 
 ## Settings with no effect
 
-These settings load, and the status page lists them with their values (defaults included), but nothing else reads them. The four placeholders are kept out of `golem.yaml.example`; `supervisor.max_tool_calls` has to be present because the schema requires it.
+These settings load, and the status page lists them with their values (defaults included), but nothing else reads them. The first three are kept out of `golem.yaml.example`. Quick's `max_wall_clock_seconds` is in it, marked as not enforced, and `supervisor.max_tool_calls` has to be present because the schema requires it.
 
 | Setting | Shown on the status page in | Notes |
 |---|---|---|
@@ -379,8 +379,12 @@ These values are fixed in code; no setting changes them.
 | Worker wrap-up reminder | when one LLM call remains, or fewer tokens than the larger of 12000 and twice what the previous turn used, or after a prompt over 75 percent of the smallest worker `max_context_tokens` |
 | Transport attempts per finalize call | 2 |
 | Backend stall detection | busy with no token progress for 60 seconds |
-| Tool request timeouts | `web_search` 15 seconds, `fetch_webpage` 30 seconds, `view_image` 20 seconds in total |
+| Tool request timeouts | `web_search` 15 seconds, `fetch_webpage` 30 seconds, `view_image` 20 seconds in total and 5 seconds to connect to each address of a host |
 | `view_image` limits | 5 redirects, 10 MB, 50 million pixels, at least 100 pixels on each side; the picture is sent with its longer side at most 1536 pixels. An attached picture may have 2560 pixels and has no minimum |
+| A region shown by `view_image` | at least 64 pixels on each side, or up to the picture's edge; enlarged to 1280 pixels on the longer side, at most 4 times |
+| Picture files one worker or Quick request keeps in memory | the newest 4 |
+| Pictures processed at the same time, per process | 2 |
+| Characters a picture takes from `transcript_max_chars` | 20000, for at most 4 pictures |
 | Pictures `fetch_webpage` lists below a page | 20, where `view_image` is offered |
 | Addresses one fetched page allows `fetch_webpage` and `view_image` to open | 2000, pictures first |
 | Previous exchange shown to the Research planner | 4000 characters of the question, 120000 of the answer |
@@ -437,9 +441,10 @@ topologies:
     role_backends:
       default: "worker-llm"
     limits:
-      max_llm_calls: 10
-      max_tool_calls: 20
-      max_total_tokens: 50000
+      max_llm_calls: 50
+      max_tool_calls: 80
+      max_total_tokens: 1000000
+      max_wall_clock_seconds: 300   # not enforced for Quick
 
 tools_manifest:
   - "golem.tools.datetime_tool.DatetimeTool"
@@ -486,9 +491,10 @@ topologies:
     role_backends:
       default: "worker-llm"
     limits:
-      max_llm_calls: 10
-      max_tool_calls: 20
-      max_total_tokens: 50000
+      max_llm_calls: 50
+      max_tool_calls: 80
+      max_total_tokens: 1000000
+      max_wall_clock_seconds: 300   # not enforced for Quick
 
   research:
     display_name: "Golem Research"
@@ -499,7 +505,7 @@ topologies:
       worker: ["worker-llm"]
     limits:
       supervisor: {max_llm_calls: 20, max_tool_calls: 0, max_total_tokens: 120000}
-      worker: {max_llm_calls: 12, max_tool_calls: 20, max_total_tokens: 32000}
+      worker: {max_llm_calls: 100, max_tool_calls: 160, max_total_tokens: 5000000}
       max_workers: 9
       max_rounds: 4
       max_wall_clock_seconds: 600

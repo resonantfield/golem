@@ -76,7 +76,11 @@ class _Picture(BaseTool[_Args]):
             return ToolResult(success=False, data="", error="refused")
         url = f"https://x.test/{args.name}"
         image = ToolImage(
-            url=url, data_uri=_part(args.name)["image_url"]["url"], width=300, height=200
+            url=url,
+            data_uri=_part(args.name)["image_url"]["url"],
+            width=300,
+            height=200,
+            region="left 0, top 12.5, right 50, bottom 100" if args.name == "part" else None,
         )
         return ToolResult(success=True, data=f"Image shown below: {url}", images=[image])
 
@@ -126,6 +130,15 @@ async def test_one_image_message_follows_all_tool_messages() -> None:
     assert TOOL_IMAGE_MARKER == "[tool image]"
 
 
+async def test_the_marker_names_the_region() -> None:
+    messages = await _run_tools(("view_image", "one"), ("view_image", "part"))
+    texts = [part["text"] for part in messages[-1].content if part["type"] == "text"]  # type: ignore[index]  # parts are dicts
+    assert texts == [
+        "[tool image] https://x.test/one",
+        "[tool image] https://x.test/part, left 0, top 12.5, right 50, bottom 100",
+    ]
+
+
 async def test_a_turn_without_images_adds_no_message() -> None:
     messages = await _run_tools(("plain", "p"), ("view_image", "bad"))
     assert [type(m) for m in messages] == [ToolMessage] * 2
@@ -162,14 +175,14 @@ def test_trim_keeps_or_drops_an_image_message_with_its_turn() -> None:
     seed = HumanMessage(content="the subtask")
     old, new = _image_turn("old", "o" * 500), _image_turn("new", "n" * 50)
     everything = [seed, *old, *new]
-    kept = _trim_transcript(everything, _total_chars([seed, *new]) + 60)
+    kept = _trim_transcript(everything, _total_chars([seed, *new]) + 20_000 + 60)
     assert kept.messages == [seed, *new]
     tight = _trim_transcript(everything, 100).messages
     assert [type(m) for m in tight] == [HumanMessage, AIMessage, ToolMessage, HumanMessage]
     assert tight[-1] == new[-1]
 
 
-async def test_finalize_gets_the_text_of_an_image_message_only() -> None:
+async def test_finalize_gets_the_pictures() -> None:
     admission = RecordingAdmission([_ok_message()])
     transcript = [
         SystemMessage(content="worker"),
@@ -190,10 +203,9 @@ async def test_finalize_gets_the_text_of_an_image_message_only() -> None:
         "the subtask",
         "",
         "Image shown below",
-        "[tool image] https://x.test/a",
+        _shown("a").content,
         "A draft.",
     ]
-    assert transcript[4].content == _shown("a").content
 
 
 # ---------------------------------------------------------------------------

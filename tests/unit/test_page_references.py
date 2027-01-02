@@ -131,6 +131,29 @@ def test_odd_markup_does_not_raise() -> None:
         ("a.test and a.test", ["https://a.test"]),
         ("Version 3.13, e.g. 2.5mm, i.e. U.S. rules", []),
         ("Read report.pdf with Node.js", ["https://report.pdf", "https://Node.js"]),
+        # Letters of any script.
+        ("Open münchen.de", ["https://münchen.de"]),
+        ("Look at MÜNCHEN.de/rathaus/büro?q=ä now", ["https://MÜNCHEN.de/rathaus/büro?q=ä"]),
+        ("Look at www.münchen.de.", ["https://www.münchen.de"]),
+        (
+            "Is (münchen.de:8080/x) or „köln.de“ up?",
+            ["https://münchen.de:8080/x", "https://köln.de"],
+        ),
+        ("info@münchen.de, müller@a.test", []),
+        (
+            "https://a.test/go/münchen.de and https://münchen.de/x",
+            ["https://a.test/go/münchen.de", "https://münchen.de/x"],
+        ),
+        ("ftp://münchen.de/x and ../büro.de", []),
+        ("mu\u0308nchen.de", ["https://mu\u0308nchen.de"]),
+        ("Смотри www.пример.рф/путь.", ["https://www.пример.рф/путь"]),
+        ("mail.example.рф", ["https://mail.example.рф"]),
+        ("例子.中国 and 例子.com", ["https://例子.中国", "https://例子.com"]),
+        ("उदाहरण.भारत", ["https://उदाहरण.भारत"]),
+        # Written without spaces around it, as in Chinese text.
+        ("请打开example.com/a 看看", ["https://example.com/a"]),
+        ("请打开example.com看看", ["https://example.com"]),
+        ("Ausgabe 3.5, z.B. ä.b und т.д.", []),
     ],
 )
 def test_user_addresses(text: str, expected: list[str]) -> None:
@@ -163,7 +186,10 @@ def test_a_site_address_matches_with_and_without_its_slash(written: str) -> None
         provenance.deactivate(token)
 
 
-@pytest.mark.parametrize("unit", ["a", "a.", "a-", "a@", "a.b/"])
+@pytest.mark.parametrize(
+    "unit",
+    ["a", "a.", "a-", "a@", "a.b/", "ä", "ä.", "ä-", "aä", "字", "字.", "a字", "3字", "\u0308"],
+)
 def test_a_long_paste_without_spaces_does_not_block_the_server(unit: str) -> None:
     text = unit * (60_000 // len(unit))
     started = time.perf_counter()

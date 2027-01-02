@@ -138,6 +138,8 @@ async def test_a_worker_records_what_it_tried(
         return ["93.184.216.34"]
 
     monkeypatch.setattr(view_image, "_resolve", resolve)
+    # respx matches by host name, which the checked transport replaces by an address.
+    monkeypatch.setattr(view_image, "_CheckedTransport", httpx.AsyncHTTPTransport)
 
     def content(request: httpx.Request) -> httpx.Response:
         url = json.loads(request.content)["url"]

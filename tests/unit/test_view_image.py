@@ -41,6 +41,8 @@ def names(monkeypatch: pytest.MonkeyPatch) -> None:
         return ADDRESSES[host]
 
     monkeypatch.setattr(view_image, "_resolve", resolve)
+    # respx matches by host name, which the checked transport replaces by an address.
+    monkeypatch.setattr(view_image, "_CheckedTransport", httpx.AsyncHTTPTransport)
 
 
 @pytest.fixture(autouse=True)

@@ -40,6 +40,8 @@ class ToolImage(BaseModel):
             of ``repr`` so it cannot reach a log line by accident.
         width: Width of the picture as sent, in pixels.
         height: Height of the picture as sent, in pixels.
+        region: The edges of the part that is shown, as the model reads them, or
+            ``None`` for the whole picture.
     """
 
     model_config = ConfigDict(frozen=True)
@@ -48,6 +50,7 @@ class ToolImage(BaseModel):
     data_uri: str = Field(repr=False)
     width: int
     height: int
+    region: str | None = None
 
 
 class ToolResult(BaseModel):

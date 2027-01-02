@@ -22,11 +22,14 @@ research worker can say which page backs which claim. Quick leaves it off. It
 also keeps the pages and pictures the run tried to open, and which of them it did.
 
 A research run's registry holds the pictures the user attached as well, by name
-(``attachment:1``), so ``view_image`` can open one.
+(``attachment:1``), so ``view_image`` can open one. Every registry keeps the newest
+few picture files the run downloaded, so that looking at another part of one makes
+no second request. They are let go when the run ends.
 """
 
+import asyncio
 import logging
-from collections.abc import Iterable, Mapping
+from collections.abc import Awaitable, Callable, Iterable, Mapping
 from contextvars import ContextVar, Token
 from dataclasses import dataclass, field, replace
 from enum import StrEnum
@@ -41,11 +44,17 @@ logger = logging.getLogger(__name__)
 # bound over a long run.
 MAX_DERIVED_PER_PAGE: int = 2_000
 
+# Picture files one run keeps. Each can have 10 MB.
+MAX_KEPT_DOWNLOADS: int = 4
+
 ATTACHMENT_PREFIX = "attachment:"
 """Opens the name of a picture the user attached, such as ``attachment:1``."""
 
 type AttemptKind = Literal["page", "picture"]
 """What a run tried to open: a page to read or a picture to look at."""
+
+type DownloadedFile = tuple[bytes, str]
+"""A file as it was downloaded, and the address it came from in the end."""
 
 
 class SourceOrigin(StrEnum):
@@ -102,6 +111,11 @@ class UrlRegistry:
             requested URL, in order of the first attempt.
         attachments: The address of each picture the user attached, by name.
             Left out of ``repr``: most are ``data:`` addresses, the picture itself.
+        downloads: The newest picture files downloaded, by normalized requested
+            URL, the oldest first. Left out of ``repr`` for the same reason.
+        download_locks: One lock per address, so that two calls in one turn
+            share a download.
+        ended: Whether the run is over and nothing may be kept any more.
     """
 
     user: set[str] = field(default_factory=set)
@@ -113,6 +127,9 @@ class UrlRegistry:
     view_image: bool = False
     attempts: dict[AttemptKind, dict[str, Attempt]] = field(default_factory=_no_attempts)
     attachments: dict[str, str] = field(default_factory=dict, repr=False)
+    downloads: dict[str, DownloadedFile] = field(default_factory=dict, repr=False)
+    download_locks: dict[str, asyncio.Lock] = field(default_factory=dict, repr=False)
+    ended: bool = False
 
 
 _REGISTRY: ContextVar[UrlRegistry | None] = ContextVar("golem_url_registry", default=None)
@@ -155,7 +172,18 @@ def activate(
 
 
 def deactivate(token: Token[UrlRegistry | None]) -> None:
-    """Restore whatever registry was installed before the matching :func:`activate`."""
+    """Restore whatever registry was installed before the matching :func:`activate`.
+
+    The files the run downloaded are let go here. A task that was started in the run
+    and is still stopping holds the registry a little longer.
+
+    Args:
+        token: What :func:`activate` returned.
+    """
+    registry = _REGISTRY.get()
+    if registry is not None:
+        registry.ended = True
+        registry.downloads.clear()
     _REGISTRY.reset(token)
 
 
@@ -206,6 +234,37 @@ def attachment(name: str) -> str | None:
     """
     registry = _REGISTRY.get()
     return None if registry is None else registry.attachments.get(name)
+
+
+async def download_once(
+    url: str, download: Callable[[str], Awaitable[DownloadedFile]]
+) -> DownloadedFile:
+    """Return a picture file, downloading it only if the run does not hold it.
+
+    The newest :data:`MAX_KEPT_DOWNLOADS` files are kept, in memory and until the
+    run ends. Whether the run may open ``url`` is for the caller to check first.
+
+    Args:
+        url: The address of the picture.
+        download: Downloads it. What it raises is raised here, and nothing is kept.
+
+    Returns:
+        The file and its final address. Without an active registry it is always
+        downloaded.
+    """
+    registry = _REGISTRY.get()
+    if registry is None:
+        return await download(url)
+    key = normalize_url(url)
+    async with registry.download_locks.setdefault(key, asyncio.Lock()):
+        kept = registry.downloads.get(key)
+        if kept is None:
+            kept = await download(url)
+            if not registry.ended:
+                registry.downloads[key] = kept
+                if len(registry.downloads) > MAX_KEPT_DOWNLOADS:
+                    del registry.downloads[next(iter(registry.downloads))]
+        return kept
 
 
 def record_attempt(kind: AttemptKind, url: str) -> None:

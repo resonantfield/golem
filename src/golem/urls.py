@@ -9,6 +9,7 @@ of the links and pictures that stand on it.
 """
 
 import re
+import unicodedata
 from collections import deque
 from dataclasses import dataclass, field
 from html.parser import HTMLParser
@@ -47,14 +48,26 @@ _URL_RE = re.compile(r"""https?://[^\s<>"'`\[\]]+""", re.IGNORECASE)
 # target and an optional quoted title.
 _MARKDOWN_LINK_RE = re.compile(r"""\[[^\]]*\]\(\s*<?([^)\s>]+)>?(?:\s+["'][^"']*["'])?\s*\)""")
 
-# A host name written without a scheme, with an optional port, path and query. The
-# lookbehind keeps it from starting inside a word, a path or another address.
+# A host name written without a scheme, with an optional port, path and query, in letters
+# of any script. Latin letters (_L) and the letters of other scripts (_N) are kept apart,
+# because Chinese, for example, has no spaces around a name: in "see example.com now"
+# written that way, the name ends where the script changes. A label is therefore in one
+# of the two. Both contain combining marks, which are not letters to ``re``: many scripts
+# write vowels with them.
+_L = r"a-z\u00c0-\u00d6\u00d8-\u00f6\u00f8-\u024f\u0300-\u036f\u1e00-\u1eff"
+_MARKS = "".join(
+    char for char in map(chr, range(0x0370, 0x10000)) if unicodedata.category(char).startswith("M")
+)
+_N = rf"(?:[^\W\d_{_L}]|[{_MARKS}])"
+# The lookbehinds keep a match from starting inside a word, a path or another address.
 _BARE_HOST_RE = re.compile(
-    r"""(?<![\w@./:\-\u00c0-\u024f])
-    (?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}(?![\w@-])
-    (?::\d{1,5})?
+    rf"""(?<![0-9@./:\-])(?:(?<![{_L}_])(?=[{_L}0-9])|(?<![^\W\d_{_L}])(?<![{_MARKS}])(?={_N}))
+    (?:(?:[{_L}0-9](?:[{_L}0-9-]{{0,61}}[{_L}0-9])?
+        |(?:{_N}|[0-9])(?:(?:{_N}|[0-9-]){{0,61}}(?:{_N}|[0-9]))?)\.)+
+    (?:[{_L}]{{2,63}}(?![{_L}0-9_@-])|{_N}{{2,63}}(?!{_N}|[0-9_@-]))
+    (?::[0-9]{{1,5}})?
     (?:[/?][^\s<>"'`\[\]]*)?""",
-    re.IGNORECASE | re.ASCII | re.VERBOSE,
+    re.IGNORECASE | re.VERBOSE,
 )
 # The lookbehind lets a match start only at the start of a word. Without it a long
 # text without spaces takes quadratic time.
@@ -211,7 +224,8 @@ def extract_user_urls(text: str) -> list[str]:
 
     Returns:
         What :func:`extract_urls` finds, then every host name written without a
-        scheme, with its path if it has one, as an ``https://`` address. Mail
+        scheme, in letters of any script and with its path if it has one, as an
+        ``https://`` address and otherwise as typed. Mail
         addresses and parts of full addresses are left out. A file name such as
         ``report.pdf`` can be among them, which only allows an address the user
         wrote.

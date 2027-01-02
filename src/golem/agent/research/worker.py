@@ -144,6 +144,13 @@ _ATTACHED_PICTURES_NOTE = (
     "source number."
 )
 
+# A paragraph of its own after the tools, in the same case. A worker's searches go to
+# an outside service.
+_PRIVATE_DETAILS_NOTE = (
+    "Do not put private details from an attached picture, such as account numbers, addresses "
+    "or names of private people, into a search or a web address unless your subtask asks for it."
+)
+
 
 def worker_system_prompt(*, view_image: bool, pictures: Sequence[str] = ()) -> str:
     """Return the worker instructions for a run.
@@ -154,13 +161,15 @@ def worker_system_prompt(*, view_image: bool, pictures: Sequence[str] = ()) -> s
 
     Returns:
         :data:`WORKER_SYSTEM_PROMPT`, with the tool's line below the calculator's
-        when it is offered. The line names the attached pictures if there are any.
+        when it is offered. If there are attached pictures, the line names them and a
+        paragraph about private details follows.
     """
     if not view_image:
         return WORKER_SYSTEM_PROMPT
     line = _VIEW_IMAGE_LINE
     if pictures:
         line += _ATTACHED_PICTURES_NOTE.format(n=len(pictures), names=describe_names(pictures))
+        line += f"\n\n{_PRIVATE_DETAILS_NOTE}"
     tools, rest = WORKER_SYSTEM_PROMPT.split("\n\nEach page you read has", 1)
     return f"{tools}\n{line}\n\nEach page you read has{rest}"
 
@@ -214,6 +223,11 @@ _TERMINAL_STOP_REASONS: Final[Mapping[DraftState, str]] = {
 
 # Ends a tool result that the finalize trim had to shorten.
 _SHORTENED_MARK = "\n\n[tool result shortened to fit]"
+
+# What a picture takes from the finalize transcript's character budget. Only the newest
+# ones are sent (BackendConfig.max_images_per_request, 4 by default).
+_CHARS_PER_PICTURE = 20_000
+_MAX_COUNTED_PICTURES = 4
 
 
 class WorkerState(AgentState):
@@ -970,7 +984,8 @@ class _TrimmedTranscript:
         messages_dropped: How many the trim removed.
         chars_total: Content characters that went in.
         chars_dropped: Content characters the trim removed.
-        chars_limit: The character budget the trim ran under.
+        chars_limit: The character budget for the text, after what the pictures
+            that are sent take from it.
     """
 
     messages: list[BaseMessage]
@@ -1050,6 +1065,16 @@ def _shorten_results(turn: list[BaseMessage], room: int) -> list[BaseMessage]:
     return shortened
 
 
+def _pictures_cost(pictures: int) -> int:
+    """Return the characters that ``pictures`` pictures take from the budget."""
+    return min(pictures, _MAX_COUNTED_PICTURES) * _CHARS_PER_PICTURE
+
+
+def _count_pictures(messages: list[BaseMessage]) -> int:
+    """Return how many pictures the messages hold."""
+    return sum(len(_message_images(message)) for message in messages)
+
+
 def _trim_transcript(messages: list[BaseMessage], char_budget: int) -> _TrimmedTranscript:
     """Trim a cleaned transcript to ``char_budget``, keeping the subtask and newest turns.
 
@@ -1061,6 +1086,9 @@ def _trim_transcript(messages: list[BaseMessage], char_budget: int) -> _TrimmedT
     is dropped whole, and older ones that do fit are still kept. The newest turn
     is never dropped: its longest tool results are shortened instead.
 
+    Each of the newest four pictures that stay lowers the budget by a fixed number of
+    characters. The data of a picture never counts as text.
+
     Args:
         messages: The worker transcript without system and reminder messages.
         char_budget: The character ceiling for the finalize context.
@@ -1069,18 +1097,22 @@ def _trim_transcript(messages: list[BaseMessage], char_budget: int) -> _TrimmedT
         The trimmed transcript and the counts of what was removed.
     """
     kept = _drop_unanswered_call(messages)
-    if _total_chars(kept) > char_budget:
+    if _total_chars(kept) + _pictures_cost(_count_pictures(kept)) > char_budget:
         seed = kept[:1]
         room = char_budget - _total_chars(seed)
+        pictures = 0
         newest_first: list[list[BaseMessage]] = []
         for turn in reversed(_split_turns(kept[1:])):
-            size = _total_chars(turn)
+            with_turn = pictures + _count_pictures(turn)
+            cost = _pictures_cost(with_turn) - _pictures_cost(pictures)
+            size = _total_chars(turn) + cost
             if size > room:
                 if newest_first:
                     continue
-                turn = _shorten_results(turn, room)
-                size = _total_chars(turn)
+                turn = _shorten_results(turn, room - cost)
+                size = _total_chars(turn) + cost
             newest_first.append(turn)
+            pictures = with_turn
             room -= size
         kept = [*seed, *(message for turn in reversed(newest_first) for message in turn)]
     total = _total_chars(messages)
@@ -1090,7 +1122,7 @@ def _trim_transcript(messages: list[BaseMessage], char_budget: int) -> _TrimmedT
         messages_dropped=len(messages) - len(kept),
         chars_total=total,
         chars_dropped=total - _total_chars(kept),
-        chars_limit=char_budget,
+        chars_limit=char_budget - _pictures_cost(_count_pictures(kept)),
     )
 
 
@@ -1202,9 +1234,9 @@ async def _finalize(
     # Drop wrap-up nudge turns and any SystemMessage (the worker's own seed
     # prompt): finalize supplies its own system prompt at position 0, and vLLM
     # rejects a second, mid-conversation system message with HTTP 400. Pictures
-    # are left out: the worker has already written down what it saw.
+    # stay: a worker stopped before its draft has not written down what it saw.
     clean = [
-        HumanMessage(content=_message_text(message)) if _is_tool_images(message) else message
+        message
         for message in transcript
         if not _is_nudge(message) and not isinstance(message, SystemMessage)
     ]
